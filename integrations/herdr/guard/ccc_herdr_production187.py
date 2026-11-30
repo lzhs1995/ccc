@@ -7,6 +7,7 @@ service, opens a shared database, writes a journal, or contacts an agent.
 from __future__ import annotations
 
 import argparse
+import collections
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -67,6 +68,44 @@ def regular(path, limit=128 * 1024 * 1024):
     return raw
 
 
+_VERIFIED = {}
+
+
+def _inode_key(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink, info.st_uid)
+
+
+def pinned(path, convert):
+    """Return convert(regular(path)), re-reading only after inode metadata changes.
+
+    Every miss runs the complete regular() checks. A hit needs the same
+    canonical path and the device/inode/size/mtime/ctime/mode/links/owner
+    proved by that read; any content write or atomic replacement is a miss.
+    """
+    path = Path(path)
+    info = path.lstat()
+    key = (str(path), convert)
+    hit = _VERIFIED.get(key)
+    if hit is not None and hit[0] == _inode_key(info) and path == path.resolve(strict=True):
+        return hit[1]
+    value = convert(regular(path))
+    after = path.lstat()
+    if _inode_key(after) == _inode_key(info):
+        if len(_VERIFIED) >= 1024:
+            _VERIFIED.clear()
+        _VERIFIED[key] = (_inode_key(after), value)
+    return value
+
+
+def _policy(raw):
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _checked(raw):
+    return True
+
+
 def verify_release(root, config_path, pin):
     root, config_path = Path(root), Path(config_path)
     raw = regular(root / 'manifest.json')
@@ -80,7 +119,7 @@ def verify_release(root, config_path, pin):
     if root.name != sha(canonical):
         raise ValueError('Production release content identity changed')
     for name, expected in manifest['files'].items():
-        if sha(regular(root / name)) != expected:
+        if pinned(root / name, sha) != expected:
             raise ValueError('Production release member changed: ' + name)
     config = json.loads(regular(config_path), object_pairs_hook=unique)
     if config.get('role') != ROLE or type(config.get('armed')) is not bool:
@@ -99,6 +138,19 @@ def directory_identity(path):
     return [st.st_dev, st.st_ino]
 
 
+def _unlinked(path, parents):
+    """Same result as path == path.resolve(), resolving each shared parent once."""
+    parent = path.parent
+    if parent not in parents:
+        parents[parent] = parent == parent.resolve()
+    if not parents[parent] or path.name in {'', '.', '..'}:
+        return False
+    try:
+        return not stat.S_ISLNK(path.lstat().st_mode)
+    except FileNotFoundError:
+        return True
+
+
 def verify_store_locations(config):
     state, control = Path(config['state']), Path(config['ccc_config'])
     stores = config['original_stores']
@@ -110,12 +162,13 @@ def verify_store_locations(config):
         'claude_journal': str(control.parent / 'claude-events.jsonl')}
     if {key: stores.get(key) for key in expected} != expected:
         raise ValueError('Original ledger, provider or journal namespace was forked')
-    if any(Path(value) != Path(value).resolve() for value in expected.values()):
+    parents = {}
+    if not all(_unlinked(Path(value), parents) for value in expected.values()):
         raise ValueError('Original store path contains a link')
     if directory_identity(state) != stores['state_identity']:
         raise ValueError('Original state directory was replaced')
     directory_identity(control.parent)
-    regular(control)
+    pinned(control, _checked)
     provider = Path(stores['provider_db']).lstat()
     if (not stat.S_ISREG(provider.st_mode) or provider.st_uid != os.geteuid()
             or provider.st_mode & 0o022
@@ -148,7 +201,8 @@ class OriginalOwner:
                 or [opened.st_dev, opened.st_ino] != expected
                 or [current.st_dev, current.st_ino] != expected):
             raise ValueError('Original observer lock inode changed')
-        policy = json.loads(regular(self.config['ccc_config']), object_pairs_hook=unique)
+        # The parsed policy is only read; it is reused until the file changes.
+        policy = pinned(self.config['ccc_config'], _policy)
         check_outer_isolation(policy, self.config['observer']['endpoints'])
         return policy
 
@@ -324,6 +378,7 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
                                                         config_path=Path(config['ccc_config'])))
         from ccc_recovery_progress_runtime import ProgressMonitor
         progress_monitor = ProgressMonitor(state, scope.birth)
+        attribution_window = collections.deque(maxlen=5)
         while True:
             cycle_started = time.monotonic()
             try:
@@ -351,7 +406,7 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
                 snapshot = {'agents': [], 'mode': 'held', 'observation_error': str(error)[:240]}
             snapshot.update(schema='ccc-herdr-observation-v174', runtime_schema='ccc-herdr-production-runtime-v187', role=ROLE,
                 pid=os.getpid(), at_epoch=time.time(), observed_at_epoch=time.time(), guard_manifest_sha256=manifest_pin,
-                guard_source_sha256=sha(regular(root / 'ccc_herdr_production187.py')),
+                guard_source_sha256=pinned(root / 'ccc_herdr_production187.py', sha),
                 paired_runtime=str(runtime), paired_manifest_sha256=config['observer']['dependency_manifest_sha256'],
                 paired_payloads=len(payload['files']), paired_mac=payload['mac'], loaded_dependencies=origins,
                 original_lock_identity=config['original_stores']['lock_identity'],
@@ -362,15 +417,66 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
             # never triggers catch-up inputs or skips fresh admission checks.
             elapsed = max(0.0, time.monotonic() - cycle_started)
             next_poll = max(0.25, 5.0 - elapsed)
+            attribution = summarize_failed_turn_attribution(
+                snapshot.get('agents', []), attribution_window, elapsed)
+            snapshot['failed_turn_attribution'] = attribution
             snapshot['cycle_metrics'] = {'elapsed_seconds': elapsed,
                 'target_interval_seconds': 5.0, 'next_poll_in_seconds': next_poll,
-                'observation_held': snapshot.get('mode') == 'held'}
+                'observation_held': snapshot.get('mode') == 'held',
+                'recent_five_elapsed_seconds': attribution['recent_five_elapsed_seconds']}
             # Check again before publishing even status through the owned path.
             owner.recheck()
             transport.atomic(state / 'status.json', snapshot)
             if once:
                 return snapshot
             time.sleep(next_poll)
+
+
+def summarize_failed_turn_attribution(rows, window, elapsed):
+    """Account for enrolled failed turns across a rolling 5-cycle window."""
+    counts = {'eligible_failed_turns': 0, 'received': 0, 'backing_off': 0,
+              'draft_blocked': 0, 'identity_unknown': 0, 'other_blocked': 0}
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get('discovered_read_only') is True:
+            continue
+        cov = row.get('control_coverage') or {}
+        if cov.get('input_enrolled') is not True and row.get('auto_input_enabled') is not True:
+            continue
+        reason = str(row.get('recovery_reason') or cov.get('reason') or '')
+        submit_phase = str(row.get('submit_phase') or '')
+        has_failed_episode = (
+            row.get('continuation_eligible') is True
+            or row.get('native_turn_kind') in {'error', 'turn_aborted', 'goal_blocked'}
+            or submit_phase in {'native_received', 'native_goal_resumed', 'submitted', 'intent'}
+            or any(tok in reason for tok in (
+                'backoff', 'retry_after', 'provider_retry', 'cooldown',
+                'user_draft_preserved', 'composer_not_verified_empty', 'dialog_or_queued_input',
+                'sgr_input_fragment_preserved', 'unbound', 'unverified', 'selection_unavailable'))
+        )
+        if not has_failed_episode:
+            continue
+        counts['eligible_failed_turns'] += 1
+        if submit_phase in {'native_received', 'native_goal_resumed'}:
+            counts['received'] += 1
+        elif any(tok in reason for tok in ('backoff', 'retry_after', 'provider_retry', 'cooldown', 'reconnecting')):
+            counts['backing_off'] += 1
+        elif any(tok in reason for tok in ('user_draft_preserved', 'composer_not_verified_empty',
+                                           'dialog_or_queued_input', 'sgr_input_fragment_preserved')):
+            counts['draft_blocked'] += 1
+        elif (not cov.get('current_reader_bound', True)
+              or not cov.get('current_selection_verified', True)
+              or any(tok in reason for tok in ('unbound', 'unverified', 'selection', 'identity'))):
+            counts['identity_unknown'] += 1
+        else:
+            counts['other_blocked'] += 1
+    window.append({'elapsed': round(float(elapsed), 4), 'counts': counts})
+    totals = {k: sum(item['counts'][k] for item in window) for k in counts}
+    return {
+        'window_cycles': len(window),
+        'recent_five_elapsed_seconds': [item['elapsed'] for item in window],
+        'current_cycle': counts,
+        'five_cycle_totals': totals,
+    }
 
 
 def main():

@@ -683,6 +683,42 @@ def compact_observation_clock(owned, name, old, session_id, facts, compact):
     return clock
 
 
+COMPACT_PANEL_BYTES = 16 * 1024 * 1024
+COMPACT_STEADY_BYTES = 1024 * 1024
+COMPACT_CYCLE_BYTES = 64 * 1024 * 1024
+COMPACT_CYCLE_SECONDS = 0.75
+
+
+def compact_catch_up_allowance(guard, backlog):
+    """Bound the cold-history scan per capture; ordinary appends always proceed.
+
+    After a restart every inner rollout starts at offset zero. Scanning up to
+    16 MiB for each of ~22 panels in one cycle made cycles take minutes under
+    load. A backlog above 1 MiB now shares one 64 MiB / 0.75 s allowance per
+    capture; the read-only monitor reports 'scanning' until it reaches EOF.
+    """
+    if backlog <= COMPACT_STEADY_BYTES:
+        return COMPACT_PANEL_BYTES
+    budget = getattr(guard, '_compact_catch_up', None)
+    if budget is None:
+        return COMPACT_PANEL_BYTES
+    now = time.monotonic()
+    if budget['deadline'] is None:
+        # The first cold panel of each capture always advances.
+        budget['deadline'] = now + COMPACT_CYCLE_SECONDS
+    elif budget['bytes'] <= 0 or now >= budget['deadline']:
+        budget['deferred'] += 1
+        return 0
+    return max(1, min(COMPACT_PANEL_BYTES, budget['bytes']))
+
+
+def compact_catch_up_spent(guard, consumed):
+    budget = getattr(guard, '_compact_catch_up', None)
+    if budget is not None:
+        budget['bytes'] -= consumed
+        budget['scanned'] += consumed
+
+
 def compact_observation(guard, row, state, config):
     """Preserve the original read-only clock across ordinary rollout appends.
 
@@ -738,7 +774,18 @@ def compact_observation(guard, row, state, config):
         if key not in cache or cache[key]['identity'] != identity:
             cache[key] = {'identity': identity, 'facts': RolloutFacts(path)}
         facts_reader = cache[key]['facts']
-        facts = facts_reader.refresh(max_bytes=16 * 1024 * 1024)
+        backlog = info.st_size - facts_reader.offset
+        allowance = compact_catch_up_allowance(guard, backlog)
+        if allowance <= 0:
+            # A cold history waits for a later cycle; the read-only clock is
+            # retained and no partial facts are committed or interpreted.
+            return dict(result, phase='scanning', scanned_bytes=facts_reader.offset,
+                        total_bytes=info.st_size, original_clock_retained=True,
+                        reason='catch_up_deferred_to_later_cycle')
+        started_offset = facts_reader.offset
+        facts = facts_reader.refresh(max_bytes=allowance)
+        if backlog > COMPACT_STEADY_BYTES:
+            compact_catch_up_spent(guard, facts_reader.offset - started_offset)
         if not facts['caught_up']:
             return dict(result, phase='scanning', scanned_bytes=facts['offset'],
                         total_bytes=path.lstat().st_size, original_clock_retained=True,
@@ -1048,8 +1095,32 @@ def build_guard_class(base):
                     'native_proof_sha256': life.digest(life.canonical({'turn': turn, 'goal': goal}))}
 
         def capture(self, state):
+            # Keep the original per-capture process cache for the Codex pass;
+            # every hit still re-reads birth, process group and parent.
+            owner = self._capture_process_cache is None
+            if owner:
+                self._capture_process_cache = {}
+                self._capture_tty_inventory = None
+            self._compact_catch_up = {'bytes': COMPACT_CYCLE_BYTES, 'deadline': None,
+                                      'deferred': 0, 'scanned': 0}
+            try:
+                result = self._capture_codex(state)
+                budget = self._compact_catch_up
+                result['codex_compact_catch_up'] = {
+                    'mode': 'read_only', 'cycle_bytes': COMPACT_CYCLE_BYTES,
+                    'cycle_seconds': COMPACT_CYCLE_SECONDS, 'scanned_bytes': budget['scanned'],
+                    'deferred_panels': budget['deferred']}
+                return result
+            finally:
+                self._compact_catch_up = None
+                if owner:
+                    self._capture_process_cache = None
+                    self._capture_tty_inventory = None
+
+        def _capture_codex(self, state):
             result = super().capture(state)
-            config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+            import ccc_herdr_guard as transport
+            config = transport.observed_config(self.guard_config['ccc_config'])
             shared_attempts = None
             for row in result['agents']:
                 if row.get('agent') != 'codex' or not row.get('process_bound'):

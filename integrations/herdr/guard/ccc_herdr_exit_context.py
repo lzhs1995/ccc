@@ -29,6 +29,17 @@ def need(condition, reason):
         raise ValueError(reason)
 
 
+def same_volume_inodes(recorded_dir, recorded_state, live_dir, live_state):
+    """Allow APFS minor st_dev re-enumeration across reboots when persistent inodes match."""
+    return (isinstance(recorded_dir, (list, tuple)) and len(recorded_dir) == 2
+            and isinstance(recorded_state, (list, tuple)) and len(recorded_state) == 2
+            and all(type(n) is int and n >= 0 for n in (*recorded_dir, *recorded_state))
+            and recorded_dir[0] == recorded_state[0]
+            and live_dir[0] == live_state[0]
+            and recorded_dir[1] == live_dir[1] > 0
+            and recorded_state[1] == live_state[1] > 0)
+
+
 def codex_child_environment(source):
     environment = dict(source)
     if environment.get('HERDR_ENV') == '1' and environment.get('HERDR_PANE_ID'):
@@ -409,8 +420,11 @@ class ExitContextMonitor:
             need(value.get('schema') == 'ccc-exit-context-index-v2'
                  and isinstance(value.get('entries'), dict)
                  and len(value['entries']) <= self.limit
-                 and value.get('directory_identity') == list(directory.identity)
-                 and value.get('state_identity') == list(state_directory.identity),
+                 and ((value.get('directory_identity') == list(directory.identity)
+                       and value.get('state_identity') == list(state_directory.identity))
+                      or same_volume_inodes(
+                          value.get('directory_identity'), value.get('state_identity'),
+                          directory.identity, state_directory.identity)),
                  'invalid_context_index_or_directory')
             self.index, self.index_raw = value, raw
         need(raw == self.index_raw, 'context_index_external_change')
@@ -554,7 +568,9 @@ class ExitContextMonitor:
         owner_recheck(); state_directory.check(); directory.check()
         need(self._read_index(directory) == self.index_raw, 'context_index_external_change')
         receipt = store_once(self.directory, document, pinned=directory)
-        value = dict(self.index, entries=dict(self.index['entries']))
+        value = dict(self.index, entries=dict(self.index['entries']),
+                     directory_identity=list(directory.identity),
+                     state_identity=list(state_directory.identity))
         value['entries'][key] = {'identity': identity, 'sha256': receipt['sha256'],
                                  'capture_owner': self.provenance}
         raw = canonical(value) + b'\n'

@@ -56,6 +56,40 @@ def regular_bytes(path):
     return raw
 
 
+_PINNED_DIGESTS = {}
+
+
+def _inode_key(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink, info.st_uid)
+
+
+def pinned_digest(path, *, parent_verified=False):
+    """SHA-256 of a verified source, re-read only after its inode metadata changes.
+
+    A miss performs the complete regular_bytes() verification. A hit still
+    requires the same canonical path and the same device, inode, size, mtime,
+    ctime, mode, link count and owner that were proved when the bytes were read.
+    parent_verified means the caller has just proved every parent directory
+    canonical, so the hit checks only the final (non-link) component.
+    """
+    path = Path(path)
+    info = path.lstat()
+    hit = _PINNED_DIGESTS.get(str(path))
+    if (hit is not None and hit[0] == _inode_key(info)
+            and (parent_verified and stat.S_ISREG(info.st_mode)
+                 or path.absolute() == path.resolve(strict=True))):
+        return hit[1]
+    raw = regular_bytes(path)
+    value = sha(raw)
+    after = path.lstat()
+    if _inode_key(after) == _inode_key(info):
+        if len(_PINNED_DIGESTS) >= 4096:
+            _PINNED_DIGESTS.clear()
+        _PINNED_DIGESTS[str(path)] = (_inode_key(after), value)
+    return value
+
+
 def verify_pair(config):
     root = Path(config['dependency_runtime'])
     if not root.is_absolute() or root != root.resolve(strict=True):
@@ -79,7 +113,8 @@ def verify_pair(config):
             raise ValueError('Linked or special runtime member')
         if path.name == 'manifest.json' and path.parent == root:
             continue
-        actual[path.relative_to(root).as_posix()] = sha(regular_bytes(path))
+        # sorted() yields each directory, checked canonical above, before its files.
+        actual[path.relative_to(root).as_posix()] = pinned_digest(path, parent_verified=True)
     mac = sorted([name.removeprefix('mac/source/'), digest]
                  for name, digest in actual.items() if name.startswith('mac/source/'))
     mac_pin = {'source': 'mac/source', 'files': len(mac), 'sha256': sha(canonical(mac))}
@@ -111,7 +146,7 @@ def loaded_origins(members):
         spec = getattr(module, '__spec__', None)
         if (origin not in paths or getattr(spec, 'origin', None) != origin
                 or getattr(spec, 'loader', None) is None
-                or sha(regular_bytes(origin)) != paths[origin]):
+                or pinned_digest(origin) != paths[origin]):
             raise ValueError('Foreign or changed loaded dependency: ' + name)
         result[name] = {'path': origin, 'sha256': paths[origin], 'spec_origin': spec.origin}
     return result

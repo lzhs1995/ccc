@@ -29,6 +29,8 @@ sys.dont_write_bytecode = True
 import ccc_herdr_lifecycle as life
 
 READ_METHODS = frozenset({'session.snapshot', 'pane.process_info', 'pane.read'})
+CMUX_SOCKET_CLIENTS = frozenset({'/opt/homebrew/bin/cmux', '/usr/local/bin/cmux',
+                                 '/Applications/cmux.app/Contents/Resources/bin/cmux'})
 from ccc_public_protection import PUBLIC_PROTECTED_PID, PUBLIC_PROTECTED_SURFACE
 PROTECTED_PID = PUBLIC_PROTECTED_PID
 PROTECTED_SURFACE = PUBLIC_PROTECTED_SURFACE
@@ -423,6 +425,22 @@ def submit_with_fallback(endpoint, server, pane_id, message, scope, attempt,
         return response  # Proven first refusal, zero second payloads.
 
 
+_OBSERVED_CONFIG = {'raw': None, 'value': None}
+
+
+def observed_config(path):
+    """Parse the current control file once per distinct byte content.
+
+    The bytes are read on every call; only an identical file reuses the parsed
+    value. Callers are read-only observations; input paths parse afresh.
+    """
+    raw = Path(path).read_bytes()
+    if raw != _OBSERVED_CONFIG['raw']:
+        value = json.loads(raw)
+        _OBSERVED_CONFIG.update(raw=raw, value=value)
+    return _OBSERVED_CONFIG['value']
+
+
 def policy(config, endpoint):
     if endpoint.get('discovered_read_only') is True:
         return False, 'discovered_endpoint_monitor_only'
@@ -527,6 +545,20 @@ def receipt(intent):
     return None
 
 
+def _tty_inventory():
+    inventory = {}
+    with os.scandir('/dev') as devices:
+        for count, device in enumerate(devices, 1):
+            if count > 4096:
+                raise RuntimeError('Native terminal device inventory exceeds bound')
+            if not re.fullmatch(r'ttys\d+', device.name):
+                continue
+            info = device.stat(follow_symlinks=False)
+            if stat.S_ISCHR(info.st_mode):
+                inventory.setdefault(info.st_rdev, []).append((device.name, info))
+    return inventory
+
+
 def native_terminal_name(observer, process):
     """Resolve the controlling PTY by kernel device identity, without ps.
 
@@ -548,16 +580,14 @@ def native_terminal_name(observer, process):
                 info.misc[3], info.misc[4])
 
     before = kernel()
-    matches = []
-    with os.scandir('/dev') as devices:
-        for count, device in enumerate(devices, 1):
-            if count > 4096:
-                raise RuntimeError('Native terminal device inventory exceeds bound')
-            if not re.fullmatch(r'ttys\d+', device.name):
-                continue
-            info = device.stat(follow_symlinks=False)
-            if stat.S_ISCHR(info.st_mode) and info.st_rdev == before[4]:
-                matches.append((device.name, info))
+    # One /dev inventory per capture; each lookup still re-stats its device.
+    # A device absent from a reused inventory forces one fresh scan.
+    inventory = getattr(observer, '_capture_tty_inventory', None)
+    if inventory is None or before[4] not in inventory:
+        inventory = _tty_inventory()
+        if getattr(observer, '_capture_process_cache', None) is not None:
+            observer._capture_tty_inventory = inventory
+    matches = inventory.get(before[4], [])
     if len(matches) != 1:
         raise RuntimeError('Native terminal device is missing or ambiguous')
     name, device = matches[0]
@@ -1028,6 +1058,7 @@ def build_guard_class(original):
             self._discovery = None
             self._last_discovery = float('-inf')
             self._capture_process_cache = None
+            self._capture_tty_inventory = None
             self.journal = life.NativeJournal(Path(config['ccc_config']).parent / 'claude-events.jsonl')
 
         def process(self, pid):
@@ -1053,7 +1084,9 @@ def build_guard_class(original):
 
         def cmux_membership(self, endpoint):
             cmux_bin = str(self.config.get('cmux_binary', ''))
-            if cmux_bin in {'/opt/homebrew/bin/cmux', '/usr/local/bin/cmux'}:
+            # The registered binary is the app bundle's CLI; it reads the same
+            # cmux.sock system.tree that this direct request reads.
+            if cmux_bin in CMUX_SOCKET_CLIENTS:
                 sock_candidates = []
                 env_sock = os.environ.get('CMUX_SOCKET_PATH')
                 if env_sock:
@@ -1163,11 +1196,17 @@ def build_guard_class(original):
             return value['result']
 
         def capture(self,state):
-            self._capture_process_cache = {}
+            # A subclass may already own the per-capture caches for its pass.
+            owner = self._capture_process_cache is None
+            if owner:
+                self._capture_process_cache = {}
+                self._capture_tty_inventory = None
             try:
                 return self._capture_impl(state)
             finally:
-                self._capture_process_cache = None
+                if owner:
+                    self._capture_process_cache = None
+                    self._capture_tty_inventory = None
 
         def _capture_impl(self,state):
             settings = self.guard_config.get('discovery', {})
@@ -1219,7 +1258,7 @@ def build_guard_class(original):
                     row['native_reader_reason'] = None
                     text = self.screens.get((row['session'],row['pane_id']),'')
                     row['draft_observation'] = life.composer_state(text,'claude')
-                    config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+                    config = observed_config(self.guard_config['ccc_config'])
                     enabled, _ = policy(config,endpoint)
                     allowed, reason = life.admission(view,text,enabled=enabled)
                     row.update(continuation_eligible=allowed,recovery_reason=reason,
@@ -1231,7 +1270,7 @@ def build_guard_class(original):
                     row.update(native_reader_available=False,native_reader_reason=str(error)[:160],
                                continuation_eligible=False,recovery_reason='native_evidence_held')
                 row['claude_reader_health'] = claude_reader_health(row, current, process, time.time())
-            current_config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+            current_config = observed_config(self.guard_config['ccc_config'])
             armed = self.guard_config.get('armed') and current_config.get('mode') == 'armed'
             result.update(schema='ccc-herdr-observation-v174',mode='armed' if armed else 'read_only',
                           native_journal_error=self.journal.error,

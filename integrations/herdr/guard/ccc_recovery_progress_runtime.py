@@ -197,12 +197,19 @@ class ProgressMonitor:
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
                     or st.st_size > 16 * 1024 * 1024):
                 raise ValueError('original progress ledger unsafe or over bound')
+            # The guard replaces this ledger atomically; an unchanged inode and
+            # timestamps mean the same read-only attempts mapping.
+            identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            cached = getattr(self, '_ledger_cache', None)
+            if cached is not None and cached[0] == identity:
+                return cached[1]
             raw = stream.read(16 * 1024 * 1024 + 1)
         if len(raw) > 16 * 1024 * 1024:
             raise ValueError('original progress ledger over bound')
         d = progress.decode(raw)
         if d.get('schema') != 'herdr-codex-input-ledger-v176' or not isinstance(d.get('attempts'), dict) or len(d['attempts']) > 4096:
             raise ValueError('original progress ledger schema changed')
+        self._ledger_cache = (identity, d['attempts'])
         return d['attempts']
 
     def tick(self, snapshot, claude_attempts=None):
