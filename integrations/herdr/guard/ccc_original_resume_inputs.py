@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 import re
 
-from ccc_herdr_exit_context import SCHEMA, PROTECTED, need
+from ccc_herdr_exit_context import SCHEMA, PROTECTED, codex_child_environment, need
 from ccc_resume_metadata import logical_fidelity
 from ccc_resume_branch import MODEL_KEYS
 
@@ -72,7 +72,7 @@ def normalized_plan(document, settings, metadata):
     need(Path(binary).is_absolute(), 'original_client_path_not_absolute')
     return dict(schema='ccc-original-resume-normalized-inputs-v1',
         session_id=session_id, binding=binding, argv=[binary, *retained, 'resume', session_id],
-        cwd=cwd, environment=original['environment'],
+        cwd=cwd, environment=codex_child_environment(original['environment']),
         binary_sha256=document['executable_sha256'],
         original_argv_sha256=hashlib.sha256(json.dumps(argv, separators=(',', ':')).encode()).hexdigest(),
         removed_startup_overrides=removed, model_restore_mode='RestoreFromThread',

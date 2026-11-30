@@ -222,6 +222,7 @@ def goal_admission(endpoint, turn, goal, *, compact=False, completed_repair=None
 
 
 def native_admission(endpoint, process, turn, goal, *, compact_continue=False, completed_repair=None, request_attempts=None):
+    from ccc_codex_queue import native_retry_status_kind
     import cmux_codex_watch as original
     if (not isinstance(turn, dict) or turn.get('pid') != process['pid']
             or turn.get('birth') != process['birth'] or not turn.get('session_id')
@@ -235,7 +236,9 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
         return False, 'native_terminal_outside_process_lifecycle', None
     error = turn.get('error')
     message = error.get('message') if isinstance(error, dict) else None
-    kind = original._match_error_block(message) if isinstance(message, str) else None
+    kind = native_retry_status_kind(error)
+    if kind is None and isinstance(message, str):
+        kind = original._match_error_block(message)
     if not compact_continue and error is None and goal.get('status') == 'active':
         # A successful single turn can finish while the user's native Goal is
         # still active. It is continuation authority only for the authentic
@@ -254,8 +257,7 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
     if compact_continue:
         if error:
             return False, 'original_compact_not_successful', kind
-    elif (not isinstance(message, str)
-          or kind not in original.PROVIDER_RETRYABLE | {'stream'}
+    elif (kind not in original.PROVIDER_RETRYABLE | {'stream'}
           or not original._is_recovery_candidate(original.ScreenState(
               'recoverable_error', error_type=kind, message_kind='codex'))):
         return False, 'native_terminal_not_retryable', kind

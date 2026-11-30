@@ -1534,7 +1534,15 @@ class BatchWorker:
             self.cache.close()
 
 
-def relevant_job_ids(config_path, config):
+def _job_identity(path):
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def relevant_job_ids(config_path, config, terminal_cache=None):
     ids = set()
     for rule in config.get("workspace_rules", []):
         ids.update(rule.get(key) for key in ("active_batch_id", "last_batch_id") if rule.get(key))
@@ -1546,10 +1554,24 @@ def relevant_job_ids(config_path, config):
     # Include every historical/partial batch in authorized pools, not only
     # last_batch_id. This also catches late registrations from an old worker.
     workspaces = {r.get("workspace_id") for r in config.get("workspace_rules", [])}
+    current = {}
     for path in (Path(config_path).parent / "workspace-batches").glob("*/job.json"):
+        if terminal_cache is not None:
+            identity = _job_identity(path)
+            if identity is None:
+                continue
+            if terminal_cache.get(path) == identity:
+                current[path] = identity
+                continue
         job = core.load_json(path, {})
-        if job.get("workspace_id") in workspaces and job.get("status") not in {"complete", "workspace_closed"}:
+        if job.get("status") in {"complete", "workspace_closed"}:
+            if terminal_cache is not None and _job_identity(path) == identity:
+                current[path] = identity
+        elif job.get("workspace_id") in workspaces:
             ids.add(path.parent.name)
+    if terminal_cache is not None:
+        terminal_cache.clear()
+        terminal_cache.update(current)
     return sorted(ids)
 
 
@@ -1561,6 +1583,7 @@ class BatchReconciler:
         self.stop = threading.Event()
         self.workers, self.launched = OrderedDict(), {}
         self._config_cache = None
+        self._terminal_jobs = {}
         self.thread = threading.Thread(target=self._run, name="ccc-batch-reconcile", daemon=True)
 
     def _config(self):
@@ -1604,7 +1627,7 @@ class BatchReconciler:
 
     def cycle(self):
         config = self._config()
-        ids = relevant_job_ids(self.path, config)
+        ids = relevant_job_ids(self.path, config, self._terminal_jobs)
         membership = None
         for jid in ids:
             if self.stop.is_set():

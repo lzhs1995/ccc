@@ -20,6 +20,8 @@ import time
 import uuid
 import weakref
 
+from ccc_provider_retry import BLOCKED as PROVIDER_BLOCKED, structured_error_type
+
 
 def epoch(value):
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
@@ -76,6 +78,30 @@ def task_snapshot(path, session_id):
             "signature": [after.st_ino, after.st_size, after.st_mtime_ns]}
 
 
+def _retryable_completed_error(error):
+    if not isinstance(error, dict):
+        return False
+    info = error.get("codex_error_info")
+    failed = info.get("response_too_many_failed_attempts") if isinstance(info, dict) else None
+    status = failed.get("http_status_code") if isinstance(failed, dict) else None
+    message = error.get("message")
+    message = message if isinstance(message, str) else ""
+    kind = structured_error_type(message)
+    if kind in PROVIDER_BLOCKED or status in (401, 403, 413):
+        return False
+    if type(status) is int:
+        if status == 400:
+            return kind in {"upstream_invalid", "resource_mismatch", "invalid_encrypted_content", "encrypted_function_output"}
+        if status == 429:
+            return True
+    normalized = " ".join(message.lower().split())
+    if status is None and re.fullmatch(
+            r"exceeded retry limit, last status: 429 too many requests(?:, request id: [a-z0-9-]+)?",
+            normalized):
+        return True
+    return _retryable_completed_message(normalized)
+
+
 def _retryable_completed_message(message):
     normalized = " ".join(message.lower().split())
     # Native task_complete may contain only the transport cause, without the
@@ -94,9 +120,7 @@ def completed_error(path, session_id, now):
     latest = task_snapshot(path, session_id)
     if not latest or latest["kind"] != "task_complete":
         return None
-    error = latest["error"]
-    message = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
-    if not _retryable_completed_message(message):
+    if not _retryable_completed_error(latest["error"]):
         return None
     completed = latest["at"]
     if not 5 <= now - completed <= 24 * 3600:
@@ -706,9 +730,7 @@ class QueueRecovery:
         turn = self.current_turn(target)
         if not turn or turn.get("kind") != "task_complete":
             return None
-        error = turn.get("error")
-        message = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
-        if (not _retryable_completed_message(message)
+        if (not _retryable_completed_error(turn.get("error"))
                 or not 5 <= time.time() - turn["at"] <= 24 * 3600):
             return None
         return {"session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],

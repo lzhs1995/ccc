@@ -228,7 +228,7 @@ class BatchMembershipTests(unittest.TestCase):
         self.false_closed()
         reconciler = batch.BatchReconciler(self.config, self.client)
         self.addCleanup(lambda: [w.cache.close() for w in reconciler.workers.values()])
-        def changed_authorization(path, config):
+        def changed_authorization(path, config, terminal_cache):
             self.store.mutate(lambda c: c['workspace_rules'][0].pop('active_batch_id'))
             return [self.job['job_id']]
         with patch.object(batch, 'relevant_job_ids', side_effect=changed_authorization), \

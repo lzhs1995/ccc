@@ -29,6 +29,14 @@ def need(condition, reason):
         raise ValueError(reason)
 
 
+def codex_child_environment(source):
+    environment = dict(source)
+    if environment.get('HERDR_ENV') == '1' and environment.get('HERDR_PANE_ID'):
+        # Herdr matches the Codex name exactly; the native release can have an architecture suffix.
+        environment['HERDR_AGENT'] = 'codex'
+    return environment
+
+
 def sid(value):
     need(isinstance(value, str) and str(uuid.UUID(value)) == value,
          'noncanonical_original_sid')

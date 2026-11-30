@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from claude_ccc_protocol import EVENT_JOURNAL_PATH, EVENT_SOCKET_PATH
 import ccc_observation as observation_health
 import ccc_network_client as network_health
-from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery
+from ccc_codex_queue import CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery
 from ccc_native_processes import NativeProcessIndex
 from ccc_scheduling import CoalescingWriter, SnapshotCache, SnapshotClient, SurfaceScheduler
 
@@ -61,7 +61,7 @@ DEFAULT_LABEL = f"{LABEL_PREFIX}.{APP_NAME}"
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_APP_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
 DEFAULT_RUNTIME_ROOT = DEFAULT_APP_DIR / "runtime"
-RUNTIME_FILES = ("cmux_codex_watch.py", "claude_ccc_protocol.py", "claude_ccc_event_hook.py", "ccc_observation.py", "ccc_scheduling.py", "ccc_codex_queue.py", "ccc_codex_goal.py", "ccc_workspace_batch.py", "ccc_inventory.py", "ccc_batch_guard.py", "ccc_guard_transport.py", "ccc_guard_watchdog.py", "ccc_guard_scope.py", "ccc_guard_migration.py", "ccc_codex_launcher.py", "ccc_network_client.py", "ccc_network_guard.py", "ccc_mihomo.py", "ccc_native_processes.py", "ccc_access_budget.py", "ccc_access_gateway.py", "ccc_access_service.py")
+RUNTIME_FILES = ("cmux_codex_watch.py", "claude_ccc_protocol.py", "claude_ccc_event_hook.py", "ccc_observation.py", "ccc_scheduling.py", "ccc_codex_queue.py", "ccc_provider_retry.py", "ccc_codex_goal.py", "ccc_workspace_batch.py", "ccc_inventory.py", "ccc_batch_guard.py", "ccc_guard_transport.py", "ccc_guard_watchdog.py", "ccc_guard_scope.py", "ccc_guard_migration.py", "ccc_codex_launcher.py", "ccc_network_client.py", "ccc_network_guard.py", "ccc_mihomo.py", "ccc_native_processes.py", "ccc_access_budget.py", "ccc_access_gateway.py", "ccc_access_service.py")
 DEFAULT_LOG_DIR = Path.home() / "Library" / "Logs" / APP_NAME
 DEFAULT_CONFIG_PATH = DEFAULT_APP_DIR / "config.json"
 DEFAULT_STATE_PATH = DEFAULT_APP_DIR / "state.json"
@@ -4279,12 +4279,30 @@ TRANSPARENT_PROGRAMS = {"sleep"}
 
 
 def _is_codex_process(stem: str, basename: str, path: str) -> bool:
-    """The one rule that must never loosen: it gates workspace-pool discovery.
-
-    ``codex-code-mode`` ships in the same directory and is a different program,
-    so the match stays exact on both the reported name and the path basename.
-    """
-    return stem == "codex" and (not path or basename == "codex")
+    """Recognize the configured client even when Darwin truncates its comm."""
+    if not path:
+        return stem == "codex"
+    if basename not in CODEX_NATIVE_NAMES or stem not in {basename, basename[:15]}:
+        return False
+    if stem == "codex" and path in {
+        "/bin/codex", "/bin/codex.exe", "/usr/bin/codex", "/usr/local/bin/codex", "/opt/homebrew/bin/codex",
+    }:
+        return True
+    executable = Path(path)
+    if not executable.is_absolute() or not os.access(executable, os.X_OK):
+        return False
+    from ccc_batch_guard import native_binary
+    try:
+        reported = executable.resolve(strict=True)
+        if not reported.is_file() or reported.name not in CODEX_NATIVE_NAMES:
+            return False
+        # The active toolchain can move ahead of the batch launcher's saved path.
+        installed = Path.home() / ".local/bin/codex"
+        if installed.is_file() and reported == installed.resolve(strict=True):
+            return True
+        return str(reported) == native_binary()
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 # Ordered most-specific first.  ``path`` is the primary evidence: cmux reports
