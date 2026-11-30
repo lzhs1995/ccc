@@ -938,15 +938,8 @@ def _herdr_placement_matches(endpoint, pane, environment):
 
 def _extract_resume_id(argv, kind):
     if kind == 'codex':
-        options = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-        if 'resume' in options:
-            idx = options.index('resume')
-            if idx + 1 < len(options):
-                try:
-                    return str(uuid.UUID(options[idx + 1]))
-                except (ValueError, TypeError):
-                    return None
-        return None
+        from ccc_native_processes import local_resume_id
+        return local_resume_id(argv)
     from ccc_herdr_observer import resume_id
     return resume_id(argv, kind)
 

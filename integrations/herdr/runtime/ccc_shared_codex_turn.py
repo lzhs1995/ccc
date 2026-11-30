@@ -184,16 +184,8 @@ def _pid_cwd(pid):
 
 
 def _extract_argv_resume(argv):
-    options = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-    if 'resume' in options:
-        idx = options.index('resume')
-        if idx + 1 < len(options):
-            try:
-                import uuid
-                return str(uuid.UUID(options[idx + 1]))
-            except (ValueError, TypeError):
-                return None
-    return None
+    from ccc_native_processes import local_resume_id
+    return local_resume_id(argv)
 
 
 def _unattended_appserver_sid(pid, process, root):
