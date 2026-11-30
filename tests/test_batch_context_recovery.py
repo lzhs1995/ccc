@@ -250,6 +250,56 @@ class BatchContextRecoveryTests(unittest.TestCase):
 class BatchHistoryCostTests(unittest.TestCase):
     setUp = fixtures.WorkspaceBatchTests.setUp
 
+    def test_reconciler_skips_unchanged_terminal_history_between_cycles(self):
+        wid, jid = str(uuid.uuid4()), str(uuid.uuid4())
+        config = {'workspace_rules': [{'workspace_id': wid}]}
+        path = batch.job_path(self.config, jid)
+        core.atomic_write_json(path, {'id': jid, 'workspace_id': wid, 'status': 'workspace_closed'})
+        reconciler = batch.BatchReconciler(self.config, self.client, launch=False)
+        with patch.object(reconciler, '_config', return_value=config), \
+                patch.object(core, 'load_json', wraps=core.load_json) as load:
+            reconciler.cycle()
+            self.assertTrue(any(c.args[0] == path for c in load.call_args_list))
+            load.reset_mock()
+            reconciler.cycle()
+            self.assertFalse(any(c.args[0] == path for c in load.call_args_list))
+
+    def test_explicit_job_references_survive_terminal_cache(self):
+        wid, last, held = (str(uuid.uuid4()) for _ in range(3))
+        rule = {'workspace_id': wid}
+        config = {'workspace_rules': [rule]}
+        for jid in (last, held):
+            core.atomic_write_json(batch.job_path(self.config, jid),
+                                   {'id': jid, 'workspace_id': wid, 'status': 'complete'})
+        cache = {}
+        self.assertEqual(batch.relevant_job_ids(self.config, config, cache), [])
+        rule.update(last_batch_id=last, batch_start_holds={'surface': {'job_id': held}})
+        self.assertEqual(set(batch.relevant_job_ids(self.config, config, cache)), {last, held})
+
+    def test_terminal_cache_detects_replaced_new_and_removed_jobs(self):
+        wid, jid, added = (str(uuid.uuid4()) for _ in range(3))
+        config = {'workspace_rules': [{'workspace_id': wid}]}
+        cache = {}
+        path = batch.job_path(self.config, jid)
+        job = {'id': jid, 'workspace_id': wid, 'status': 'complete'}
+        core.atomic_write_json(path, job)
+        self.assertEqual(batch.relevant_job_ids(self.config, config, cache), [])
+        # The parent fleet directory, mtime and file size may all stay unchanged.
+        before = path.stat()
+        replacement = path.with_suffix('.replacement')
+        replacement.write_bytes(path.read_bytes().replace(b'"complete"', b'"running" '))
+        os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+        replacement.replace(path)
+        self.assertEqual(path.stat().st_size, before.st_size)
+        self.assertEqual(batch.relevant_job_ids(self.config, config, cache), [jid])
+        other = batch.job_path(self.config, added)
+        core.atomic_write_json(other, dict(job, id=added, status='pending'))
+        self.assertEqual(set(batch.relevant_job_ids(self.config, config, cache)), {jid, added})
+        path.unlink()
+        self.assertEqual(batch.relevant_job_ids(self.config, config, cache), [added])
+        core.atomic_write_json(path, dict(job, status='pending'))
+        self.assertEqual(set(batch.relevant_job_ids(self.config, config, cache)), {jid, added})
+
     def test_finished_history_does_not_multiply_config_validation_or_worker_caches(self):
         rules = []
         old_files = {}

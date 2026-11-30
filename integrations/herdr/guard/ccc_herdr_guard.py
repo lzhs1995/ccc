@@ -29,6 +29,8 @@ sys.dont_write_bytecode = True
 import ccc_herdr_lifecycle as life
 
 READ_METHODS = frozenset({'session.snapshot', 'pane.process_info', 'pane.read'})
+CMUX_SOCKET_CLIENTS = frozenset({'/opt/homebrew/bin/cmux', '/usr/local/bin/cmux',
+                                 '/Applications/cmux.app/Contents/Resources/bin/cmux'})
 from ccc_public_protection import PUBLIC_PROTECTED_PID, PUBLIC_PROTECTED_SURFACE
 PROTECTED_PID = PUBLIC_PROTECTED_PID
 PROTECTED_SURFACE = PUBLIC_PROTECTED_SURFACE
@@ -423,6 +425,22 @@ def submit_with_fallback(endpoint, server, pane_id, message, scope, attempt,
         return response  # Proven first refusal, zero second payloads.
 
 
+_OBSERVED_CONFIG = {'raw': None, 'value': None}
+
+
+def observed_config(path):
+    """Parse the current control file once per distinct byte content.
+
+    The bytes are read on every call; only an identical file reuses the parsed
+    value. Callers are read-only observations; input paths parse afresh.
+    """
+    raw = Path(path).read_bytes()
+    if raw != _OBSERVED_CONFIG['raw']:
+        value = json.loads(raw)
+        _OBSERVED_CONFIG.update(raw=raw, value=value)
+    return _OBSERVED_CONFIG['value']
+
+
 def policy(config, endpoint):
     if endpoint.get('discovered_read_only') is True:
         return False, 'discovered_endpoint_monitor_only'
@@ -527,6 +545,20 @@ def receipt(intent):
     return None
 
 
+def _tty_inventory():
+    inventory = {}
+    with os.scandir('/dev') as devices:
+        for count, device in enumerate(devices, 1):
+            if count > 4096:
+                raise RuntimeError('Native terminal device inventory exceeds bound')
+            if not re.fullmatch(r'ttys\d+', device.name):
+                continue
+            info = device.stat(follow_symlinks=False)
+            if stat.S_ISCHR(info.st_mode):
+                inventory.setdefault(info.st_rdev, []).append((device.name, info))
+    return inventory
+
+
 def native_terminal_name(observer, process):
     """Resolve the controlling PTY by kernel device identity, without ps.
 
@@ -548,16 +580,14 @@ def native_terminal_name(observer, process):
                 info.misc[3], info.misc[4])
 
     before = kernel()
-    matches = []
-    with os.scandir('/dev') as devices:
-        for count, device in enumerate(devices, 1):
-            if count > 4096:
-                raise RuntimeError('Native terminal device inventory exceeds bound')
-            if not re.fullmatch(r'ttys\d+', device.name):
-                continue
-            info = device.stat(follow_symlinks=False)
-            if stat.S_ISCHR(info.st_mode) and info.st_rdev == before[4]:
-                matches.append((device.name, info))
+    # One /dev inventory per capture; each lookup still re-stats its device.
+    # A device absent from a reused inventory forces one fresh scan.
+    inventory = getattr(observer, '_capture_tty_inventory', None)
+    if inventory is None or before[4] not in inventory:
+        inventory = _tty_inventory()
+        if getattr(observer, '_capture_process_cache', None) is not None:
+            observer._capture_tty_inventory = inventory
+    matches = inventory.get(before[4], [])
     if len(matches) != 1:
         raise RuntimeError('Native terminal device is missing or ambiguous')
     name, device = matches[0]
@@ -938,23 +968,29 @@ def _herdr_placement_matches(endpoint, pane, environment):
 
 def _extract_resume_id(argv, kind):
     if kind == 'codex':
-        options = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-        if 'resume' in options:
-            idx = options.index('resume')
-            if idx + 1 < len(options):
-                try:
-                    return str(uuid.UUID(options[idx + 1]))
-                except (ValueError, TypeError):
-                    return None
-        return None
+        from ccc_native_processes import local_resume_id
+        return local_resume_id(argv)
     from ccc_herdr_observer import resume_id
     return resume_id(argv, kind)
 
 
-def _select_herdr_foreground(processes, endpoint, pane, pgid):
+def _unlabelled_codex_pane(pane):
+    return (pane.get('agent') is None and pane.get('agent_session') is None
+            and all(isinstance(pane.get(key), str) and pane[key]
+                    for key in ('pane_id', 'terminal_id', 'workspace_id', 'tab_id')))
+
+
+def _select_herdr_foreground(processes, endpoint, pane, pgid, *, codex_binary=None):
     agents = [p for p in processes if p.get('agent_kind') in {'codex', 'claude'}]
+    expected = pane.get('agent')
+    if _unlabelled_codex_pane(pane) or pane.get('_ccc_codex_from_foreground') is True:
+        if (len(processes) != 1 or len(agents) != 1 or agents[0]['agent_kind'] != 'codex'
+                or not codex_binary or not Path(codex_binary).is_absolute()
+                or Path(agents[0]['executable']) != Path(codex_binary).resolve(strict=True)):
+            raise RuntimeError('Unlabelled pane lacks a unique trusted Codex foreground')
+        expected = 'codex'
     if (type(pgid) is not int or pgid <= 0 or len(agents) != 1
-            or agents[0]['agent_kind'] != pane['agent'] or agents[0]['pgid'] != pgid
+            or agents[0]['agent_kind'] != expected or agents[0]['pgid'] != pgid
             or not _herdr_placement_matches(endpoint, pane, agents[0]['environment'])):
         raise RuntimeError('Native foreground agent is missing, ambiguous or changed')
     return agents[0]
@@ -1022,6 +1058,7 @@ def build_guard_class(original):
             self._discovery = None
             self._last_discovery = float('-inf')
             self._capture_process_cache = None
+            self._capture_tty_inventory = None
             self.journal = life.NativeJournal(Path(config['ccc_config']).parent / 'claude-events.jsonl')
 
         def process(self, pid):
@@ -1047,7 +1084,9 @@ def build_guard_class(original):
 
         def cmux_membership(self, endpoint):
             cmux_bin = str(self.config.get('cmux_binary', ''))
-            if cmux_bin in {'/opt/homebrew/bin/cmux', '/usr/local/bin/cmux'}:
+            # The registered binary is the app bundle's CLI; it reads the same
+            # cmux.sock system.tree that this direct request reads.
+            if cmux_bin in CMUX_SOCKET_CLIENTS:
                 sock_candidates = []
                 env_sock = os.environ.get('CMUX_SOCKET_PATH')
                 if env_sock:
@@ -1092,7 +1131,8 @@ def build_guard_class(original):
             if view.get('pane_id') != pane['pane_id'] or not 1 <= len(candidates) <= 64:
                 raise RuntimeError('Foreground is missing, ambiguous or changed')
             processes = [self.process(candidate['pid']) for candidate in candidates]
-            process = _select_herdr_foreground(processes, endpoint, pane, view.get('foreground_process_group_id'))
+            process = _select_herdr_foreground(processes, endpoint, pane, view.get('foreground_process_group_id'),
+                codex_binary=self.guard_config.get('codex_binary'))
             argv = process['argv']
             current = process['pid']
             for _ in range(8):
@@ -1102,7 +1142,7 @@ def build_guard_class(original):
             else:
                 raise RuntimeError('Agent is not a child of the original Herdr server')
             process['tty'] = native_terminal_name(self, process)
-            process['native_resume_id'] = _extract_resume_id(argv, pane['agent'])
+            process['native_resume_id'] = _extract_resume_id(argv, process['agent_kind'])
             return process
 
         def cli(self, session, args):
@@ -1138,14 +1178,35 @@ def build_guard_class(original):
                         if sess_agent in {'codex', 'claude'}:
                             p['agent'] = sess_agent
                 self.pane_snapshots[session] = snap
+                # Only the capture view is projected. Inventory and final checks see raw labels.
+                if (self._capture_process_cache is not None and snap.get('protocol') == 22
+                        and snap.get('version') == '0.9.5' and isinstance(snap.get('panes'), list)
+                        and len(snap['panes']) <= 32):
+                    observed = []
+                    for pane in snap['panes']:
+                        if _unlabelled_codex_pane(pane):
+                            try:
+                                self.foreground(endpoint, pane, server)
+                            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                                pass
+                            else:
+                                pane = dict(pane, agent='codex', _ccc_codex_from_foreground=True)
+                        observed.append(pane)
+                    return dict(value['result'], snapshot=dict(snap, panes=observed))
             return value['result']
 
         def capture(self,state):
-            self._capture_process_cache = {}
+            # A subclass may already own the per-capture caches for its pass.
+            owner = self._capture_process_cache is None
+            if owner:
+                self._capture_process_cache = {}
+                self._capture_tty_inventory = None
             try:
                 return self._capture_impl(state)
             finally:
-                self._capture_process_cache = None
+                if owner:
+                    self._capture_process_cache = None
+                    self._capture_tty_inventory = None
 
         def _capture_impl(self,state):
             settings = self.guard_config.get('discovery', {})
@@ -1197,7 +1258,7 @@ def build_guard_class(original):
                     row['native_reader_reason'] = None
                     text = self.screens.get((row['session'],row['pane_id']),'')
                     row['draft_observation'] = life.composer_state(text,'claude')
-                    config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+                    config = observed_config(self.guard_config['ccc_config'])
                     enabled, _ = policy(config,endpoint)
                     allowed, reason = life.admission(view,text,enabled=enabled)
                     row.update(continuation_eligible=allowed,recovery_reason=reason,
@@ -1209,7 +1270,7 @@ def build_guard_class(original):
                     row.update(native_reader_available=False,native_reader_reason=str(error)[:160],
                                continuation_eligible=False,recovery_reason='native_evidence_held')
                 row['claude_reader_health'] = claude_reader_health(row, current, process, time.time())
-            current_config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+            current_config = observed_config(self.guard_config['ccc_config'])
             armed = self.guard_config.get('armed') and current_config.get('mode') == 'armed'
             result.update(schema='ccc-herdr-observation-v174',mode='armed' if armed else 'read_only',
                           native_journal_error=self.journal.error,

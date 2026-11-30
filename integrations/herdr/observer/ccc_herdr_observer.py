@@ -54,8 +54,9 @@ def placement_matches(endpoint, pane, environment):
 
 def resume_id(argv, kind):
     values = []
-    if kind == 'codex' and len(argv) > 2 and argv[1] == 'resume':
-        values = [argv[2]]
+    if kind == 'codex':
+        from ccc_native_processes import local_resume_id
+        return local_resume_id(argv)
     if kind == 'claude':
         values = [argv[i + 1] for i, option in enumerate(argv[:-1])
                   if option in {'--resume', '--session-id'}]
@@ -73,12 +74,8 @@ def interactive_kind(argv, executable):
     options = argv[1:argv.index('--')] if '--' in argv else argv[1:]
     native_names = {'codex', 'codex-aarch64-apple-darwin', 'codex-x86_64-apple-darwin'}
     if executable.name in native_names and Path(argv[0]).name in native_names:
-        if (any(a == '--remote' or a.startswith('--remote=') for a in options)
-                or set(options) & {'exec', 'e', 'review', 'mcp', 'mcp-server', 'app-server',
-                                   'login', 'logout', 'completion', 'sandbox', 'debug',
-                                   'apply', 'cloud', 'features', '--version', '-V', '--help', '-h'}):
-            return None
-        return 'codex'
+        from ccc_native_processes import local_interactive_command
+        return 'codex' if local_interactive_command(argv) is not None else None
     versions = Path.home() / '.local/share/claude/versions'
     if (executable.parent == versions and re.fullmatch(r'2\.\d+\.\d+', executable.name)
             and (Path(argv[0]).name in {'claude', 'claude-code'} or argv[0] == str(executable))):
@@ -150,10 +147,15 @@ class Observer:
         if digest(manifest) != config['dependency_manifest_sha256']:
             raise RuntimeError('Original CCC dependency manifest changed')
         files = json.loads(manifest.read_bytes())['files']
+        if 'ccc_native_processes.py' not in files:
+            raise RuntimeError('Codex argument parser missing from the paired runtime')
         for name, expected in files.items():
             if digest(runtime / name) != expected:
                 raise RuntimeError('Original CCC dependency changed: ' + name)
         sys.path.insert(0, str(runtime))
+        import ccc_native_processes
+        if Path(ccc_native_processes.__file__) != runtime / 'ccc_native_processes.py':
+            raise RuntimeError('Codex argument parser loaded outside the paired runtime')
         import ccc_guard_scope
         import ccc_codex_queue
         import ccc_codex_goal

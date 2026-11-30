@@ -27,6 +27,54 @@ def covered_prompt_payload(prefix="  "):
 
 
 class CodexReconnectRecoveryTests(unittest.TestCase):
+    def test_network_wait_needs_the_matching_native_failed_turn(self):
+        failure = "Connection failed: error sending request"
+        payload = grid_payload([
+            "■ exceeded retry limit, last status: 429 Too Many Requests", "",
+            "› 请继续", "", "• Reconnecting... waiting for network (1h 02m 03s • esc to interrupt)",
+            "  └ " + failure,
+        ])
+        client = FakeClient(payload, "\n".join(visible_lines(payload)))
+        with tempfile.TemporaryDirectory() as directory:
+            daemon = armed_daemon(directory, client)
+            native = daemon.codex_queue_recovery
+            turn = {"session_id": "original", "turn_id": "turn", "at": 900}
+            for kind, error in [(None, None), ("task_started", None), ("user_message", None),
+                                ("native_activity", None), ("task_complete", None),
+                                ("task_complete", {"message": "model_not_found"}),
+                                ("task_complete", {"message": "exceeded retry limit, last status: 429"}),
+                                ("task_complete", {"message": failure, "codex_error_info": {
+                                    "response_too_many_failed_attempts": {"http_status_code": 403}}})]:
+                with self.subTest(kind=kind, error=error):
+                    native.current_turn = lambda _: dict(turn, kind=kind, error=error) if kind else None
+                    daemon.process_once(client)
+                    self.assertFalse(client.sent)
+            native.current_turn = lambda _: dict(turn, kind="task_complete", error={"message": failure})
+            daemon.process_once(client)
+            self.assertEqual(len(client.sent), 1)
+            daemon.process_once(client)
+            self.assertEqual(len(client.sent), 1)
+
+    def test_network_wait_parser_keeps_later_reply_draft_and_timer_boundaries(self):
+        header = "• Reconnecting... waiting for network (1m 12s • esc to interrupt)"
+        error = "  └ Connection failed: error sending request"
+        prefix = ["■ exceeded retry limit, last status: 429 Too Many Requests", "", "› 请继续", ""]
+
+        def classify(rows, composer="placeholder"):
+            data = grid_payload(prefix + rows, composer=composer)
+            return core.classify_grid(core.Grid.from_rpc(data, "surface-uuid"))
+
+        state = classify([header, error])
+        later = classify([header.replace("12s", "13s"), error])
+        self.assertEqual((state.kind, state.error_type, state.network_wait_card),
+                         ("recoverable_error", "stream", True))
+        self.assertEqual((state.fingerprint, state.content_fingerprint),
+                         (later.fingerprint, later.content_fingerprint))
+        self.assertEqual(classify([header, error, "", "• Finished the analysis."]).kind, "error_superseded")
+        self.assertEqual(classify([header, error], composer="busy").kind, "composer_busy")
+        self.assertFalse(classify([header, "", error]).network_wait_card)
+        self.assertFalse(classify([header, error + " in a quoted example"]).network_wait_card)
+
     def test_typographic_apostrophe_recovers_but_preserves_input_guards(self):
         error = HIGH_DEMAND_TEXT.replace("'", "’")
         for options, expected in (({}, 'recoverable_error'), ({'composer': 'busy'}, 'composer_busy'),

@@ -1526,6 +1526,55 @@ class WatchTests(unittest.TestCase):
             self.assertEqual(client.sent, [])
             self.assertEqual(daemon.runtime["surface-uuid"].state, "queued_followup")
 
+    def test_process_once_resubmits_stranded_original_queue_after_native_429(self):
+        from ccc_codex_queue import QueueRecovery
+        message = "任务请继续"
+        error = "exceeded retry limit, last status: 429 Too Many Requests"
+        queue = ["• Queued follow-up inputs", "  ↳ " + message, "  alt + up to edit last queued message"]
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"HOME": directory}):
+            root = Path(directory).resolve()
+            client = FakeClient(grid_payload(queue, error=error), "■ " + error)
+            daemon = armed_daemon(directory, client)
+            recovery = QueueRecovery(root / "queue.json", root / "bindings.json", root, message)
+            daemon.codex_queue_recovery = recovery
+            surface, workspace = "surface-uuid", "workspace-uuid"
+            runtime = daemon.runtime.setdefault(surface, TargetRuntime())
+            runtime.send_count, runtime.delivery_status = 1, "confirmed"
+            sid = "original-codex"
+            rollout = root / "original.jsonl"
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 10))
+            rows = [{"type": "session_meta", "payload": {"id": sid}},
+                    {"type": "event_msg", "timestamp": stamp, "payload": {
+                        "type": "task_complete", "turn_id": "failed-turn", "error": {
+                            "message": error, "codex_error_info": {
+                                "response_too_many_failed_attempts": {"http_status_code": 429}}}}}]
+            rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            binding = {"surfaceId": surface, "workspaceId": workspace, "pid": 123,
+                       "pidStartSeconds": 42, "transcriptPath": str(rollout)}
+            recovery.bindings.write_text(json.dumps({"sessions": {sid: binding}}))
+
+            def edit(_workspace, _surface):
+                client.payload = grid_payload([], composer="busy")
+                grid = client.payload["render_grid"]
+                draft = next(item for item in grid["row_spans"] if item["text"] == "real user input")
+                draft.update(text=message, cell_width=len(message) * 2)
+                grid["cursor"]["column"] = 2 + draft["cell_width"]
+
+            client.edit_codex_queued_prompt = mock.Mock(side_effect=edit)
+            with mock.patch("ccc_codex_queue.process_matches", side_effect=lambda row: row == binding):
+                daemon.process_once(client)
+                self.assertEqual(runtime.state, "queue_recovery_submitted")
+                record, = json.loads(recovery.ledger.read_bytes()).values()
+                self.assertEqual((record["session_id"], record["turn_id"], record["phase"]),
+                                 (sid, "failed-turn", "submitted"))
+                # Replay the same stale frame after the five-second polling throttle expires.
+                client.payload = grid_payload(queue, error=error)
+                recovery.next_probe.clear()
+                daemon.process_once(client)
+            client.edit_codex_queued_prompt.assert_called_once_with(workspace, surface)
+            self.assertEqual(client.sent_keys, [(workspace, surface, "enter")])
+            self.assertEqual(client.sent, [])
+
     def test_renamed_queue_banner_is_recognized_as_queued_input(self):
         """Codex renamed the banner; gate 1 only knew the old wording.
 

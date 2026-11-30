@@ -10,26 +10,86 @@ import threading
 import time
 
 
+_VALUE_OPTIONS = {
+    "-c", "--config", "--enable", "--disable", "-i", "--image", "-m", "--model",
+    "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd",
+    "--add-dir", "-a", "--ask-for-approval",
+}
+_FLAGS = {
+    "--strict-config", "--oss", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox",
+    "--dangerously-bypass-hook-trust", "--yolo", "--worktree", "--search", "--no-alt-screen", "--no-daemon",
+}
+_OTHER_COMMANDS = {
+    "agents", "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin",
+    "app-server", "remote-control", "app", "completion", "update", "doctor", "sandbox",
+    "debug", "apply", "a", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db",
+    "unarchive", "cloud", "exec-server", "features", "help",
+}
+
+
+def local_interactive_command(argv):
+    """Return the local TUI command and positionals, or None for helpers/unknown syntax."""
+    if not argv:
+        return None
+    command, positionals = "interactive", []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        i += 1
+        if arg == "--":
+            positionals.extend(argv[i:])
+            break
+        if arg.startswith("-"):
+            if (arg in _FLAGS or (command in {"resume", "fork"} and arg in {"--all", "--last"})
+                    or (command == "resume" and arg == "--include-non-interactive")):
+                continue
+            if arg.startswith("--"):
+                option, attached, value = arg.partition("=")
+            else:
+                option, value = arg[:2], arg[2:]
+                attached = bool(value)
+                value = value.removeprefix("=")
+            if option not in _VALUE_OPTIONS:  # Includes remote/help/version and unknown options.
+                return None
+            if attached:
+                if not value:
+                    return None
+            else:
+                if i == len(argv) or argv[i].startswith("-"):
+                    return None
+                i += 1
+                if option in {"-i", "--image"}:
+                    # Clap consumes successive filenames only for the detached form.
+                    while i < len(argv) and not argv[i].startswith("-"):
+                        i += 1
+            continue
+        if command == "interactive":
+            if arg in _OTHER_COMMANDS:
+                return None
+            if arg in {"resume", "fork"}:
+                if positionals:
+                    return None
+                command = arg
+                continue
+        positionals.append(arg)
+    limit = 1 if command == "interactive" else 2
+    return (command, tuple(positionals)) if len(positionals) <= limit else None
+
+
 def local_processes():
     import ccc_guard_scope as scope
 
     rows = []
     for row in scope.scan():
-        if row.get("remote") or row.get("backend"):
+        # scan() also labels a literal prompt after "--" as remote. Recheck
+        # the current argv below; managed backends are independently excluded.
+        if row.get("backend"):
             continue
         try:
             argv, _ = scope.arguments(row["pid"])
         except (OSError, ValueError, RuntimeError):
             continue
-        options = argv[1:argv.index("--")] if "--" in argv else argv[1:]
-        # Conservative filtering also excludes noninteractive child commands
-        # launched by another agent in the same terminal. A missed hint keeps
-        # the existing cmux discovery path; it is never proof of process exit.
-        if (any(a == "--remote" or a.startswith("--remote=") for a in options)
-                or set(options) & {"exec", "e", "review", "mcp", "mcp-server", "app-server",
-                                   "login", "logout", "completion", "sandbox", "debug", "apply",
-                                   "cloud", "features", "--version", "-V", "--help", "-h"}
-                or scope.birth(row["pid"], codex=True) != row["birth"]):
+        if local_interactive_command(argv) is None or scope.birth(row["pid"], codex=True) != row["birth"]:
             continue
         rows.append(row)
     return rows

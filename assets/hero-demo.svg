@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="560" viewBox="0 0 1160 560" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">CCC — Session-Safe Continuation for cmux + Herdr</title>
+  <desc id="hero-desc">Synthetic offline terminal illustration showing CCC verifying native session state, resuming a rate-limited Codex pane once on the same session ID, preserving an unsent draft in an adjacent Claude pane, and updating the CCC Supervisor TUI.</desc>
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0c1821"/>
+      <stop offset="100%" stop-color="#11222e"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      @keyframes step1 { 0%, 24% { opacity: 1; } 25%, 100% { opacity: 0.42; } }
+      @keyframes step2 { 0%, 23% { opacity: 0.42; } 25%, 51% { opacity: 1; } 53%, 100% { opacity: 0.42; } }
+      @keyframes step3 { 0%, 50% { opacity: 0.42; } 52%, 77% { opacity: 1; } 79%, 100% { opacity: 0.42; } }
+      @keyframes step4 { 0%, 76% { opacity: 0.42; } 78%, 97% { opacity: 1; } 99%, 100% { opacity: 0.42; } }
+      @keyframes reveal2 { 0%, 22% { opacity: 0; transform: translateY(4px); } 27%, 95% { opacity: 1; transform: translateY(0); } 98%, 100% { opacity: 0; } }
+      @keyframes reveal3 { 0%, 49% { opacity: 0; transform: translateY(4px); } 54%, 95% { opacity: 1; transform: translateY(0); } 98%, 100% { opacity: 0; } }
+      @keyframes tuiEarly { 0%, 51% { opacity: 1; } 54%, 96% { opacity: 0; } 99%, 100% { opacity: 1; } }
+      @keyframes tuiLate { 0%, 51% { opacity: 0; } 54%, 96% { opacity: 1; } 99%, 100% { opacity: 0; } }
+      @keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0.15; } }
+      @keyframes shieldPulse { 0%, 22% { stroke-opacity: 0.45; } 26%, 52% { stroke-opacity: 1; } 56%, 100% { stroke-opacity: 0.6; } }
+      .s1 { animation: step1 12s infinite; }
+      .s2 { animation: step2 12s infinite; }
+      .s3 { animation: step3 12s infinite; }
+      .s4 { animation: step4 12s infinite; }
+      .r2 { animation: reveal2 12s infinite; }
+      .r3 { animation: reveal3 12s infinite; }
+      .tui-a { animation: tuiEarly 12s infinite; }
+      .tui-b { animation: tuiLate 12s infinite; }
+      .cursor { animation: cursorBlink 1.1s infinite; }
+      .shield-box { animation: shieldPulse 12s infinite; }
+      @media (prefers-reduced-motion: reduce) {
+        .s1, .s2, .s3, .s4, .r2, .r3, .tui-b, .cursor { animation: none !important; opacity: 1 !important; transform: none !important; }
+        .tui-a { animation: none !important; opacity: 0 !important; }
+      }
+    </style>
+  </defs>
+
+  <!-- Outer Window -->
+  <rect width="1160" height="560" rx="20" fill="url(#bg-grad)" stroke="#2c4a5c" stroke-width="2"/>
+  <path d="M0 46h1160" stroke="#223a48" stroke-width="1.5"/>
+
+  <!-- macOS Traffic Lights & Title -->
+  <circle cx="26" cy="23" r="6" fill="#ff5f56"/>
+  <circle cx="46" cy="23" r="6" fill="#ffbd2e"/>
+  <circle cx="66" cy="23" r="6" fill="#27c93f"/>
+  <text x="92" y="28" fill="#d8e7ef" font-size="13.5" font-weight="600" class="sans">cmux outer workspace · Herdr session: demo-fleet</text>
+  <rect x="888" y="10" width="252" height="26" rx="13" fill="#162d3b" stroke="#35586c" stroke-width="1"/>
+  <text x="1014" y="27" fill="#8fb0c2" font-size="11" font-weight="600" text-anchor="middle" letter-spacing="0.6" class="sans">SYNTHETIC OFFLINE ILLUSTRATION</text>
+
+  <!-- 4-Step Live Pipeline Header -->
+  <g class="sans" font-size="12" font-weight="600">
+    <g class="s1">
+      <rect x="24" y="58" width="262" height="32" rx="8" fill="#2d221c" stroke="#f59e0b" stroke-width="1.4"/>
+      <text x="155" y="79" fill="#fcd34d" text-anchor="middle">1. Detect 429 / Stream Drop</text>
+    </g>
+    <g class="s2">
+      <rect x="307" y="58" width="278" height="32" rx="8" fill="#133337" stroke="#66e1be" stroke-width="1.4"/>
+      <text x="446" y="79" fill="#83e8c9" text-anchor="middle">2. Verify Native JSONL &amp; Drafts</text>
+    </g>
+    <g class="s3">
+      <rect x="606" y="58" width="262" height="32" rx="8" fill="#182e42" stroke="#6cb9fa" stroke-width="1.4"/>
+      <text x="737" y="79" fill="#a0d1fb" text-anchor="middle">3. Resume Same SID Once</text>
+    </g>
+    <g class="s4">
+      <rect x="889" y="58" width="247" height="32" rx="8" fill="#25243c" stroke="#c3b4ff" stroke-width="1.4"/>
+      <text x="1012" y="79" fill="#d9cfff" text-anchor="middle">4. Reconcile Next-Turn Receipt</text>
+    </g>
+  </g>
+
+  <!-- Left Herdr Pane: Pane A (Codex 429 -> Verified Resume) -->
+  <rect x="24" y="104" width="546" height="322" rx="14" fill="#0b151d" stroke="#2d4d5e" stroke-width="1.5"/>
+  <path d="M24 138h546" stroke="#1e3542" stroke-width="1"/>
+  <circle cx="44" cy="121" r="4.5" fill="#66e1be"/>
+  <text x="58" y="126" fill="#e2eff6" font-size="12.5" font-weight="600" class="mono">[w1:p1] Codex CLI · sid: 019a-demo-a100</text>
+  <rect x="478" y="110" width="78" height="22" rx="11" fill="#163836"/>
+  <text x="517" y="125" fill="#66e1be" font-size="11" font-weight="700" text-anchor="middle" class="mono">ARMED</text>
+
+  <g class="mono" font-size="12.5">
+    <text x="42" y="164" fill="#9bc2d6">&gt; Run 50-shard regression in /Users/demo/workspace</text>
+    <text x="42" y="186" fill="#7d9bad">• Shard 37/50 running tests/test_supervisor.py ...</text>
+
+    <!-- 429 Card -->
+    <rect x="40" y="200" width="514" height="48" rx="8" fill="#291c18" stroke="#d97706" stroke-width="1.2"/>
+    <text x="54" y="220" fill="#fbbf24" font-weight="600">! 429 Too Many Requests — High demand (Retry-After: 8s)</text>
+    <text x="54" y="238" fill="#d6b48c" font-size="11.5">Native turn_aborted recorded · foreground child_procs = 0</text>
+
+    <!-- Step 2 Verification Card -->
+    <g class="r2">
+      <rect x="40" y="258" width="514" height="52" rx="8" fill="#102b2e" stroke="#66e1be" stroke-width="1.2"/>
+      <text x="54" y="278" fill="#66e1be" font-weight="600">✓ CCC Guard Passed All 5 Safety Gates</text>
+      <text x="54" y="297" fill="#a9dcd0" font-size="11.5">Same SID verified · Input box empty · Retry-After 8.0s elapsed</text>
+    </g>
+
+    <!-- Step 3 Single Resume + Receipt -->
+    <g class="r3">
+      <rect x="40" y="320" width="514" height="88" rx="8" fill="#122536" stroke="#6cb9fa" stroke-width="1.2"/>
+      <text x="54" y="342" fill="#8ecaff" font-weight="600">&gt; [CCC same-SID resume #1/1] Continue from verified turn</text>
+      <text x="54" y="364" fill="#d7eaf8" font-size="11.5">• Native user_message receipt matched on sid 019a-demo-a100</text>
+      <text x="54" y="386" fill="#66e1be" font-size="11.5" font-weight="600">✓ Shards 37-50 completed · 0 duplicate prompts sent</text>
+    </g>
+  </g>
+
+  <!-- Right Herdr Pane: Pane B (Claude Code Unsent Draft Protected) -->
+  <rect x="590" y="104" width="546" height="322" rx="14" fill="#0b151d" stroke="#2d4d5e" stroke-width="1.5"/>
+  <path d="M590 138h546" stroke="#1e3542" stroke-width="1"/>
+  <circle cx="610" cy="121" r="4.5" fill="#c3b4ff"/>
+  <text x="624" y="126" fill="#e2eff6" font-size="12.5" font-weight="600" class="mono">[w1:p2] Claude Code · sid: 4f1a-demo-b200</text>
+  <rect x="1008" y="110" width="114" height="22" rx="11" fill="#292442"/>
+  <text x="1065" y="125" fill="#c3b4ff" font-size="11" font-weight="700" text-anchor="middle" class="mono">DRAFT SAFE</text>
+
+  <g class="mono" font-size="12.5">
+    <text x="608" y="164" fill="#c9dae4">⏺ Completed non-author review on integrations/herdr.</text>
+    <text x="608" y="186" fill="#7d9bad">  0 blockers found. Waiting for your release note edit.</text>
+
+    <!-- Safety Shield Explanation -->
+    <rect x="606" y="204" width="514" height="128" rx="8" fill="#1b1c30" stroke="#c3b4ff" stroke-width="1.4" class="shield-box"/>
+    <text x="622" y="228" fill="#d6cbff" font-weight="600">CCC Non-Destructive Guardrails Active:</text>
+    <text x="622" y="252" fill="#b9c6d8" font-size="11.5">1. Draft Gate: unsent text detected in w1:p2 input box -&gt; HOLD</text>
+    <text x="622" y="274" fill="#b9c6d8" font-size="11.5">2. Zero Blind Keys: 0 Enter / 0 characters injected into w1:p2</text>
+    <text x="622" y="296" fill="#b9c6d8" font-size="11.5">3. Model-404 Gate: HTTP 404/403 model_not_served -&gt; STOP retries</text>
+    <text x="622" y="318" fill="#83e8c9" font-size="11.5">4. Crash Restore: SHA-pinned witness rebuilds layout + exact SIDs</text>
+
+    <!-- User Input Box with Unsent Draft -->
+    <rect x="606" y="348" width="514" height="60" rx="8" fill="#0f1e29" stroke="#47697d" stroke-width="1.2"/>
+    <text x="620" y="370" fill="#7c9cb0" font-size="11">UNSENT USER DRAFT IN TERMINAL INPUT BOX (NEVER OVERWRITTEN):</text>
+    <text x="620" y="393" fill="#f0f6fa" font-weight="600">&gt; Hold v0.3.0 tag until I check CHANGELOG section 2<tspan fill="#66e1be" class="cursor">▌</tspan></text>
+  </g>
+
+  <!-- Bottom Dock: CCC Supervisor TUI -->
+  <rect x="24" y="440" width="1112" height="98" rx="14" fill="#10202b" stroke="#365a6d" stroke-width="1.5"/>
+  <path d="M24 472h1112" stroke="#213a48" stroke-width="1"/>
+  <text x="42" y="461" fill="#83e8c9" font-size="12.5" font-weight="700" class="mono">ccc tui — Supervisor Console (v0.3.0)</text>
+  <text x="1118" y="461" fill="#8fb0c2" font-size="11.5" text-anchor="end" class="mono">[a] register pane  [w] auth workspace  [b] empty-50  [N] budget-50</text>
+
+  <g class="mono" font-size="12.5">
+    <g class="tui-a" opacity="0">
+      <text x="42" y="497" fill="#fcd34d">Pending: w1:p1 backing_off (Retry-After 8s)  |  w1:p2 draft_blocked (user typing)  |  Cycle: 1.7s</text>
+      <text x="42" y="521" fill="#9eb8c7">Panes: 22 verified  |  B50 Batch: 49/50 OK, 1 waiting  |  Model-Not-Served Circuit: 0 tripped</text>
+    </g>
+    <g class="tui-b" opacity="1">
+      <text x="42" y="497" fill="#66e1be" font-weight="600">Action OK: w1:p1 resumed once (same SID 019a-demo-a100)  |  w1:p2 draft untouched  |  Cycle: 1.7s</text>
+      <text x="42" y="521" fill="#d6e8f2">Panes: 22 verified  |  B50 Batch: 50/50 OK (45 short + 5 cont)  |  Next: no manual action needed</text>
+    </g>
+  </g>
+</svg>

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -19,6 +20,18 @@ import uuid
 
 class AdmissionClosed(RuntimeError):
     pass
+
+
+class RetryAfterActive(AdmissionClosed):
+    def __init__(self, deadline):
+        super().__init__('upstream HTTP 429 Retry-After is active')
+        self.deadline = deadline
+
+
+def _retry_after_deadline(value):
+    if type(value) not in (int, float) or not 0.0 < value <= sys.float_info.max:
+        raise ValueError('invalid upstream retry deadline')
+    return float(value)
 
 
 @dataclass(frozen=True)
@@ -71,6 +84,8 @@ class AccessBudget:
         self._active, self._blocked_slots, self._dispatched = {}, set(), set()
         self._active_slots, self._sessions = {}, {}
         self._known_success = {}
+        self._retry_after_until = 0.0
+        self._reservation_retry_after = {}
         self._durable, self._finishing, self._seen_numbers = set(), set(), set()
         self._attempts, self._success, self._fault = 0, None, ''
         self._closed = False
@@ -169,6 +184,11 @@ class AccessBudget:
                 raise ValueError('access completion has no reservation')
             self._active_slots.pop(reservation.slot)
             outcome = event.get('outcome')
+            if 'retry_after_until' in event:
+                if outcome not in {'rejected', 'uncertain'}:
+                    raise ValueError('retry deadline is not bound to an upstream refusal')
+                until = _retry_after_deadline(event['retry_after_until'])
+                self._retry_after_until = max(self._retry_after_until, until)
             if outcome == 'complete':
                 if not isinstance(event.get('response_id'), str) or not event['response_id']:
                     raise ValueError('access completion lacks upstream response identity')
@@ -195,6 +215,7 @@ class AccessBudget:
             reason = self._closed_reason(slot)
             if reason:
                 raise AdmissionClosed(reason)
+            self._check_retry_after()
             if slot in self._active_slots:
                 raise AdmissionClosed('this slot already has an in-flight request')
             if slot in self._sessions and self._sessions[slot] != session_id:
@@ -224,12 +245,17 @@ class AccessBudget:
             return 'this batch reached its finite HTTP attempt limit'
         return ''
 
+    def _check_retry_after(self):
+        if self._retry_after_until > time.time():
+            raise RetryAfterActive(self._retry_after_until)
+
     def check_admission(self, slot, session_id):
         """Fast precheck; reserve and begin_dispatch repeat the authoritative gate."""
         with self._lock:
             reason = self._closed_reason(slot)
             if reason:
                 raise AdmissionClosed(reason)
+            self._check_retry_after()
             if slot in self._active_slots:
                 raise AdmissionClosed('this slot already has an in-flight request')
             if slot in self._sessions and self._sessions[slot] != session_id:
@@ -244,7 +270,20 @@ class AccessBudget:
                     or reservation.number in self._finishing
                     or reservation.number in self._dispatched):
                 raise AdmissionClosed(self._closed_reason(reservation.slot) or 'reservation cannot be dispatched')
+            self._check_retry_after()
             self._dispatched.add(reservation.number)
+
+    def note_retry_after(self, reservation, deadline):
+        """Apply an upstream 429 deadline before body reads, delivery or slow fsync."""
+        until = _retry_after_deadline(deadline)
+        with self._lock:
+            if (self._closed or self._active.get(reservation.number) is not reservation
+                    or reservation.number not in self._dispatched or reservation.number in self._finishing
+                    or reservation.number in self._known_success):
+                raise ValueError('retry deadline is not bound to a dispatched request')
+            prior = self._reservation_retry_after.get(reservation.number, 0.0)
+            self._reservation_retry_after[reservation.number] = max(prior, until)
+            self._retry_after_until = max(self._retry_after_until, until)
 
     def note_success(self, reservation, response_id):
         """Immediate, bounded gate; caller has parsed a full real model reply."""
@@ -253,6 +292,7 @@ class AccessBudget:
         with self._lock:
             if (self._closed or self._active.get(reservation.number) != reservation
                     or reservation.number in self._finishing
+                    or reservation.number in self._reservation_retry_after
                     or reservation.number not in self._dispatched):
                 raise ValueError('success is not bound to a dispatched request')
             known = self._known_success.get(reservation.number)
@@ -283,6 +323,11 @@ class AccessBudget:
             known = self._known_success.get(reservation.number)
             if known is not None and (outcome != 'complete' or known != response_id):
                 raise ValueError('observed success is irreversible')
+            until = self._reservation_retry_after.get(reservation.number)
+            if until is not None:
+                if outcome not in {'rejected', 'uncertain'}:
+                    raise ValueError('observed 429 contradicts the request outcome')
+                event['retry_after_until'] = until
             if outcome == 'complete' and self._success is None:
                 self._success = {'response_id': response_id, 'number': reservation.number,
                                  'observed_at': time.time(), 'observed_monotonic': time.monotonic()}
@@ -298,6 +343,7 @@ class AccessBudget:
             self._dispatched.discard(reservation.number)
             self._durable.discard(reservation.number)
             self._finishing.discard(reservation.number)
+            self._reservation_retry_after.pop(reservation.number, None)
 
     def snapshot(self):
         with self._lock:
@@ -306,6 +352,8 @@ class AccessBudget:
                     'attempt_mode': self.policy.attempt_mode,
                     'in_flight': len(self._active), 'blocked_slots': sorted(self._blocked_slots),
                     'first_complete': self._success, 'fault': self._fault,
+                    'retry_after_until': (self._retry_after_until if self._success is None
+                                           and self._retry_after_until > time.time() else None),
                     'closed': self._closed,
                     'max_output_tokens': self.policy.max_output_tokens}
 

@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from ccc_codex_queue import QueueRecovery, completed_error
+from ccc_codex_queue import QueueRecovery, completed_error, task_snapshot
 
 
 class QueueRecoveryTests(unittest.TestCase):
@@ -123,6 +123,9 @@ class QueueRecoveryTests(unittest.TestCase):
         recovery = QueueRecovery(self.ledger, self.root / "bindings", self.root, "任务请继续")
         for message, allowed in (("Connection failed: error sending request", True),
                                  ("stream disconnected before completion", True),
+                                 ("exceeded retry limit, last status: 429 Too Many Requests, request id: request-123", True),
+                                 ("Example: exceeded retry limit, last status: 429 Too Many Requests", False),
+                                 ("exceeded retry limit, last status: 401 Unauthorized", False),
                                  ("Connection failed: permission denied", False),
                                  ("Example: Connection failed: error sending request", False)):
             with self.subTest(message=message):
@@ -136,6 +139,71 @@ class QueueRecoveryTests(unittest.TestCase):
                     {"type": "session_meta", "payload": {"id": "original"}}, finished]) + "\n")
                 self.assertEqual(recovery.evidence(self.target) is not None, allowed)
                 self.assertEqual(completed_error(path, "original", now) is not None, allowed)
+
+    def test_original_queued_continue_after_official_429(self):
+        now = time.time()
+        path = self.root / "rollout-original.jsonl"
+        turn = {"type": "task_complete", "turn_id": "failed-turn", "error": {
+            "message": "Retry limit reached",
+            "codex_error_info": {"response_too_many_failed_attempts": {"http_status_code": 429}},
+        }}
+
+        def write_latest(payload):
+            rows = [{"type": "session_meta", "payload": {"id": "original"}},
+                    {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 10)),
+                     "type": "event_msg", "payload": payload}]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        write_latest(turn)
+        self.recovery = QueueRecovery(self.ledger, self.root / "bindings", self.root, "任务请继续")
+        self.recovery.current_turn = lambda target: dict(task_snapshot(path, "original"),
+            pid=123, process_start=1, session_id="original")
+        self.assertEqual(self.run_recovery(), "queue_recovery_submitted")
+        self.assertIsNotNone(completed_error(path, "original", now))
+        self.assertIsNone(completed_error(path, "other", now))
+        self.recovery.next_probe.clear()
+        self.assertEqual(self.run_recovery(), "")
+        write_latest({"type": "task_complete", "turn_id": "done", "last_agent_message": "OK"})
+        self.assertIsNone(self.recovery.evidence(self.target))
+        self.edit.assert_called_once()
+        self.enter.assert_called_once()
+
+    def test_generic_429_text_cannot_override_conflicting_native_status(self):
+        turn = {**self.evidence, "kind": "task_complete", "at": time.time() - 10, "error": {
+            "message": "exceeded retry limit, last status: 429 Too Many Requests",
+            "codex_error_info": {"response_too_many_failed_attempts": {"http_status_code": 401}},
+        }}
+        self.recovery = QueueRecovery(self.ledger, self.root / "bindings", self.root, "任务请继续")
+        self.recovery.current_turn = Mock(return_value=turn)
+        self.assertEqual(self.run_recovery(), "")
+        self.edit.assert_not_called()
+        self.enter.assert_not_called()
+
+    def test_native_status_and_provider_reason_control_queued_recovery(self):
+        now = time.time()
+        path = self.root / "native-status.jsonl"
+        cases = (
+            (401, "stream disconnected before completion", False),
+            (403, "stream disconnected before completion", False),
+            (429, '{"error":{"message":"Insufficient balance","code":"insufficient_balance"}}', False),
+            (429, '{"error":{"code":"insufficient_quota"}}', False),
+            (429, "Retry limit reached", True),
+            (400, "stream disconnected before completion", False),
+            (400, '{"error":{"code":"resource_mismatch","message":"Item belongs to another resource"}}', True),
+        )
+        recovery = QueueRecovery(self.ledger, self.root / "bindings", self.root, "任务请继续")
+        for status, message, allowed in cases:
+            with self.subTest(status=status, message=message):
+                error = {"message": message, "codex_error_info": {
+                    "response_too_many_failed_attempts": {"http_status_code": status}}}
+                rows = [{"type": "session_meta", "payload": {"id": "original"}},
+                        {"type": "event_msg", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 10)),
+                         "payload": {"type": "task_complete", "turn_id": "failed", "error": error}}]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                turn = dict(task_snapshot(path, "original"), session_id="original", pid=123, process_start=1)
+                with patch.object(recovery, "current_turn", return_value=turn):
+                    observed = (completed_error(path, "original", now), recovery.evidence(self.target))
+                self.assertEqual(tuple(item is not None for item in observed), (allowed, allowed))
 
 
 if __name__ == "__main__":

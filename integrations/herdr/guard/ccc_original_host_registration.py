@@ -61,13 +61,21 @@ class OriginalHostRegistry:
                         need(len(name)==69 and name.endswith('.json') and
                              all(x in '0123456789abcdef' for x in name[:-5]),'invalid_host_claim_name')
                         raw=owned.read(name,128*1024);claim=json.loads(raw)
+                        claim_state=claim.get('original_state_identity')
+                        same_state_inode=(isinstance(claim_state,list) and len(claim_state)==2
+                            and all(type(n) is int and n>=0 for n in claim_state)
+                            and claim_state[1]==stores['state_identity'][1]>0)
                         need(claim.get('schema')==SCHEMA
-                             and claim.get('original_state_identity')==stores['state_identity'],
+                             and (claim_state==stores['state_identity'] or same_state_inode),
                              'original_host_claim_schema_changed')
                         identity=claim['host_identity'];binding=claim['binding']
+                        pid=identity['host_pid'];born=identity['host_birth']
+                        if (hashlib.sha256(canonical(identity)).hexdigest()+'.json'==name
+                                and identity.get('owner')!=self.owner
+                                and guard.scope.birth(pid)!=born):
+                            continue
                         need(hashlib.sha256(canonical(identity)).hexdigest()+'.json'==name
                              and identity.get('owner')==self.owner,'original_host_claim_owner_changed')
-                        pid=identity['host_pid'];born=identity['host_birth']
                         need(pid!=PUBLIC_PROTECTED_PID and binding['cmux_surface_id'].upper()!=PROTECTED,
                              'protected_business_surface')
                         endpoints=[e for e in guard.config['endpoints']

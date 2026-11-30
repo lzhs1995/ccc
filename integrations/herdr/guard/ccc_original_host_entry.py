@@ -14,7 +14,7 @@ import secrets
 import sys
 import time
 
-from ccc_herdr_exit_context import PinnedDirectory, need
+from ccc_herdr_exit_context import PinnedDirectory, codex_child_environment, need
 
 
 def original_client(argv):
@@ -46,7 +46,7 @@ def prepare(root,config_path,manifest_pin,argv,*,authenticated=None,before_claim
     # The entry only needs read-only placement. Do not construct CodexGuard
     # and hence another writable ProviderRetryStore outside the owner loop.
     guard=transport.build_guard_class(original.Observer)(config)
-    environment=dict(os.environ)
+    environment=codex_child_environment(os.environ)
     need(environment.get('HERDR_ENV')=='1','natural_entry_not_inside_herdr')
     endpoint=transport.endpoint_for(guard.config,environment.get('HERDR_SESSION','default'))
     need(endpoint.get('discovered_read_only') is not True,'natural_entry_endpoint_monitor_only')
@@ -131,7 +131,7 @@ def main():
             print('CCC：启动登记未完成核验，Codex 尚未启动；已保留现场，请检查启动错误。',file=sys.stderr)
             raise
         print('CCC：启动保护暂不可用，按原命令启动 Codex。'+type(error).__name__,file=sys.stderr)
-        os.execve(argv[0],argv,dict(os.environ))
+        os.execve(argv[0],argv,codex_child_environment(os.environ))
         return
     # No fallback after serve begins: a response/persistence failure does not
     # prove that its initial child was never released.

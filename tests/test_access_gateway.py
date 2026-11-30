@@ -1,7 +1,9 @@
 """Real loopback HTTP/SSE through the check transport; no external requests."""
 import asyncio
+from email.utils import formatdate
 import gzip
 import json
+import os
 from pathlib import Path
 import secrets
 import ssl
@@ -10,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 from ccc_access_budget import AccessBudget, Policy
@@ -53,6 +56,11 @@ class UpstreamFixture:
                 self.release.set()
             await asyncio.wait_for(self.release.wait(), 10)
             mode = self.modes.get(group, self.mode)
+            if mode == 'limited':
+                writer.write(b'HTTP/1.1 429 Too Many Requests\r\nRetry-After: ' +
+                             self.retry_after.encode('ascii') + b'\r\nContent-Length: 0\r\n\r\n')
+                await writer.drain()
+                return
             if mode == 'hold':
                 await reader.read()
                 self.disconnects += 1
@@ -118,7 +126,8 @@ def new_channel(root, upstream_port, *, number=0, max_attempts=1000):
     return channel
 
 
-async def native_request(port, channel, slot, *, session=None, token=None, compressed=False):
+async def native_request(port, channel, slot, *, session=None, token=None, compressed=False,
+                         include_headers=False):
     native_body = {
         'model': 'untrusted-model', 'instructions': 'x' * 40000,
         'input': [{'role': 'user', 'content': [{'type': 'input_text', 'text': 'task'}],
@@ -142,7 +151,8 @@ async def native_request(port, channel, slot, *, session=None, token=None, compr
         await writer.drain()
         line, received = await read_head(reader)
         raw = b''.join([chunk async for chunk in body_chunks(reader, received, 1024 * 1024)])
-        return int(line.split()[1]), raw
+        status = int(line.split()[1])
+        return (status, received, raw) if include_headers else (status, raw)
     finally:
         writer.close()
         await writer.wait_closed()
@@ -194,6 +204,90 @@ class RealGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def wave(self, channel=None):
         return await asyncio.wait_for(asyncio.gather(*[
             native_request(self.port, channel or self.channel, slot) for slot in range(50)]), 15)
+
+    async def check_retry_after(self, value):
+        now = 1700000000
+        with patch('time.time', return_value=now) as clock:
+            self.fixture.mode, self.fixture.retry_after = 'limited', value
+            replies = await asyncio.gather(*(native_request(self.port, self.channel, slot, include_headers=True)
+                                             for slot in range(50)))
+            self.assertEqual([(status, headers['retry-after']) for status, headers, _ in replies],
+                             [(429, '120')] * 50)
+            self.assertEqual(len(self.fixture.requests), 50)
+            await self.gateway.close()
+            old = self.channel
+            self.channel = BatchChannel(AccessBudget(old.budget.path, old.budget.policy),
+                                        old.upstream, old.tokens, sessions=old.sessions, cohort_timeout=10)
+            self.gateway = Gateway({old.budget.policy.job_id: self.channel})
+            self.port = await self.gateway.start()
+            self.fixture.mode = 'success'
+            clock.return_value = now + 119
+            status, headers, body = await native_request(self.port, self.channel, 23, include_headers=True)
+            self.assertEqual((status, headers['retry-after'], len(self.fixture.requests)), (429, '1', 50))
+            self.assertEqual(self.channel.budget.snapshot()['attempts'], 50)
+            clock.return_value = now + 120
+            self.assertTrue(all(status == 200 and b'response.completed' in body
+                                for status, body in await self.wave()))
+            self.assertEqual(len(self.fixture.requests), 100)
+
+    async def test_numeric_retry_after_survives_reopen(self):
+        await self.check_retry_after('120')
+
+    async def test_http_date_retry_after_survives_reopen(self):
+        await self.check_retry_after(formatdate(1700000120, usegmt=True))
+
+    async def test_disconnect_during_retry_after_commit_finishes_once(self):
+        self.fixture.mode = 'error'
+        await self.wave()
+        self.fixture.mode, self.fixture.retry_after = 'limited', '120'
+        entered, release = threading.Event(), threading.Event()
+        finished = []
+        original = self.channel.budget.finish
+        def slow_finish(reservation, outcome, **kwargs):
+            if reservation.number == 51:
+                finished.append(outcome)
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError('test worker timed out')
+            return original(reservation, outcome, **kwargs)
+        self.channel.budget.finish = slow_finish
+        pending = asyncio.create_task(native_request(self.port, self.channel, 0))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            status, _ = await asyncio.wait_for(native_request(self.port, self.channel, 1), 3)
+            self.assertEqual(status, 429)
+            self.assertEqual(len(self.fixture.requests), 51)
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.gather(*tuple(self.gateway.tasks), return_exceptions=True), 10)
+        self.assertEqual(finished, ['rejected'])
+        self.assertEqual(self.channel.metrics['rejected'], 51)
+        self.assertEqual(self.channel.metrics['uncertain'], 0)
+        events = [json.loads(r) for r in self.channel.budget.path.read_text().splitlines()]
+        self.assertEqual([r['outcome'] for r in events if r.get('number') == 51 and 'outcome' in r],
+                         ['rejected'])
+
+    async def test_rejection_journal_failure_does_not_settle_twice(self):
+        self.fixture.mode = 'error'
+        await self.wave()
+        self.fixture.mode, self.fixture.retry_after = 'limited', '120'
+        original_write = os.write
+        refused = []
+        def write(fd, data):
+            if fd == self.channel.budget._fd and b'retry_after_until' in bytes(data):
+                refused.append(True)
+                raise OSError('fixture: journal write failed')
+            return original_write(fd, data)
+        with patch('ccc_access_budget.os.write', side_effect=write):
+            status, _ = await native_request(self.port, self.channel, 0)
+            self.assertEqual(status, 502)
+            await asyncio.gather(*tuple(self.gateway.tasks), return_exceptions=True)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(self.channel.budget.snapshot()['fault'], 'access accounting unavailable')
+        status, _ = await native_request(self.port, self.channel, 2)
+        self.assertEqual((status, len(self.fixture.requests)), (409, 51))
 
     async def test_fifty_actual_upstream_requests_and_no_new_request_after_success(self):
         results = await self.wave()

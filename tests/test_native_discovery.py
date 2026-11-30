@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import ccc_guard_scope as scope
-from ccc_native_processes import NativeProcessIndex, local_processes
+from ccc_native_processes import NativeProcessIndex, local_interactive_command, local_processes
 from ccc_scheduling import SnapshotCache, SnapshotClient
 import cmux_codex_watch as core
 from tests.test_watch import discovery_fixture, FakeClient, armed_daemon, grid_payload, visible_lines
@@ -71,6 +71,66 @@ class NativeDiscoveryTests(unittest.TestCase):
             self.assertEqual(local_processes(), [row])
             birth.return_value = [100, 201]
             self.assertEqual(local_processes(), [])
+
+    def test_interactive_argv_consumes_option_values_and_retains_literal_positionals(self):
+        cases = [
+            (["-p", "review"], ("interactive", ())),
+            (["--profile", "review"], ("interactive", ())),
+            (["--profile=review"], ("interactive", ())),
+            (["-preview"], ("interactive", ())),
+            (["-p=review"], ("interactive", ())),
+            (["-C", "exec", "--model", "review", "prompt"], ("interactive", ("prompt",))),
+            (["--profile", "resume", "uuid-prompt"], ("interactive", ("uuid-prompt",))),
+            (["-p", "review", "resume", "saved-session", "exec"], ("resume", ("saved-session", "exec"))),
+            (["resume", "--profile", "review", "saved-session"], ("resume", ("saved-session",))),
+            (["--yolo", "fork", "--last", "--", "review"], ("fork", ("review",))),
+            (["--", "exec"], ("interactive", ("exec",))),
+            (["--image", "file.png", "review"], ("interactive", ())),
+            (["--image=file.png", "review"], None),
+            (["--profile", "review", "--remote=ws://host"], None),
+            (["resume", "session", "--remote", "unix://"], None),
+            (["-p"], None),
+            (["--profile", "--version"], None),
+            (["--future-option", "review"], None),
+            (["--unknown=review"], None),
+            (["--profile="], None),
+            (["prompt", "exec"], None),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                self.assertEqual(local_interactive_command(["codex", *args]), expected)
+
+    def test_noninteractive_commands_and_management_clients_are_excluded(self):
+        others = ("agents exec e review login logout mcp mcp-server plugin app-server remote-control "
+                  "app completion update doctor sandbox debug apply a queue archive delete "
+                  "migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help")
+        for command in others.split():
+            with self.subTest(command=command):
+                self.assertIsNone(local_interactive_command(["codex", "-p", "research", command]))
+
+    def test_verified_native_index_keeps_profile_named_review(self):
+        row = self.row()
+        target = {"surface_id": row["surface_id"], "workspace_id": row["environment_workspace_id"]}
+        with patch.object(scope, "scan", return_value=[row]), patch.object(scope, "arguments") as arguments, \
+                patch.object(scope, "birth", return_value=row["birth"]):
+            index = NativeProcessIndex(clock=lambda: 100)
+            arguments.return_value = (["codex", "-p", "review"], {})
+            index.refresh()
+            self.assertEqual(index.lookup(target)["agent_pids"], [row["pid"]])
+            arguments.return_value = (["codex", "review"], {})
+            index.refresh()
+            self.assertIsNone(index.lookup(target))
+            row["remote"] = True
+            arguments.return_value = (["codex", "--", "--remote"], {})
+            index.refresh()
+            self.assertEqual(index.lookup(target)["agent_pids"], [row["pid"]])
+            arguments.return_value = (["codex", "--remote", "unix://"], {})
+            index.refresh()
+            self.assertIsNone(index.lookup(target))
+            row["backend"] = True
+            arguments.return_value = (["codex"], {})
+            index.refresh()
+            self.assertIsNone(index.lookup(target))
 
     def test_700_surfaces_discover_while_the_single_gui_snapshot_is_blocked(self):
         tree, _ = discovery_fixture()

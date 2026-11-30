@@ -5485,6 +5485,55 @@ class BoundedScreen:
 
 
 class ShortWindowAndPromptTests(unittest.TestCase):
+    def test_pending_actions_and_batch_keys_in_80_by_24(self):
+        import cmux_supervisor_tui as tui
+
+        model, rows = self._model_and_rows(Path("/nonexistent-collab"))
+        item = rows[1].candidate
+        item.agent_kind = "codex"
+        item.state = "recoverable_error"
+        item.error_type = "rate_limit"
+        model.candidates = [item]
+        for state, hint in (("recoverable_error", "provider deadline unknown"), ("composer_busy", "保留草稿")):
+            item.state = state
+            screen = BoundedScreen(24, 80)
+            tui._draw(screen, model, rows, 1, "all", "", "")
+            lines = {y: text for y, _, text in screen.writes}
+            self.assertIn(hint, lines[tui.layout(24)["top_rule"]])
+            self.assertIn("R 刷新", lines[tui.layout(24)["top_rule"]])
+            self.assertIn("b 空目录50槽", lines[tui.layout(24)["keys2"]])
+            self.assertIn("N 节费50槽", lines[tui.layout(24)["keys2"]])
+            self.assertEqual(screen.violations, [])
+
+    def test_enrollment_scope_and_verified_identity(self):
+        import cmux_supervisor_tui as tui
+
+        _, rows = self._model_and_rows(Path("/nonexistent-collab"))
+        row = rows[1]
+        row.candidate.record["pane_ref"] = "pane:2"
+        self.assertIn("无单一 SID", tui.registration_context(rows[0]))
+        self.assertEqual(tui.registration_context(row), "surface:104/pane:2 SID 待核")
+        row.candidate.session = tui.SessionResult(status="ok", session_id=SID_A)
+        self.assertEqual(tui.registration_context(row), "surface:104/pane:2 SID " + SID_A)
+        prompt = tui.private_batch_prompt("workspace:1000050003")
+        screen = BoundedScreen(24, 80)
+        screen.keys.append(ord("y"))
+        self.assertTrue(tui._confirm(screen, prompt, wrap=True))
+        self.assertEqual(screen.violations, [])
+
+    def test_registration_failure_includes_target_and_cli_reason(self):
+        import cmux_supervisor_tui as tui
+
+        model = tui.SupervisorModel.__new__(tui.SupervisorModel)
+        model._action_lock = threading.Lock()
+        model._action_thread = None
+        model._action_generation = 0
+        model.maybe_refresh = mock.Mock()
+        model.start_action(mock.Mock(side_effect=RuntimeError("身份待核")), "已登记",
+                           failure_target="workspace:1/surface:104")
+        model._action_thread.join(2)
+        self.assertEqual(model.poll_action(), "失败: workspace:1/surface:104 身份待核")
+
     """Geometry safety through the real draw chain, bounds actually enforced."""
 
     NAMED_WIDTHS = (51, 54, 60, 79, 80, 81, 99, 100, 101, 106, 107, 114, 132, 160)

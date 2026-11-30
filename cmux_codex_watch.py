@@ -41,7 +41,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from claude_ccc_protocol import EVENT_JOURNAL_PATH, EVENT_SOCKET_PATH
 import ccc_observation as observation_health
 import ccc_network_client as network_health
-from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery
+from ccc_codex_queue import CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery
 from ccc_native_processes import NativeProcessIndex
 from ccc_scheduling import CoalescingWriter, SnapshotCache, SnapshotClient, SurfaceScheduler
 
@@ -61,7 +61,7 @@ DEFAULT_LABEL = f"{LABEL_PREFIX}.{APP_NAME}"
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_APP_DIR = Path.home() / "Library" / "Application Support" / APP_NAME
 DEFAULT_RUNTIME_ROOT = DEFAULT_APP_DIR / "runtime"
-RUNTIME_FILES = ("cmux_codex_watch.py", "claude_ccc_protocol.py", "claude_ccc_event_hook.py", "ccc_observation.py", "ccc_scheduling.py", "ccc_codex_queue.py", "ccc_codex_goal.py", "ccc_workspace_batch.py", "ccc_inventory.py", "ccc_batch_guard.py", "ccc_guard_transport.py", "ccc_guard_watchdog.py", "ccc_guard_scope.py", "ccc_guard_migration.py", "ccc_codex_launcher.py", "ccc_network_client.py", "ccc_network_guard.py", "ccc_mihomo.py", "ccc_native_processes.py", "ccc_access_budget.py", "ccc_access_gateway.py", "ccc_access_service.py")
+RUNTIME_FILES = ("cmux_codex_watch.py", "claude_ccc_protocol.py", "claude_ccc_event_hook.py", "ccc_observation.py", "ccc_scheduling.py", "ccc_codex_queue.py", "ccc_provider_retry.py", "ccc_codex_goal.py", "ccc_workspace_batch.py", "ccc_inventory.py", "ccc_batch_guard.py", "ccc_guard_transport.py", "ccc_guard_watchdog.py", "ccc_guard_scope.py", "ccc_guard_migration.py", "ccc_codex_launcher.py", "ccc_network_client.py", "ccc_network_guard.py", "ccc_mihomo.py", "ccc_native_processes.py", "ccc_access_budget.py", "ccc_access_gateway.py", "ccc_access_service.py")
 DEFAULT_LOG_DIR = Path.home() / "Library" / "Logs" / APP_NAME
 DEFAULT_CONFIG_PATH = DEFAULT_APP_DIR / "config.json"
 DEFAULT_STATE_PATH = DEFAULT_APP_DIR / "state.json"
@@ -122,6 +122,9 @@ WORKING_RE = re.compile(r"(?:esc to interrupt|esc to cancel|\bworking\s*\()", re
 # still contains ``esc to interrupt``, which used to make the whole viewport
 # look like genuine Working and suppress rescue.
 RECONNECT_MARKER_RE = re.compile(r"^•\s*Reconnecting(?:\.\.\.|…)", re.IGNORECASE)
+NETWORK_WAIT_CARD_RE = re.compile(
+    r"•\s*Reconnecting(?:\.\.\.|…) waiting for network \((?:\d+[hms]\s+)+"
+    r"[•·] esc to interrupt\)\n└\s+Connection failed: error sending request", re.IGNORECASE)
 # Codex appends the same dim status chrome used next to Working:
 # ``· 1 background terminal running · /ps to view · /stop to close``.
 # That suffix (and its truncated tail) must stay part of the header, or the
@@ -508,6 +511,7 @@ class ScreenState:
     # Reconnect stalls have a 60-second repeat floor even as their timers change.
     allow_repeat: bool = True
     native_goal_stalled: bool = False
+    network_wait_card: bool = False
     encrypted_request_id: str = ""
 
 
@@ -981,6 +985,8 @@ def _provider_rate_limit_banner(compact: str) -> bool:
 
 
 def _match_error_block(block_text: str) -> str | None:
+    if NETWORK_WAIT_CARD_RE.fullmatch(block_text):
+        return "stream"
     lower = re.sub(r"\s+", " ", block_text).strip().lower()
     if "exceeded retry limit" in lower and ("429" in lower or "too many requests" in lower):
         return "rate_limit"
@@ -2270,6 +2276,7 @@ def classify_grid(grid: Grid) -> ScreenState:
             message_kind="codex",
         )
     fingerprint = _short_hash(_stable_error_block(error.block))
+    network_wait_card = bool(NETWORK_WAIT_CARD_RE.fullmatch(error.block))
     # A timeout needs causal progress, not a changing reconnect timer/braille
     # overlay. Include transcript *before* the current error; an echo below an
     # old error alone is deliberately insufficient to authorize another send.
@@ -2278,6 +2285,8 @@ def classify_grid(grid: Grid) -> ScreenState:
     evidence_error = RECONNECT_COMPACT_PREFIX_RE.sub(
         "", re.sub(r"\s+", "", error.block.lower()), count=1,
     )
+    if network_wait_card:
+        evidence_error = "connectionfailed:errorsendingrequest"
     encrypted_request = (re.search(r"\(requestid:([a-z0-9_-]{1,160})\)", evidence_error)
                          if error.error_type == "encrypted_function_output" else None)
     return ScreenState(
@@ -2288,6 +2297,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         reason=f"current {error.error_type} error block",
         message_kind="codex",
         content_fingerprint=_short_hash(evidence_prefix + "\0" + evidence_error),
+        network_wait_card=network_wait_card,
         encrypted_request_id=encrypted_request.group(1) if encrypted_request else "",
         ignored_chrome_rows=tuple(sorted(chrome_rows)),
         allow_repeat=(
@@ -4279,12 +4289,31 @@ TRANSPARENT_PROGRAMS = {"sleep"}
 
 
 def _is_codex_process(stem: str, basename: str, path: str) -> bool:
-    """The one rule that must never loosen: it gates workspace-pool discovery.
-
-    ``codex-code-mode`` ships in the same directory and is a different program,
-    so the match stays exact on both the reported name and the path basename.
-    """
-    return stem == "codex" and (not path or basename == "codex")
+    """Recognize the configured client even when Darwin truncates its comm."""
+    if not path:
+        return stem == "codex"
+    if basename not in CODEX_NATIVE_NAMES or stem not in {basename, basename[:15]}:
+        return False
+    if stem == "codex" and (
+        path in {"/bin/codex", "/bin/codex.exe", "/usr/bin/codex", "/usr/local/bin/codex", "/opt/homebrew/bin/codex"}
+        or bool(re.fullmatch(r"/(?:opt/homebrew|usr/local)/(?:Caskroom|Cellar)/codex/[^/]+/(?:bin/)?codex", path))
+    ):
+        return True
+    executable = Path(path)
+    if not executable.is_absolute() or not os.access(executable, os.X_OK):
+        return False
+    from ccc_batch_guard import native_binary
+    try:
+        reported = executable.resolve(strict=True)
+        if not reported.is_file() or reported.name not in CODEX_NATIVE_NAMES:
+            return False
+        # The active toolchain can move ahead of the batch launcher's saved path.
+        installed = Path.home() / ".local/bin/codex"
+        if installed.is_file() and reported == installed.resolve(strict=True):
+            return True
+        return str(reported) == native_binary()
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 # Ordered most-specific first.  ``path`` is the primary evidence: cmux reports
@@ -9522,10 +9551,36 @@ class WatchDaemon:
             return False
         return True
 
+    def _network_card_turn_ready(self, target, runtime, turn):
+        # The live reconnect timer is compatible with a still-running request.
+        # Only a fresh, bound, matching terminal cause can proceed to normal send checks.
+        turn = turn or {}
+        error = turn.get("error") or {}
+        info = error.get("codex_error_info") if isinstance(error, Mapping) else None
+        # Both forms of this specific native transport cause use no HTTP response.
+        # A structured status or another error variant needs its own recovery path.
+        if (turn.get("kind") == "task_complete" and turn.get("session_id") and turn.get("turn_id")
+                and isinstance(error, Mapping) and info in (None, "other")
+                and str(error.get("message") or "").strip().lower() in {
+                    "connection failed: error sending request",
+                    "stream disconnected before completion: connection failed: error sending request",
+                }):
+            return True
+        active = turn.get("kind") in {"task_started", "native_activity", "user_message"}
+        runtime.codex_goal_resume = False
+        self._record_state(str(target["surface_id"]), runtime, ScreenState(
+            "working" if active else "awaiting_transition", message_kind="codex",
+            error_type="stream", reason="network reconnect awaits a matching native connection failure"))
+        return False
+
     def _codex_turn_ready(self, target, runtime, state, *, reserved=False):
         if state.message_kind != "codex":
             runtime.codex_goal_resume = False
             return True
+        if state.network_wait_card:
+            turn = self.codex_queue_recovery.current_turn(target)
+            if not self._network_card_turn_ready(target, runtime, turn):
+                return False
         if state.native_goal_stalled:
             from ccc_codex_goal import blocked_goal
             label = self.codex_queue_recovery.process_lookup(target) if self.codex_queue_recovery.process_lookup else {}
@@ -9552,7 +9607,8 @@ class WatchDaemon:
             # not freeze a still-visible high-demand failure; continue below.
             runtime.codex_goal_resume = False
         runtime.codex_goal_resume = False
-        turn = self.codex_queue_recovery.current_turn(target)
+        if not state.network_wait_card:
+            turn = self.codex_queue_recovery.current_turn(target)
         if turn is None and state.native_goal_stalled:
             turn = {"kind": "unknown"}
         if turn is None:

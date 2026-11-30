@@ -115,9 +115,7 @@ def task_snapshot(path, session_id):
                             record_end == before.st_size or (
                                 passive_only and passive_tail
                                 and isinstance(turn_id, str) and turn_id
-                                and isinstance(payload.get('error'), dict)
-                                and isinstance(payload['error'].get('message'), str)
-                                and _retryable_completed_message(payload['error']['message'])
+                                and _retryable_completed_error(payload.get('error'))
                                 and all(item[0] == turn_id for item in passive_tail))):
                         span = line + b''.join(item[1] for item in reversed(passive_tail))
                         terminal_tail = {'offset': start, 'end': before.st_size,
@@ -166,26 +164,65 @@ def task_snapshot(path, session_id):
     return copy.deepcopy(snapshot)
 
 
+_RECOVERABLE_400 = {'upstream_invalid', 'resource_mismatch', 'invalid_encrypted_content', 'encrypted_function_output'}
+
+
+def _completed_text_veto(normalized, compact, structured):
+    status_4xx = set(re.findall(
+        r'(?:unexpected\s+status(?:\s+code)?|unknown\s+status\s+code|http(?:/\d(?:\.\d)?)?|last\s+status)\s*[:=]?\s*(400|401|403)\b',
+        normalized))
+    if compact.lstrip('■⚠└').startswith(('documentation:', 'example:', 'quoted:', 'sample:')):
+        return 'provider_error_unknown'
+    if structured in PROVIDER_BLOCKED:
+        return structured
+    if (('"error":{' in compact and '"insufficient_quota"' in compact)
+            or '401' in normalized and any(x in normalized for x in (
+                '额度已用尽', 'remainquota', 'insufficient_quota', 'quota exceeded'))):
+        return 'token_exhausted'
+    for status in ('401', '403'):
+        if status in status_4xx:
+            return 'http_' + status
+    if '400' in status_4xx and structured not in _RECOVERABLE_400:
+        return 'http_400'
+    return None
+
+
+def native_retry_status_kind(error):
+    """Use the official exhausted-retry status only on a native completed error."""
+    info = error.get('codex_error_info') if isinstance(error, dict) else None
+    failed = info.get('response_too_many_failed_attempts') if isinstance(info, dict) else None
+    status = failed.get('http_status_code') if isinstance(failed, dict) else None
+    if type(status) is not int:
+        return None
+    if status in (401, 403, 413):
+        return 'http_' + str(status)
+    message = error.get('message')
+    message = message if isinstance(message, str) else ''
+    structured = structured_error_type(message)
+    if status == 400 and structured not in _RECOVERABLE_400:
+        return 'http_400'
+    if status != 429:
+        return None
+    normalized = ' '.join(message.lower().split())
+    veto = _completed_text_veto(normalized, ''.join(normalized.split()), structured)
+    return veto or (None if structured and structured != 'rate_limit' else 'rate_limit')
+
+
+def _retryable_completed_error(error):
+    kind = native_retry_status_kind(error)
+    if kind is not None:
+        return kind == 'rate_limit'
+    message = error.get('message') if isinstance(error, dict) else None
+    return isinstance(message, str) and _retryable_completed_message(message)
+
+
 def _retryable_completed_message(message):
     normalized = " ".join(message.lower().split())
     compact = re.sub(r'\s+', '', normalized)
     structured = structured_error_type(message)
-    status_4xx = set(re.findall(
-        r'(?:unexpected\s+status(?:\s+code)?|unknown\s+status\s+code|http(?:/\d(?:\.\d)?)?|last\s+status)\s*[:=]?\s*(400|401|403)\b',
-        normalized))
+    if _completed_text_veto(normalized, compact, structured):
+        return False
     prefix = compact.lstrip('■⚠└')
-    if prefix.startswith(('documentation:', 'example:', 'quoted:', 'sample:')):
-        return False
-    if (structured in PROVIDER_BLOCKED
-            or ('"error":{' in compact and '"insufficient_quota"' in compact)
-            # The specific resource remedy also applies under an HTTP 400
-            # envelope. An authentication status remains a veto, even when
-            # another status or a resource message precedes it.
-            or status_4xx & {'401', '403'}
-            or ('400' in status_4xx and structured not in {'upstream_invalid', 'resource_mismatch', 'invalid_encrypted_content', 'encrypted_function_output'})
-            or '401' in normalized and any(x in normalized for x in (
-                '额度已用尽', 'remainquota', 'insufficient_quota', 'quota exceeded'))):
-        return False
     # Codex's exhausted retry banner is a terminal transport failure even
     # though it carries no JSON envelope. Keep this exact shape narrow: an
     # arbitrary "last status: 429" fragment in user/quoted text must not make
@@ -218,9 +255,7 @@ def completed_error(path, session_id, now):
     latest = task_snapshot(path, session_id)
     if not latest or latest["kind"] != "task_complete":
         return None
-    error = latest["error"]
-    message = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
-    if not _retryable_completed_message(message):
+    if not _retryable_completed_error(latest["error"]):
         return None
     completed = latest["at"]
     if not 5 <= now - completed <= 24 * 3600:
@@ -1053,9 +1088,7 @@ class QueueRecovery:
         turn = self.current_turn(target)
         if not turn or turn.get("kind") != "task_complete":
             return None
-        error = turn.get("error")
-        message = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
-        if (not _retryable_completed_message(message)
+        if (not _retryable_completed_error(turn.get("error"))
                 or not 5 <= time.time() - turn["at"] <= 24 * 3600):
             return None
         return {"session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],

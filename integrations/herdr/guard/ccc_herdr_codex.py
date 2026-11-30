@@ -222,6 +222,7 @@ def goal_admission(endpoint, turn, goal, *, compact=False, completed_repair=None
 
 
 def native_admission(endpoint, process, turn, goal, *, compact_continue=False, completed_repair=None, request_attempts=None):
+    from ccc_codex_queue import native_retry_status_kind
     import cmux_codex_watch as original
     if (not isinstance(turn, dict) or turn.get('pid') != process['pid']
             or turn.get('birth') != process['birth'] or not turn.get('session_id')
@@ -235,7 +236,9 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
         return False, 'native_terminal_outside_process_lifecycle', None
     error = turn.get('error')
     message = error.get('message') if isinstance(error, dict) else None
-    kind = original._match_error_block(message) if isinstance(message, str) else None
+    kind = native_retry_status_kind(error)
+    if kind is None and isinstance(message, str):
+        kind = original._match_error_block(message)
     if not compact_continue and error is None and goal.get('status') == 'active':
         # A successful single turn can finish while the user's native Goal is
         # still active. It is continuation authority only for the authentic
@@ -254,8 +257,7 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
     if compact_continue:
         if error:
             return False, 'original_compact_not_successful', kind
-    elif (not isinstance(message, str)
-          or kind not in original.PROVIDER_RETRYABLE | {'stream'}
+    elif (kind not in original.PROVIDER_RETRYABLE | {'stream'}
           or not original._is_recovery_candidate(original.ScreenState(
               'recoverable_error', error_type=kind, message_kind='codex'))):
         return False, 'native_terminal_not_retryable', kind
@@ -681,6 +683,42 @@ def compact_observation_clock(owned, name, old, session_id, facts, compact):
     return clock
 
 
+COMPACT_PANEL_BYTES = 16 * 1024 * 1024
+COMPACT_STEADY_BYTES = 1024 * 1024
+COMPACT_CYCLE_BYTES = 64 * 1024 * 1024
+COMPACT_CYCLE_SECONDS = 0.75
+
+
+def compact_catch_up_allowance(guard, backlog):
+    """Bound the cold-history scan per capture; ordinary appends always proceed.
+
+    After a restart every inner rollout starts at offset zero. Scanning up to
+    16 MiB for each of ~22 panels in one cycle made cycles take minutes under
+    load. A backlog above 1 MiB now shares one 64 MiB / 0.75 s allowance per
+    capture; the read-only monitor reports 'scanning' until it reaches EOF.
+    """
+    if backlog <= COMPACT_STEADY_BYTES:
+        return COMPACT_PANEL_BYTES
+    budget = getattr(guard, '_compact_catch_up', None)
+    if budget is None:
+        return COMPACT_PANEL_BYTES
+    now = time.monotonic()
+    if budget['deadline'] is None:
+        # The first cold panel of each capture always advances.
+        budget['deadline'] = now + COMPACT_CYCLE_SECONDS
+    elif budget['bytes'] <= 0 or now >= budget['deadline']:
+        budget['deferred'] += 1
+        return 0
+    return max(1, min(COMPACT_PANEL_BYTES, budget['bytes']))
+
+
+def compact_catch_up_spent(guard, consumed):
+    budget = getattr(guard, '_compact_catch_up', None)
+    if budget is not None:
+        budget['bytes'] -= consumed
+        budget['scanned'] += consumed
+
+
 def compact_observation(guard, row, state, config):
     """Preserve the original read-only clock across ordinary rollout appends.
 
@@ -736,7 +774,18 @@ def compact_observation(guard, row, state, config):
         if key not in cache or cache[key]['identity'] != identity:
             cache[key] = {'identity': identity, 'facts': RolloutFacts(path)}
         facts_reader = cache[key]['facts']
-        facts = facts_reader.refresh(max_bytes=16 * 1024 * 1024)
+        backlog = info.st_size - facts_reader.offset
+        allowance = compact_catch_up_allowance(guard, backlog)
+        if allowance <= 0:
+            # A cold history waits for a later cycle; the read-only clock is
+            # retained and no partial facts are committed or interpreted.
+            return dict(result, phase='scanning', scanned_bytes=facts_reader.offset,
+                        total_bytes=info.st_size, original_clock_retained=True,
+                        reason='catch_up_deferred_to_later_cycle')
+        started_offset = facts_reader.offset
+        facts = facts_reader.refresh(max_bytes=allowance)
+        if backlog > COMPACT_STEADY_BYTES:
+            compact_catch_up_spent(guard, facts_reader.offset - started_offset)
         if not facts['caught_up']:
             return dict(result, phase='scanning', scanned_bytes=facts['offset'],
                         total_bytes=path.lstat().st_size, original_clock_retained=True,
@@ -1046,8 +1095,32 @@ def build_guard_class(base):
                     'native_proof_sha256': life.digest(life.canonical({'turn': turn, 'goal': goal}))}
 
         def capture(self, state):
+            # Keep the original per-capture process cache for the Codex pass;
+            # every hit still re-reads birth, process group and parent.
+            owner = self._capture_process_cache is None
+            if owner:
+                self._capture_process_cache = {}
+                self._capture_tty_inventory = None
+            self._compact_catch_up = {'bytes': COMPACT_CYCLE_BYTES, 'deadline': None,
+                                      'deferred': 0, 'scanned': 0}
+            try:
+                result = self._capture_codex(state)
+                budget = self._compact_catch_up
+                result['codex_compact_catch_up'] = {
+                    'mode': 'read_only', 'cycle_bytes': COMPACT_CYCLE_BYTES,
+                    'cycle_seconds': COMPACT_CYCLE_SECONDS, 'scanned_bytes': budget['scanned'],
+                    'deferred_panels': budget['deferred']}
+                return result
+            finally:
+                self._compact_catch_up = None
+                if owner:
+                    self._capture_process_cache = None
+                    self._capture_tty_inventory = None
+
+        def _capture_codex(self, state):
             result = super().capture(state)
-            config = json.loads(Path(self.guard_config['ccc_config']).read_bytes())
+            import ccc_herdr_guard as transport
+            config = transport.observed_config(self.guard_config['ccc_config'])
             shared_attempts = None
             for row in result['agents']:
                 if row.get('agent') != 'codex' or not row.get('process_bound'):
@@ -1110,10 +1183,13 @@ def verify_original(guard, endpoint, pane, process, server, proof, state, *, com
     transport.verify_membership(guard, endpoint, server)
     snapshot = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
     matches = [p for p in snapshot['panes'] if p['pane_id'] == pane['pane_id']]
-    if (len(matches) != 1 or matches[0].get('agent') != 'codex'
+    if (len(matches) != 1
+            or (matches[0].get('agent') != 'codex' and not transport._unlabelled_codex_pane(matches[0]))
             or any(matches[0].get(k) != pane.get(k) for k in ('terminal_id', 'workspace_id', 'tab_id'))):
         raise ValueError('Original Codex pane changed or requires user input')
     current = guard.foreground(endpoint, matches[0], server)
+    if matches[0].get('agent') is None and current.get('agent_kind') != 'codex':
+        raise ValueError('Unlabelled pane lost its original Codex foreground')
     fields = ('pid', 'birth', 'pgid', 'tty', 'argv', 'environment', 'executable')
     if any(current.get(k) != process.get(k) for k in fields):
         raise ValueError('Original Herdr foreground process changed')
@@ -1129,6 +1205,12 @@ def verify_original(guard, endpoint, pane, process, server, proof, state, *, com
     if not enabled or not allowed or not empty:
         raise ValueError(reason_policy or reason or reason_screen)
     transport.verify_membership(guard, endpoint, server)
+    if matches[0].get('agent') is None:
+        latest = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
+        again = [item for item in latest['panes'] if item.get('pane_id') == pane['pane_id']]
+        if (len(again) != 1 or not transport._unlabelled_codex_pane(again[0])
+                or any(again[0].get(k) != pane.get(k) for k in ('terminal_id', 'workspace_id', 'tab_id'))):
+            raise ValueError('Original unlabelled pane changed during final input checks')
     after = guard.foreground(endpoint, matches[0], server)
     if any(after.get(k) != process.get(k) for k in fields):
         raise ValueError('Original foreground changed during final input checks')

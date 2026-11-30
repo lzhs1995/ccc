@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,8 +71,107 @@ def binary(arg, name):
     return path
 
 
+def native_codex(path):
+    """Accept native macOS Codex launch targets, including universal binaries."""
+    path = path.resolve(strict=True)
+    if (path.name not in {'codex', 'codex-aarch64-apple-darwin', 'codex-x86_64-apple-darwin'}
+            or not path.is_file() or not os.access(path, os.X_OK)):
+        return None
+    with path.open('rb') as stream:
+        header = stream.read(16)
+        if len(header) < 16:
+            return None
+        # Universal binaries record their slices in a big-endian fat_arch table.
+        magic = header[:4].hex()
+        if magic in {'cafebabe', 'cafebabf'}:
+            count = int.from_bytes(header[4:8], 'big')
+            if not 1 <= count <= 32:
+                return None
+            stream.seek(8)
+            fmt = '>IIIII' if magic == 'cafebabe' else '>IIQQII'
+            width = struct.calcsize(fmt)
+            table = stream.read(width * count)
+            if len(table) != width * count:
+                return None
+            offsets = [row[2] for row in struct.iter_unpack(fmt, table)
+                       if row[0] in {0x01000007, 0x0100000c} and row[3] >= 32
+                       and 8 + len(table) <= row[2] <= os.fstat(stream.fileno()).st_size - row[3]]
+        else:
+            offsets = [0]
+        for offset in offsets:
+            stream.seek(offset)
+            header = stream.read(32)
+            if (len(header) == 32 and header[:4].hex() == 'cffaedfe'
+                    and int.from_bytes(header[4:8], 'little') in {0x01000007, 0x0100000c}
+                    and int.from_bytes(header[12:16], 'little') == 2):  # MH_EXECUTE
+                return path
+    return None
+
+
+def package_info(root):
+    manifest = root / 'package.json'
+    if not manifest.is_file() or manifest.stat().st_size > 1024 * 1024:
+        raise ValueError('missing or oversized Codex package manifest')
+    data = json.loads(manifest.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError('invalid Codex package manifest')
+    return data
+
+
+def npm_native_codex(launcher):
+    if launcher.name != 'codex.js' or launcher.parent.name != 'bin':
+        return None
+    root = launcher.parent.parent
+    package = package_info(root)
+    entries = package.get('bin')
+    if (package.get('name') != '@openai/codex' or not isinstance(entries, dict)
+            or entries.get('codex') not in ('bin/codex.js', './bin/codex.js')):
+        return None
+    targets = {'arm64': ('darwin-arm64', 'aarch64-apple-darwin'),
+               'x86_64': ('darwin-x64', 'x86_64-apple-darwin')}
+    target = targets.get(platform.machine()) if sys.platform == 'darwin' else None
+    if target is None:
+        return None
+    platform_name, triple = target
+    platform_package = '@openai/codex-' + platform_name
+    # Match Node resolution for nested installations and hoisted or linked packages.
+    vendor = root / 'vendor'
+    for parent in (root, *root.parents):
+        dependency = parent / 'node_modules' / platform_package
+        if (dependency / 'package.json').is_file():
+            if package_info(dependency).get('name') not in ('@openai/codex', platform_package):
+                return None
+            vendor = dependency.resolve(strict=True) / 'vendor'
+            break
+    found = set()
+    for folder in ('bin', 'codex'):
+        member = vendor / triple / folder / 'codex'
+        if member.is_file() and member.resolve().is_relative_to(vendor):
+            path = native_codex(member)
+            if path:
+                found.add(path)
+    return found.pop() if len(found) == 1 else None
+
+
+def codex_binary(arg):
+    value = arg or shutil.which('codex')
+    if value:
+        try:
+            launcher = binary(value, 'codex')
+            path = native_codex(launcher) or npm_native_codex(launcher)
+            if path:
+                return path
+        except (OSError, ValueError, RuntimeError):
+            if arg:
+                raise ValueError('--codex must resolve to a native Codex executable') from None
+    if arg:
+        raise ValueError('--codex must resolve to a native Codex executable')
+    return None
+
+
 def install(args, root):
     herdr, cmux = binary(args.herdr, 'herdr'), binary(args.cmux, 'cmux')
+    codex = codex_binary(args.codex)
     discovery = args.discovery_root.expanduser().resolve(strict=True)
     if not discovery.is_dir():
         raise ValueError('Herdr discovery root must be an existing directory')
@@ -143,6 +244,8 @@ def install(args, root):
                       'root': str(discovery), 'max_endpoints': 64, 'scan_interval_sec': 10,
                       'scan_budget_sec': 5}}
         guard = source_files(SOURCE / 'guard')
+        if codex is not None:
+            config['codex_binary'] = str(codex)
         guard['guard-config.json'] = encoded(config)
         guard['SOURCE-ORIGINS.json'] = encoded({'source': 'public CCC distribution'})
         guard['ccc_public_protection.py'] = (
@@ -158,7 +261,8 @@ def install(args, root):
         if verify:
             raise ValueError(f'installed dependency verification returned {verify}')
         put(root / 'active.json', selected)
-        print(json.dumps({'instance': str(root), 'release': release.name, 'armed': args.arm}))
+        print(json.dumps({'instance': str(root), 'release': release.name, 'armed': args.arm,
+                          'codex_binary': str(codex) if codex else None}))
     except BaseException:
         # No service can start until selection is published. First-install
         # failure only unclaims the empty lockfiles this invocation created.
@@ -211,6 +315,7 @@ def main():
         if action == 'install':
             p.add_argument('--herdr')
             p.add_argument('--cmux')
+            p.add_argument('--codex', help='native Codex executable or official npm launcher for unlabelled panes')
             p.add_argument('--arm', action='store_true')
             p.add_argument('--control', type=Path)
             p.add_argument('--discovery-root', type=Path, default=Path.home() / '.config/herdr')

@@ -267,7 +267,7 @@ def goal_state_for_open_turn(target, turn):
 def _goal_state_for_turn(target, turn, *, open_turn):
     stage = 'native Goal identity unavailable'
     try:
-        kinds = {'native_activity', 'task_started'} if open_turn else {'task_complete'}
+        kinds = {'native_activity', 'task_started', 'user_message'} if open_turn else {'task_complete'}
         if (not isinstance(turn, dict) or turn.get('kind') not in kinds
                 or not isinstance(turn.get('session_id'), str)):
             return {'status': 'unknown', 'reason': stage}

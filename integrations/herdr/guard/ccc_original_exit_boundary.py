@@ -49,9 +49,13 @@ def select_context(state, original_stores, terminal_binding, *, expected_generat
             raw = directory.read('index.json', 512 * 1024)
             need(raw is not None, 'original_context_index_missing')
             index = json.loads(raw)
+            from ccc_herdr_exit_context import same_volume_inodes
             need(index.get('schema') == 'ccc-exit-context-index-v2'
-                 and index.get('state_identity') == list(parent.identity)
-                 and index.get('directory_identity') == list(directory.identity)
+                 and ((index.get('state_identity') == list(parent.identity)
+                       and index.get('directory_identity') == list(directory.identity))
+                      or same_volume_inodes(
+                          index.get('directory_identity'), index.get('state_identity'),
+                          directory.identity, parent.identity))
                  and isinstance(index.get('entries'), dict)
                  and len(index['entries']) <= 128, 'original_context_index_invalid')
             found = []
