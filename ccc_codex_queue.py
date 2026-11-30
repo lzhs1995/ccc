@@ -128,6 +128,7 @@ class _VnodeFdInfo(ctypes.Structure):
 
 
 _proc_pidinfo = None
+_proc_pidpath = None
 _proc_pidfdinfo = None
 _proc_listpids = None
 _procargs_sysctl = None
@@ -145,6 +146,9 @@ if sys.platform == "darwin":
         _proc_pidfdinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_void_p, ctypes.c_int]
         _proc_pidfdinfo.restype = ctypes.c_int
+        _proc_pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+        _proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        _proc_pidpath.restype = ctypes.c_int
     except (OSError, AttributeError):
         pass
     try:
@@ -220,6 +224,28 @@ def process_writable_files(pid, *, identities=False):
     return paths
 
 
+CODEX_NATIVE_NAMES = frozenset({"codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"})
+
+
+def codex_process_name(pid, name):
+    """Use the configured executable to disambiguate extended Darwin process names."""
+    if name == b"codex":
+        return True
+    if not name.startswith(b"codex-") or _proc_pidpath is None:
+        return False
+    path = ctypes.create_string_buffer(4096)
+    if not 0 < _proc_pidpath(pid, path, len(path)) < len(path):
+        return False
+    executable = Path(os.fsdecode(path.value))
+    if not executable.is_absolute() or executable.name not in CODEX_NATIVE_NAMES:
+        return False
+    from ccc_batch_guard import native_binary
+    try:
+        return str(executable) == native_binary()
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 def codex_process_starts(pids):
     """Read only the requested live PID identities, without enumerating the OS.
 
@@ -235,7 +261,7 @@ def codex_process_starts(pids):
             size = ctypes.sizeof(info)
             if (_proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size
                     and info.pid == pid and info.status != 5
-                    and (info.name or info.comm) == b"codex" and info.start_sec > 0):
+                    and info.start_sec > 0 and codex_process_name(pid, info.name or info.comm)):
                 starts[pid] = info.start_sec
         return starts
     if not pids:
@@ -301,7 +327,7 @@ def batch_child_label(shell_pid, shell_start, target):
             if (_proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info)
                     or info.pid != pid or info.ppid != parent or info.status == 5):
                 return None
-            if (info.name or info.comm) == b'codex':
+            if codex_process_name(pid, info.name or info.comm):
                 if process_placement_start(pid, target) is None:
                     return None
                 agents.append(pid)

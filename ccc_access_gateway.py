@@ -10,18 +10,20 @@ import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 import errno
 import functools
 import hmac
 import ipaddress
 import json
+import math
 import re
 import ssl
 import time
 from urllib.parse import urlsplit
 import uuid
 
-from ccc_access_budget import AccessBudget, AdmissionClosed
+from ccc_access_budget import AccessBudget, AdmissionClosed, RetryAfterActive
 
 HEADER_LIMIT = 16 * 1024
 NATIVE_BODY_LIMIT = 1024 * 1024
@@ -337,11 +339,34 @@ def response_events(response):
         json.dumps(event, separators=(',', ':')) + '\n\n').encode() for event in events)
 
 
-async def read_response(reader, output_limit, *, on_complete=None):
+def retry_deadline(header, now):
+    """Convert one HTTP delay or date to a deadline; ignore ambiguous metadata."""
+    if not header:
+        return None
+    if re.fullmatch(r'[0-9]+', header):
+        seconds = float(header)
+        return now + seconds if math.isfinite(now + seconds) else None
+    if not re.fullmatch(r'(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} [\d:]{8} GMT|'
+                        r'[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} [\d:]{8} GMT|'
+                        r'[A-Za-z]{3} [A-Za-z]{3} [ \d]\d [\d:]{8} \d{4})', header):
+        return None
+    try:
+        from datetime import timezone
+        parsed = parsedate_to_datetime(header)
+        return max(now, parsed.replace(tzinfo=timezone.utc).timestamp())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+async def read_response(reader, output_limit, *, on_complete=None, on_retry_after=None):
     line, headers = await read_head(reader, response=True)
     if not re.fullmatch(r'HTTP/1\.\d [1-5]\d\d(?: .*)?', line):
         raise ProtocolFault('invalid upstream response status')
     status = int(line.split(' ', 2)[1])
+    if status == 429 and on_retry_after is not None:
+        deadline = retry_deadline(headers.get('retry-after'), time.time())
+        if deadline is not None:
+            await on_retry_after(deadline)
     if headers.get('content-encoding', 'identity') != 'identity':
         raise ProtocolFault('upstream ignored identity encoding')
     if status != 200:
@@ -600,20 +625,24 @@ class Gateway:
                                                  limit=NATIVE_BODY_LIMIT, backlog=2048)
         return self.server.sockets[0].getsockname()[1]
 
-    async def reply(self, writer, status, body, content_type='application/json'):
+    async def reply(self, writer, status, body, content_type='application/json', *, retry_at=None):
+        retry_header = (f'\r\nRetry-After: {max(0, math.ceil(retry_at - time.time()))}'
+                        if retry_at is not None else '')
         writer.write(('HTTP/1.1 ' + str(status) + ' CCC Access\r\nContent-Type: ' + content_type +
-                      '\r\nContent-Length: ' + str(len(body)) + '\r\nConnection: close\r\n\r\n').encode() + body)
+                      retry_header + '\r\nContent-Length: ' + str(len(body)) + '\r\nConnection: close\r\n\r\n').encode() + body)
         await writer.drain()
 
-    async def reject(self, writer, status, message):
+    async def reject(self, writer, status, message, *, retry_at=None):
         await self.reply(writer, status, json.dumps({'error': {'message': message,
-            'type': 'ccc_access_check', 'code': 'ccc_access_closed' if status == 409 else 'ccc_access_error'}}).encode())
+            'type': 'ccc_access_check', 'code': 'ccc_access_closed' if status == 409 else 'ccc_access_error'}}).encode(),
+            retry_at=retry_at)
 
     async def accept(self, reader, writer):
         task = asyncio.current_task()
         self.tasks.add(task)
         channel = reservation = upstream_writer = None
         client_monitor = None
+        rejection_write = None
         dispatched = finished = False
         outcome = 'cancelled_before_dispatch'
         completed_response = None
@@ -677,22 +706,39 @@ class Gateway:
                 channel.metrics['completion_gate_times'].append({'response_observed': observed,
                     'gate_closed': time.monotonic(), 'reservation': reservation.number})
             stage = 'upstream_response'
-            status, response = await asyncio.wait_for(read_response(upstream_reader,
-                channel.budget.policy.max_output_tokens, on_complete=complete), channel.upstream.timeout)
-            if response is None:
-                outcome = 'rejected'
+            retry_at = None
+            async def rate_limited(deadline):
+                nonlocal retry_at, rejection_write, finished, outcome
+                channel.budget.note_retry_after(reservation, deadline)
+                retry_at, outcome = deadline, 'rejected'
+                # The response status is final. Persist it before waiting for
+                # the body. Cancellation must never start a second append.
                 channel.record_result(reservation, outcome, {'stage': 'upstream_response',
-                    'type': 'UpstreamRejected', 'reason': 'API check rejected with HTTP ' + str(status),
-                    'http_status': status})
-                stage = 'budget_completion'
-                await self.storage(channel.budget.finish, reservation, outcome)
+                    'type': 'UpstreamRejected', 'reason': 'API check rejected with HTTP 429',
+                    'http_status': 429})
+                rejection_write = asyncio.create_task(self.storage(channel.budget.finish, reservation, outcome))
+                await asyncio.shield(rejection_write)
                 finished = True
                 channel.metrics['rejected'] += 1
+            status, response = await asyncio.wait_for(read_response(upstream_reader,
+                channel.budget.policy.max_output_tokens, on_complete=complete,
+                on_retry_after=rate_limited), channel.upstream.timeout)
+            if response is None:
+                outcome = 'rejected'
+                if rejection_write is None:
+                    channel.record_result(reservation, outcome, {'stage': 'upstream_response',
+                        'type': 'UpstreamRejected', 'reason': 'API check rejected with HTTP ' + str(status),
+                        'http_status': status})
+                    stage = 'budget_completion'
+                    await self.storage(channel.budget.finish, reservation, outcome)
+                    finished = True
+                    channel.metrics['rejected'] += 1
                 # Preserve congestion as a retryable native error; no upstream
                 # body, tool content, credentials or guessed success is relayed.
                 message = ('We are currently experiencing high demand. ' if status in (429, 500, 502, 503, 504) else '')
                 stage = 'native_response'
-                await self.reject(writer, status, message + 'API check rejected with HTTP ' + str(status) + '.')
+                await self.reject(writer, status, message + 'API check rejected with HTTP ' + str(status) + '.',
+                                  retry_at=retry_at)
             else:
                 stage = 'budget_completion'
                 await self.storage(channel.budget.finish, reservation, outcome,
@@ -705,9 +751,16 @@ class Gateway:
             if channel:
                 if channel.budget.policy.attempt_mode != 'sustained':
                     channel.fail_wave('native request cancelled before the initial cohort completed')
-                channel.metrics['uncertain'] += int(dispatched or (reservation is not None
-                    and reservation.number in channel.dispatched_numbers))
+                channel.metrics['uncertain'] += int(rejection_write is None and (dispatched or
+                    (reservation is not None and reservation.number in channel.dispatched_numbers)))
             raise
+        except RetryAfterActive as exc:
+            if channel:
+                channel.metrics['denied'] += 1
+            try:
+                await self.reject(writer, 429, 'The upstream Retry-After period is active.', retry_at=exc.deadline)
+            except (OSError, RuntimeError):
+                pass
         except AdmissionClosed as exc:
             if channel:
                 channel.metrics['denied'] += 1
@@ -724,10 +777,10 @@ class Gateway:
                     and reservation.number in channel.dispatched_numbers)
                 retry_setup = (channel.budget.policy.attempt_mode == 'sustained'
                     and reservation is not None and not dispatched and retryable_setup(exc, stage))
-                channel.metrics['uncertain'] += int(dispatched)
-                if reservation is not None:
+                channel.metrics['uncertain'] += int(dispatched and rejection_write is None)
+                if reservation is not None and rejection_write is None:
                     channel.record_result(reservation, outcome if dispatched else 'cancelled_before_dispatch', detail)
-                else:
+                elif reservation is None:
                     channel.last_error = {**detail, 'at': time.time()}
                 if not channel.first_wave_sent and not retry_setup:
                     channel.fail_wave('first-wave setup failed; no partial substitute for fifty checks')
@@ -762,7 +815,13 @@ class Gateway:
                 dispatched = True
                 if outcome == 'cancelled_before_dispatch':
                     outcome = 'uncertain'
-            if reservation is not None and not finished:
+            if rejection_write is not None and not finished:
+                try:
+                    await asyncio.shield(rejection_write)
+                    channel.metrics['rejected'] += 1
+                except (OSError, ValueError, RuntimeError):
+                    pass  # The original budget fault or pending record bars replay.
+            elif reservation is not None and not finished:
                 channel.record_result(reservation, outcome)
                 try:
                     # note_success is irreversible; a client/storage error

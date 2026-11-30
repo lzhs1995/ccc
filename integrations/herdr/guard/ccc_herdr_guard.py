@@ -951,10 +951,23 @@ def _extract_resume_id(argv, kind):
     return resume_id(argv, kind)
 
 
-def _select_herdr_foreground(processes, endpoint, pane, pgid):
+def _unlabelled_codex_pane(pane):
+    return (pane.get('agent') is None and pane.get('agent_session') is None
+            and all(isinstance(pane.get(key), str) and pane[key]
+                    for key in ('pane_id', 'terminal_id', 'workspace_id', 'tab_id')))
+
+
+def _select_herdr_foreground(processes, endpoint, pane, pgid, *, codex_binary=None):
     agents = [p for p in processes if p.get('agent_kind') in {'codex', 'claude'}]
+    expected = pane.get('agent')
+    if _unlabelled_codex_pane(pane) or pane.get('_ccc_codex_from_foreground') is True:
+        if (len(processes) != 1 or len(agents) != 1 or agents[0]['agent_kind'] != 'codex'
+                or not codex_binary or not Path(codex_binary).is_absolute()
+                or Path(agents[0]['executable']) != Path(codex_binary).resolve(strict=True)):
+            raise RuntimeError('Unlabelled pane lacks a unique trusted Codex foreground')
+        expected = 'codex'
     if (type(pgid) is not int or pgid <= 0 or len(agents) != 1
-            or agents[0]['agent_kind'] != pane['agent'] or agents[0]['pgid'] != pgid
+            or agents[0]['agent_kind'] != expected or agents[0]['pgid'] != pgid
             or not _herdr_placement_matches(endpoint, pane, agents[0]['environment'])):
         raise RuntimeError('Native foreground agent is missing, ambiguous or changed')
     return agents[0]
@@ -1092,7 +1105,8 @@ def build_guard_class(original):
             if view.get('pane_id') != pane['pane_id'] or not 1 <= len(candidates) <= 64:
                 raise RuntimeError('Foreground is missing, ambiguous or changed')
             processes = [self.process(candidate['pid']) for candidate in candidates]
-            process = _select_herdr_foreground(processes, endpoint, pane, view.get('foreground_process_group_id'))
+            process = _select_herdr_foreground(processes, endpoint, pane, view.get('foreground_process_group_id'),
+                codex_binary=self.guard_config.get('codex_binary'))
             argv = process['argv']
             current = process['pid']
             for _ in range(8):
@@ -1102,7 +1116,7 @@ def build_guard_class(original):
             else:
                 raise RuntimeError('Agent is not a child of the original Herdr server')
             process['tty'] = native_terminal_name(self, process)
-            process['native_resume_id'] = _extract_resume_id(argv, pane['agent'])
+            process['native_resume_id'] = _extract_resume_id(argv, process['agent_kind'])
             return process
 
         def cli(self, session, args):
@@ -1138,6 +1152,21 @@ def build_guard_class(original):
                         if sess_agent in {'codex', 'claude'}:
                             p['agent'] = sess_agent
                 self.pane_snapshots[session] = snap
+                # Only the capture view is projected. Inventory and final checks see raw labels.
+                if (self._capture_process_cache is not None and snap.get('protocol') == 22
+                        and snap.get('version') == '0.9.5' and isinstance(snap.get('panes'), list)
+                        and len(snap['panes']) <= 32):
+                    observed = []
+                    for pane in snap['panes']:
+                        if _unlabelled_codex_pane(pane):
+                            try:
+                                self.foreground(endpoint, pane, server)
+                            except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                                pass
+                            else:
+                                pane = dict(pane, agent='codex', _ccc_codex_from_foreground=True)
+                        observed.append(pane)
+                    return dict(value['result'], snapshot=dict(snap, panes=observed))
             return value['result']
 
         def capture(self,state):

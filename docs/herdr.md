@@ -24,6 +24,12 @@ Use `--herdr`, `--cmux` and `--discovery-root` to select nonstandard
 paths. The optional `--protected-surface UUID` and `--protected-pid PID`
 exclude a specific surface or process for this instance.
 
+When Herdr omits both the agent label and the session registration, CCC can
+identify a single foreground Codex process using the native executable selected
+at installation. With a custom launcher, pass `--codex /absolute/path/to/codex`
+pointing to the native binary. The original pane, current conversation, failed
+turn and empty composer are still checked before sending a continuation.
+
 For a first input-enabled installation, select the configuration actually read
 by the direct CCC watcher. It must already be armed, unpaused and have the
 `discovery_excluded_surface_ids` list. The inner guard uses this configuration,
@@ -67,6 +73,10 @@ python3 -B scripts/check_public_content.py --export
 守卫扫描默认与命名 Herdr 实例，通过私有 socket 对端、cmux 位置、前台进程和当前原生
 会话核对 Codex、Claude Code 面板。原生读取器对应 Herdr 0.9.5、协议 22。
 
+若 Herdr 未记录 agent 标签和会话登记，守卫会用安装时确定的原生可执行文件核对唯一的
+Codex 前台进程。使用自定义启动脚本时，安装参数 `--codex` 可指定原生 Codex 文件的绝对路径。
+提交续跑前仍会核对原面板、当前会话、失败轮次和空输入框。
+
 启用自动续跑时使用第二组命令，将 `control` 指向外层 CCC 实际读取的配置。
 该配置须已启用、处于未暂停状态，且包含 `discovery_excluded_surface_ids` 列表。
 每次输入前按原会话、失败轮次、草稿和授权重新检查；投递不明时保留原记录。
@@ -78,6 +88,10 @@ python3 -B scripts/check_public_content.py --export
 在 macOS 倉庫根目錄使用 Python 3.14。第一組指令完成觀察模式安裝、驗證及單輪執行。
 守衛搜尋預設與命名的 Herdr 實例，經由私有 socket 對端、cmux 位置、前景程序及目前
 選取的原生會話核對 Codex、Claude Code 面板。原生讀取器對應 Herdr 0.9.5、協定 22。
+
+若 Herdr 未記錄 agent 標籤和會話登記，守衛會用安裝時確認的原生執行檔核對唯一的
+Codex 前景程序。使用自訂啟動腳本時，安裝參數 `--codex` 可指定原生 Codex 執行檔的絕對路徑。
+送出續跑前仍會核對原面板、目前會話、失敗輪次及空白輸入框。
 
 啟用自動續跑時使用第二組指令，將 `control` 指向外層 CCC 實際讀取的設定。
 該設定須已啟用、處於未暫停狀態，且包含 `discovery_excluded_surface_ids` 清單。

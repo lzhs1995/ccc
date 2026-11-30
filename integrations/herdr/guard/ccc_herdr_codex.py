@@ -1110,10 +1110,13 @@ def verify_original(guard, endpoint, pane, process, server, proof, state, *, com
     transport.verify_membership(guard, endpoint, server)
     snapshot = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
     matches = [p for p in snapshot['panes'] if p['pane_id'] == pane['pane_id']]
-    if (len(matches) != 1 or matches[0].get('agent') != 'codex'
+    if (len(matches) != 1
+            or (matches[0].get('agent') != 'codex' and not transport._unlabelled_codex_pane(matches[0]))
             or any(matches[0].get(k) != pane.get(k) for k in ('terminal_id', 'workspace_id', 'tab_id'))):
         raise ValueError('Original Codex pane changed or requires user input')
     current = guard.foreground(endpoint, matches[0], server)
+    if matches[0].get('agent') is None and current.get('agent_kind') != 'codex':
+        raise ValueError('Unlabelled pane lost its original Codex foreground')
     fields = ('pid', 'birth', 'pgid', 'tty', 'argv', 'environment', 'executable')
     if any(current.get(k) != process.get(k) for k in fields):
         raise ValueError('Original Herdr foreground process changed')
@@ -1129,6 +1132,12 @@ def verify_original(guard, endpoint, pane, process, server, proof, state, *, com
     if not enabled or not allowed or not empty:
         raise ValueError(reason_policy or reason or reason_screen)
     transport.verify_membership(guard, endpoint, server)
+    if matches[0].get('agent') is None:
+        latest = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
+        again = [item for item in latest['panes'] if item.get('pane_id') == pane['pane_id']]
+        if (len(again) != 1 or not transport._unlabelled_codex_pane(again[0])
+                or any(again[0].get(k) != pane.get(k) for k in ('terminal_id', 'workspace_id', 'tab_id'))):
+            raise ValueError('Original unlabelled pane changed during final input checks')
     after = guard.foreground(endpoint, matches[0], server)
     if any(after.get(k) != process.get(k) for k in fields):
         raise ValueError('Original foreground changed during final input checks')
