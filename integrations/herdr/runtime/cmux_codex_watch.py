@@ -261,6 +261,9 @@ WORKING_RE = re.compile(r"(?:esc to interrupt|esc to cancel|\bworking\s*\()", re
 # still contains ``esc to interrupt``, which used to make the whole viewport
 # look like genuine Working and suppress rescue.
 RECONNECT_MARKER_RE = re.compile(r"^•\s*Reconnecting(?:\.\.\.|…)", re.IGNORECASE)
+NETWORK_WAIT_CARD_RE = re.compile(
+    r"•\s*Reconnecting(?:\.\.\.|…) waiting for network \((?:\d+[hms]\s+)+"
+    r"[•·] esc to interrupt\)\n└\s+Connection failed: error sending request", re.IGNORECASE)
 # Codex appends the same dim status chrome used next to Working:
 # ``· 1 background terminal running · /ps to view · /stop to close``.
 # That suffix (and its truncated tail) must stay part of the header, or the
@@ -774,6 +777,7 @@ class ScreenState:
     # Reconnect stalls have a 60-second repeat floor even as their timers change.
     allow_repeat: bool = True
     native_goal_stalled: bool = False
+    network_wait_card: bool = False
     # Later transcript may only be an in-flight echo. This candidate needs
     # the original blocked goal; an old failed rollout alone cannot send.
     requires_goal_proof: bool = False
@@ -1417,6 +1421,8 @@ ORDINARY_CONTINUE_GOAL_ERRORS = frozenset({'resource_mismatch', 'upstream_invali
 
 
 def _match_error_block(block_text: str) -> str | None:
+    if NETWORK_WAIT_CARD_RE.fullmatch(block_text):
+        return "stream"
     lower = re.sub(r"\s+", " ", block_text).strip().lower()
     compact = re.sub(r"\s+", "", lower)
     structured = structured_error_type(block_text)
@@ -3058,6 +3064,7 @@ def classify_grid(grid: Grid) -> ScreenState:
             message_kind="codex",
         )
     fingerprint = _short_hash(_stable_error_block(error.block))
+    network_wait_card = bool(NETWORK_WAIT_CARD_RE.fullmatch(error.block))
     # A timeout needs causal progress, not a changing reconnect timer/braille
     # overlay. Include transcript *before* the current error; an echo below an
     # old error alone is deliberately insufficient to authorize another send.
@@ -3066,6 +3073,8 @@ def classify_grid(grid: Grid) -> ScreenState:
     evidence_error = RECONNECT_COMPACT_PREFIX_RE.sub(
         "", re.sub(r"\s+", "", error.block.lower()), count=1,
     )
+    if network_wait_card:
+        evidence_error = "connectionfailed:errorsendingrequest"
     return ScreenState(
         "composer_busy" if occupied else "recoverable_error",
         error_type=error.error_type,
@@ -3075,6 +3084,7 @@ def classify_grid(grid: Grid) -> ScreenState:
                 if occupied else f"current {error.error_type} error block"),
         message_kind="codex",
         content_fingerprint=_short_hash(evidence_prefix + "\0" + evidence_error),
+        network_wait_card=network_wait_card,
         ignored_chrome_rows=tuple(sorted(chrome_rows)),
         allow_repeat=(
             error.error_type in PROVIDER_REPEAT_ERROR_TYPES
@@ -17300,6 +17310,28 @@ class WatchDaemon:
             turn.get("error"),
         )
 
+    def _network_card_turn_ready(self, target, runtime, turn):
+        # The live reconnect timer is compatible with a still-running request.
+        # Only a fresh, bound, matching terminal cause can proceed to normal send checks.
+        turn = turn or {}
+        error = turn.get("error") or {}
+        info = error.get("codex_error_info") if isinstance(error, Mapping) else None
+        # Both forms of this specific native transport cause use no HTTP response.
+        # A structured status or another error variant needs its own recovery path.
+        if (turn.get("kind") == "task_complete" and turn.get("session_id") and turn.get("turn_id")
+                and isinstance(error, Mapping) and info in (None, "other")
+                and str(error.get("message") or "").strip().lower() in {
+                    "connection failed: error sending request",
+                    "stream disconnected before completion: connection failed: error sending request",
+                } and self._codex_terminal_tail_proven(turn)):
+            return True
+        active = turn.get("kind") in {"task_started", "native_activity", "user_message"}
+        runtime.codex_goal_resume = False
+        self._record_state(str(target["surface_id"]), runtime, ScreenState(
+            "working" if active else "awaiting_transition", message_kind="codex",
+            error_type="stream", reason="network reconnect awaits a matching native connection failure"))
+        return False
+
     def _codex_turn_ready(self, target, runtime, state, *, reserved=False):
         if state.message_kind == "codex" and target.get("source") == "claude_auto":
             runtime.codex_goal_resume = False
@@ -17309,6 +17341,8 @@ class WatchDaemon:
             return True
         from ccc_compact_guard import inspect as inspect_compact, status as compact_input_status
         terminal_turn = self.codex_queue_recovery.current_turn(target)
+        if state.network_wait_card and not self._network_card_turn_ready(target, runtime, terminal_turn):
+            return False
         runtime.codex_compact_guard = inspect_compact(
             self.config_path, target, terminal_turn=terminal_turn,
                 standalone_turn_reader=self.codex_queue_recovery._open_process_turn)
