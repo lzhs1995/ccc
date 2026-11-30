@@ -4292,6 +4292,8 @@ def _is_codex_process(stem: str, basename: str, path: str) -> bool:
     """Recognize the configured client even when Darwin truncates its comm."""
     if not path:
         return stem == "codex"
+    if stem == "codex" and basename == "codex":
+        return True
     if basename not in CODEX_NATIVE_NAMES or stem not in {basename, basename[:15]}:
         return False
     if stem == "codex" and path in {
