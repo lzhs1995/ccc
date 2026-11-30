@@ -1,107 +1,197 @@
-<p align="center"><img src="assets/logo.svg" width="96" alt="CCC：三層 C 形與續跑箭頭"></p>
+<div align="center">
 
-# CCC · 讓 agent 持續推進任務
+<img src="assets/logo.svg" alt="CCC" width="80">
 
-[English](README.md) · [简体中文](README.zh-CN.md) · **繁體中文** · [Agent 操作指南](docs/agent-guide.md) · [Herdr 支援狀態](docs/herdr.md)
+# CCC
 
-<picture>
-  <source srcset="assets/banner.svg" type="image/svg+xml">
-  <img src="assets/banner.png" width="1280" alt="CCC 架構：cmux 外層工作區與 Herdr 內部 agent 面板">
-</picture>
+**Codex 或 Claude Code 中斷時，CCC 可以在原終端工作階段接著做，也保住隔壁窗格裡打到一半的草稿。**
 
-**CCC 是 macOS 上的 cmux 續跑管理器，支援 Claude Code 與 Codex。**
-它觀察已授權的會話，在操作前核對原生證據，並以終端管理介面呈現續跑狀態。
-目標是在保留原會話及使用者輸入的前提下，讓中斷的工作繼續推進。
+[![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
+[![Release target v0.3.0](https://img.shields.io/badge/release_target-v0.3.0-255979)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
+[![Agent guide for Codex · Claude · Gemini · Grok](https://img.shields.io/badge/agent_guide-Codex_%C2%B7_Claude_%C2%B7_Gemini_%C2%B7_Grok-555)](docs/agent-guide.md)
 
-多實例 Herdr 安裝程式隨附守衛、配套的 CCC 執行環境和原生觀察器。先執行一次觀察，
-核對原會話與輸入授權。[安裝與回復](docs/herdr.md)。
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-## 目前提供什麼
+[看效果](#example) · [開始使用](#start) · [支援範圍](#boundaries) · [檢查我的環境](#check)
 
-| 元件 | 本公開分支的內容 |
-| --- | --- |
-| cmux 守衛 | 發現 Claude Code／Codex、明確登記目標、依核驗結果續跑 |
-| 終端管理介面 | 工作區與 surface 清單、目前狀態、診斷及操作控制 |
-| 稽核 | 會話與 Hook 診斷、原始身分及投遞證據 |
-| 選用工具 | 設定檔編輯器、網路守衛、先隔離再清理的工具 |
-| Herdr 內部面板 | 搜尋私有端點，依原生證據對 Codex 與 Claude 執行續跑 |
-| 其他 AI agent | 可以閱讀指南並操作 CLI；不宣稱可自動恢復它們自己的會話 |
+![CCC Workflow Illustration](assets/hero-demo.svg)
 
-送出命令不代表對方收到，收到也不代表任務已有實際進展。CCC 遇到投遞結果不明時
-不盲目重送。它不能補足上游帳戶餘額，也無法保證修復所有上游錯誤。
+<sub>合成離線測試資料示意圖。圖中展示一次中斷從辨識到原工作階段收件的過程。</sub>
 
-Codex 傳輸錯誤辨識也接受完整的裸原因
-`Encrypted function output content could not be decrypted or decoded.` 與
-`idle timeout waiting for SSE`，即使沒有 `stream disconnected before completion`
-前綴。兩者沿用既有 `stream` 恢復流程及投遞、草稿、turn、Goal 檢查，
-包括原有舊版客戶端相容行為；不新增加密輸入修復、不改重試預算，也不安裝 Herdr 支援。
+</div>
 
-## 先檢查，再操作
+<details>
+<summary>觀看早期版本的離線示範</summary>
 
-需求：macOS 13 以上、Python 3.10 以上，以及 [cmux](https://cmuxterm.app/)。
-執行程式只使用 Python 標準函式庫；選用的 API 接入檢查模式需要 Python 3.11 以上。
-Codex／Claude Code 請另行安裝。
-目前安裝程式預期 cmux 與可寫入的命令別名位於 `/opt/homebrew/bin`；
-其他 Homebrew 路徑需另行核對安裝方式。
+影片用五組合成測試資料，在固定版本的守衛中注入故障，配有繁體中文與英文字幕，無聲。 [概覽 (0:34)](https://youtu.be/_T-k7GqMz0M) · [完整示範 (3:20)](https://youtu.be/PD9xPhSQZvQ)
+
+</details>
+
+<a id="example"></a>
+
+## 10 秒看懂一次續跑
+
+同一工作區裡開著兩個 Codex 窗格。A 受到流量限制，你正在 B 打字。下列對照使用模擬路徑與範例工作階段識別碼。
+
+```text
+使用 CCC 前
+  /Users/demo/research  ·  Codex  ·  SID <DEMO-A>
+  ❯ 執行本章的檢查。
+  ■ 429 Too Many Requests
+  ❯ 哪個窗格停了？剛才的重試送到了嗎？
+
+使用 CCC，已授權 A
+  A  <DEMO-A>  ❯ 執行本章的檢查。
+  B  <DEMO-B>  ❯ 補充樣本數的說明……
+  A  429 → 等待下次可重試的時機 → 向 A 續跑一次
+  A  <DEMO-A>  原生紀錄出現下一輪 → 本章檢查輸出結果
+  B  <DEMO-B>  原草稿仍在輸入框裡
+```
+
+<a id="先檢查再操作"></a>
+<a id="給各種-coding-agent"></a>
+
+<a id="start"></a>
+
+## 從你的工作方式開始
+
+**請 Agent 安裝操作技能**
+
+> 請從 https://github.com/lzhs1995/ccc 為這個用戶端安裝 CCC 操作技能，執行它的唯讀檢查，告訴我能看到哪些工作階段。
+
+支援 Agent Skills 的用戶端可安裝儲存庫根目錄的技能。其他 Agent 可直接讀同一份文件。安裝服務和授權窗格輸入各有單獨的步驟。 [SKILL.md](SKILL.md) · [AGENTS.md](AGENTS.md) · [Agent 操作指南](docs/agent-guide.md)
+
+**30 秒唯讀檢查**
+
+使用 macOS 13+、Python 3.10+ 和 cmux，另行安裝 Codex 或 Claude Code。選用的存取檢查需要 Python 3.11+，多 Herdr 守衛使用 Python 3.14。 [cmux](https://cmuxterm.app/)
 
 ```sh
 git clone https://github.com/lzhs1995/ccc.git
 cd ccc
-python3 cmux_codex_watch.py --help
-python3 cmux_codex_watch.py status
-python3 bin/cmux-stack status --json
+python3 -B cmux_codex_watch.py status
+python3 -B bin/cmux-stack status --json
 ```
 
-以上命令不會安裝或啟用自動輸入。尚未安裝的元件、無法連線的 cmux，應顯示為不可用，
-不能視為健康。
+已有儲存庫時直接執行兩個 Python 指令。查看守衛模式、狀態時間和無法使用的元件；若 cmux 尚未連線，先檢查連線。
 
-## 安裝與明確啟用
+<a id="安裝與明確啟用"></a>
 
-在已有會話的機器上操作前，先讀 [agent 操作指南](docs/agent-guide.md)。
-**以下命令會修改本機檔案並載入或替換 CCC LaunchAgent，不是預覽。**
+**三種情境，各走三步**
+
+| 任務所在位置 | 1. 找到目標 | 2. 核對身分 | 3. 選擇操作 |
+| --- | --- | --- | --- |
+| cmux | 安裝守衛，開啟 `ccc tui`。 | 選取目標 Codex surface，按 `a` 登記該終端。 | 用 `ccc status` 核對全部登記，再用 `ccc arm` 啟用全域傳送。 |
+| cmux + Herdr | 安裝獨立的觀察實例。 | 依序執行 `verify`、`once`，核對內層窗格和原生工作階段識別碼（SID）。 | 授權目標工作區後，依 Herdr 指南啟用輸入。 |
+| 離線復原 | 選取含原窗格的 v3 快照。 | 在新目錄產生預覽，讀 `plan.json` 核對待確認的窗格。 | 在獨立 Herdr 工作階段演練，進入具備復原證據的 CLI 核對原始紀錄。 |
+
+<details>
+<summary>展開指令、識別碼與安裝影響</summary>
+
+**cmux.** 安裝過程會寫入本機檔案，載入或替換 CCC LaunchAgent，命令別名需要能寫入 `/opt/homebrew/bin`。全新安裝預設為 dry-run，Claude 續跑關閉。既有安裝會沿用原設定。
 
 ```sh
 python3 cmux_codex_watch.py install
+ccc tui
 ```
 
-全新安裝預設為 dry-run，Claude 續跑關閉；既有安裝則保留目前設定。
-先核對完整 surface UUID，只登記你要管理的目標，再明確啟用：
+從命令列登記時，將 `FULL_SURFACE_UUID` 換成已核對的完整 UUID。`arm` 會解除全域暫停，對所有已登記目標生效。`ccc dry-run` 可恢復觀察模式。
 
 ```sh
 ccc track-surface FULL_SURFACE_UUID
 ccc status
 ccc arm
-ccc tui
 ```
 
-請將 `FULL_SURFACE_UUID` 換成已核驗的 Codex 目標，不能靠標題或目前焦點猜測。
-`arm` 會啟用全域模式並解除全域暫停；請先檢查所有既有登記。
-Claude 登記另需 `--allow-non-codex`、本機設定中的 `claude_enabled: true`
-及有效原生 Hook 證據。
-詳見 [登記與觀察](docs/registration-observation.md)、[Codex Hooks](docs/codex-hooks.md)
-及[維運指南](docs/operations.md)。不要把外層 cmux surface 當成某個 Herdr 內部面板登記。
+登記 Claude 還需要 `--allow-non-codex`、`claude_enabled: true` 和有效的原生 Hook 證據。辨識 Herdr 內層窗格需要額外核對，單憑外層 cmux surface 無法確定。 [登記與觀察](docs/registration-observation.md) · [Codex Hooks](docs/codex-hooks.md) · [維運](docs/operations.md)
 
-## 給各種 coding agent
+**Herdr.** 在儲存庫根目錄為觀察實例選一個新目錄，安裝後執行一輪。這會建立實例檔案。原生讀取器適用於 Herdr 0.9.5、協定 22。
 
-從 [AGENTS.md](AGENTS.md) 進入，再讀 [agent 操作指南](docs/agent-guide.md)。
-`CLAUDE.md`、`GEMINI.md` 與 [llms.txt](llms.txt) 都指向同一套共用指南。
-命令、操作影響、支援範圍、錯誤判讀與驗收標準都以一般 Markdown 提供。
-是否自動讀取取決於客戶端；需要時請明確要求它閱讀 `AGENTS.md`。
-閱讀文件不會新增其他 agent 的執行階段支援。
-[設定範例](config.example.json) 僅供參考，不可覆蓋使用者的既有設定。
+```sh
+instance="$HOME/.ccc-herdr-observe"
+python3.14 -B integrations/herdr/manage.py install --instance "$instance"
+python3.14 -B integrations/herdr/manage.py verify --instance "$instance"
+python3.14 -B integrations/herdr/manage.py once --instance "$instance"
+```
 
-## 開發與公開發布
+指南說明如何為 `--arm` 指定外層守衛實際讀取的控制檔，以及還原前如何停止 `serve`。既有守衛狀態由原主控交接。 [Herdr 安裝與還原](docs/herdr.md)
 
-- [貢獻方式與檢查](CONTRIBUTING.md)
-- [安全與私人資料](SECURITY.md)
-- [原有功能詳細參考](docs/legacy-reference.md)
-- [網路守衛](docs/network-guard.md)
-- [變更紀錄](CHANGELOG.md) · [版本發布](https://github.com/lzhs1995/ccc/releases)
+**離線復原.** 把 `SNAPSHOT` 設為快照路徑，`SESSION` 設為儲存的工作階段名稱，另選一個尚未使用的輸出目錄。
 
-公開內容檢查涵蓋目前版本及待提交檔案中的常見憑證、私人路徑與執行狀態資料模式，
-不等於已認證全部 Git 歷史安全。範例使用假資料；回報問題時請勿上傳真實會話或憑證。
+```sh
+python3 -B integrations/herdr-restore/restore.py stage --snapshot "$SNAPSHOT" --session "$SESSION" --out ./preview
+python3 -m json.tool ./preview/plan.json
+```
 
-[SVG／PNG Logo 與配圖](docs/branding.md)為本專案原創，適用倉庫的 [MIT 授權](LICENSE)。
-本專案獨立於 cmux、Herdr、OpenAI 與 Anthropic。
+`stage` 寫出配置與復原計畫。指南說明如何使用 `--auto-enter`、獨立伺服器與用戶端，以及如何驗證 Codex、Claude、AGY、Grok 的原生紀錄。 [離線復原指南](integrations/herdr-restore/README.md)
 
-可從 v3 快照重建原工作區、分頁與分割窗格，核對原生會話識別碼後在原窗格啟動。先預覽 `stage` 結果，再啟用 `--auto-enter`。[離線復原操作](integrations/herdr-restore/README.md)
+</details>
+
+## 續跑前的五道檢查
+
+1. **授權範圍。** 依原主控核對執行模式、暫停狀態、排除項目與登記範圍。
+2. **工作階段身分。** 核對 surface 或內層窗格、前景程序與選取的原生工作階段。Claude 還需核對 Hook 證據。
+3. **目前輪次。** 核對目前故障是否可復原。已有新輪次、正在重新連線或 Goal 已完成，都會改變判斷。
+4. **輸入框。** 保留未送出的草稿與待回答的問題；輸入框可安全提交只是傳送條件之一。
+5. **嘗試與收件。** 遵守適用預算與退避時間。收件狀態不明時保留原投遞紀錄，回讀原工作階段再決定下一步。
+
+<a id="目前提供什麼"></a>
+
+<a id="boundaries"></a>
+
+## CCC 能復原到哪一步
+
+| CCC 能做什麼 | 能力範圍 |
+| --- | --- |
+| 為已登記的 Codex、Claude Code 有條件地續跑，涵蓋支援的 Herdr 窗格。 | Gemini、Grok 可以讀操作指南；此處未提供它們各自的線上自動續跑介面。 |
+| 辨識可重試的傳輸失敗，包括 `idle timeout waiting for SSE` 和 `Encrypted function output content could not be decrypted or decoded.`。 | 供應商仍可能回傳 429 或 503。如果上游未提供可讀取的期限，確切恢復時間仍未知。 |
+| 分別核對偵測中斷、發起投遞、原生收件與任務繼續執行的證據。 | 單筆投遞紀錄無法證明收件或任務完成。 |
+| 根據選取的快照與可驗證的原生紀錄，產生離線重建計畫。 | 缺少身分憑據的窗格會保留待確認。整機重啟後的效果取決於已儲存的狀態和各用戶端。 |
+
+## 兩層終端如何配合
+
+```mermaid
+flowchart TD
+    W["cmux workspace"] --> S["cmux surface"]
+    W --> H["Herdr"]
+    H --> P["內層 Agent 窗格"]
+    S --> G["外層守衛"]
+    P --> I["Herdr 守衛"]
+    G --> C["核對範圍、身分、輪次與草稿"]
+    I --> C
+    C --> A["依授權投遞"]
+    A --> R["回讀原工作階段收件紀錄"]
+```
+
+```text
+觀察與操作
+  cmux_codex_watch.py        cmux_supervisor_tui.py
+巢狀終端與離線復原
+  integrations/herdr/        integrations/herdr-restore/
+供應商限制與網路
+  ccc_provider_retry.py      ccc_access_budget.py      ccc_network_guard.py
+操作指南與驗收
+  SKILL.md                   docs/                     tests/          scripts/
+```
+
+`ccc tui` 裡小寫 `a` 登記所選終端，`w` 登記其工作區；小寫 `b` 開 50 個空目錄席位，大寫 `N` 開獨立的節費 50 席模式。實際可用的同時執行數取決於供應商和網路。 [欄位說明與快捷鍵](docs/legacy-reference.md) · [網路守衛](docs/network-guard.md)
+
+<a id="開發與公開發布"></a>
+
+<a id="check"></a>
+
+## 複製五行，檢查本機狀態
+
+從儲存庫根目錄執行。排查漏續時可逐項對照原始碼版本、支援的參數、守衛狀態、已登記目標與各元件狀態。
+
+```sh
+git rev-parse --short HEAD
+python3 -B cmux_codex_watch.py --help
+python3 -B cmux_codex_watch.py status
+python3 -B cmux_codex_watch.py list
+python3 -B bin/cmux-stack status --json
+```
+
+回報問題時請使用去識別化的範例。 [更新紀錄](CHANGELOG.md) · [已發布版本](https://github.com/lzhs1995/ccc/releases) · [貢獻與測試](CONTRIBUTING.md) · [安全說明](SECURITY.md) · [專案視覺素材](docs/branding.md) · [MIT](LICENSE)

@@ -379,6 +379,7 @@ class Candidate:
     # Transport admission is independent of the native viewport. Keeping its
     # projection separate avoids relabeling old sends or mutating runtime state.
     access: dict[str, Any] = field(default_factory=dict)
+    provider_deadline: str = ""
 
     @property
     def session_text(self) -> str:
@@ -501,8 +502,14 @@ def watch_label(candidate: Candidate) -> str:
 
 def continuation_fields(target, runtime, poll_interval=1.0):
     row = core.observation_health.continuation_row(target, runtime, now=time.time(), poll_interval=poll_interval)
+    retry = runtime.get("provider_retry_status")
+    deadline = ""
+    if isinstance(retry, dict) and retry.get("reason_code") == "provider_retry_server_floor":
+        stamp = retry.get("retry_at")
+        if type(stamp) in {int, float} and 0 < stamp < 253402300800:
+            deadline = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(stamp))
     return {"continuation_status": row["status"], "observation_age_sec": row["observation_age_sec"],
-            "continuation_reason": row["last_send_error"] or row["reason_code"]}
+            "continuation_reason": row["last_send_error"] or row["reason_code"], "provider_deadline": deadline}
 
 
 def state_label(state: str) -> str:
@@ -2553,7 +2560,7 @@ class SupervisorModel:
         self._action_result = None
         self._action_generation = 0
 
-    def start_action(self, operation, success: str, *, priority: bool = False) -> str:
+    def start_action(self, operation, success: str, *, priority: bool = False, failure_target: str = "") -> str:
         """Keep CLI mutations and pool interrupts off the keyboard thread."""
         with self._action_lock:
             if not priority and self._action_thread is not None and self._action_thread.is_alive():
@@ -2571,7 +2578,7 @@ class SupervisorModel:
                             if isinstance(details, dict) and "interrupt_requested" in details:
                                 message = f"已整池停发；已向 {len(details['interrupt_requested'])} 路请求 Interrupt"
                 except Exception as exc:
-                    message = f"失败: {exc}"
+                    message = f"失败: {failure_target} {exc}" if failure_target else f"失败: {exc}"
                 with self._action_lock:
                     if generation == self._action_generation:
                         self._action_result = message
@@ -4094,7 +4101,7 @@ def _refuse_prompt(stdscr: Any, height: int, clip: int) -> None:
         stdscr.refresh()
 
 
-def _confirm(stdscr: Any, prompt: str) -> bool:
+def _confirm(stdscr: Any, prompt: str, *, wrap: bool = False) -> bool:
     """y/N 确认。问题画不全就【拒绝】并返回 False，不做盲问。
 
     每一帧都重新取尺寸：改窗后 message 行号和可用宽度都会变，只在循环外量一次
@@ -4107,12 +4114,22 @@ def _confirm(stdscr: Any, prompt: str) -> bool:
             height, width = stdscr.getmaxyx()
             clip = max(1, width - 1)
             row = _prompt_row(height)
-            if row is None or display_width(text) > clip:
+            lines = [text]
+            if wrap and width >= 80 and row is not None and display_width(text) > clip:
+                lines = []
+                rest = prompt
+                while rest:
+                    part = clip_to_width(rest, clip)
+                    lines.append(part)
+                    rest = rest[len(part):]
+                lines.append("[y/N]")
+            if row is None or len(lines) > height - row or any(display_width(line) > clip for line in lines):
                 # 看不见问的是什么，任何一次按键都是盲答，而返回值会去执行破坏性动作。
                 _refuse_prompt(stdscr, height, clip)
                 return False
-            _safe_addnstr(stdscr, row, 0, " " * clip, clip)
-            _safe_addnstr(stdscr, row, 0, f"{text} ", clip, curses.A_REVERSE)
+            for offset, line in enumerate(lines):
+                _safe_addnstr(stdscr, row + offset, 0, " " * clip, clip)
+                _safe_addnstr(stdscr, row + offset, 0, line, clip, curses.A_REVERSE)
             with contextlib.suppress(curses.error):
                 stdscr.refresh()
             key = stdscr.getch()
@@ -4204,6 +4221,26 @@ def row_action_hint(row: ViewRow | None) -> str:
     return selected_action_hint(row.candidate)
 
 
+def registration_context(row: ViewRow) -> str:
+    candidate = row.candidate
+    if candidate is None:
+        return f"{row.workspace_ref}（含后续新增 Codex；无单一 SID）"
+    pane = candidate.record.get("pane_ref") or candidate.record.get("pane_id") or "pane 待核"
+    sid = str(candidate.session.session_id) if candidate.session.ok else "待核"
+    return f"{candidate.ref}/{pane} SID {sid}"
+
+
+def action_bar(row: ViewRow | None, pending: int) -> str:
+    candidate = row.candidate if row else None
+    if candidate and candidate.state == "composer_busy":
+        return f"待处理 {pending}  保留草稿，等待输入框清空  |  R 刷新"
+    if candidate and ((candidate.state == "recoverable_error" and candidate.error_type in {"rate_limit", "http_429"})
+                      or (candidate.access.get("error") or {}).get("http_status") in {429, "429"}):
+        deadline = candidate.provider_deadline or "unknown"
+        return f"待处理 {pending}  provider deadline {deadline}  |  R 刷新"
+    return f"待处理 {pending}  |  {row_action_hint(row)}"
+
+
 def window_start(index: int, total: int, visible: int) -> int:
     """First row to draw: a sliding window that always fills the screen.
 
@@ -4240,7 +4277,7 @@ def view_row_attr(row: ViewRow) -> int:
 
 
 GLOBAL_KEYS_1 = "↑↓ jk 移动  Tab 折/展  z/Z 全折/展  [ ] 跳 workspace  / 查找  c 清除  y 复制ID（也可点击ID）"
-GLOBAL_KEYS_2 = "N 节费50  b 空目录50  f 筛选 R 刷新 G 存储 v 三件套 e 配置 A 开启发 S 停发 d 观察 q 退出"
+GLOBAL_KEYS_2 = "b 空目录50槽  |  N 节费50槽  |  f 筛选 R 刷新 G 存储 v 三件套 e 配置 A 开启发 S 停发 d 观察 q 退出"
 
 
 def workspace_buttons():
@@ -4295,6 +4332,7 @@ def _draw(
         _draw_compact(stdscr, model, rows, height, clip)
         return
     counts = model.counts()
+    focus = rows[index] if rows else None
     armed = model.config.get("mode") == "armed" and not model.config.get("global_paused")
 
     # Line 1: identity and whether anything is actually being rescued.
@@ -4397,8 +4435,11 @@ def _draw(
     )
     network = getattr(model, "network_state", {})
     network_line = core.network_health.summary(network) if model.config.get("network_guard", {}).get("enabled") else ""
-    _safe_addnstr(stdscr, at["top_rule"], 0, network_line or rule("=", clip), clip,
-                  attr("error") if network.get("phase") == "network_wait" else attr("dim") if network_line else attr("rule"))
+    bar = action_bar(focus, sum(current_error(item) for item in model.candidates))
+    if network_line:
+        bar = f"{network_line}  |  {bar}" if network.get("phase") == "network_wait" else f"{bar}  |  {network_line}"
+    _safe_addnstr(stdscr, at["top_rule"], 0, bar, clip,
+                  attr("error") if network.get("phase") == "network_wait" else attr("dim"))
     # One frame, one decision: the same show_collab drives the header and every
     # member row, so the 协作 column cannot appear on one and not the other.
     # The column only exists while a fresh collaboration marker is live -- when
@@ -4462,7 +4503,6 @@ def _draw(
         _safe_addnstr(stdscr, at["first_row"] + row_index, 0, label, clip, style)
 
     # Everything about the cursor lives below the table, never above it.
-    focus = rows[index] if rows else None
     _safe_addnstr(stdscr, at["focus_rule"], 0, rule("-", clip), clip, attr("rule"))
     focus_line = row_focus_summary(focus)
     if focus is not None and focus.candidate is not None:
@@ -4479,6 +4519,8 @@ def _draw(
         _safe_addnstr(stdscr, at["focus_keys"], 0, f"  {row_action_hint(focus)}", clip)
     if model.error:
         _safe_addnstr(stdscr, at["message"], 0, f"错误: {model.error}", clip, attr("paused") | curses.A_BOLD)
+    elif status.startswith(("已登记单路 ", "已授权整池 ", "已登记范围 ")):
+        _safe_addnstr(stdscr, at["message"], 0, status, clip, attr("dim"))
     elif (focus and (batch := getattr(model, 'batch_jobs', {}).get(focus.workspace_id))
           and batch.get('startup_mode') == 'access_check' and batch.get('access')
           and not status.startswith(('失败:', '错误:'))):
@@ -4500,7 +4542,11 @@ def _draw(
         if batch.get('startup_mode') == 'access_check' and (check := batch.get('access')):
             progress = access_batch_progress(check)
         _safe_addnstr(stdscr, at["message"], 0, progress, clip, attr("dim"))
-    _safe_addnstr(stdscr, at["keys_rule"], 0, rule("-", clip), clip, attr("rule"))
+    overflow = ""
+    if status.startswith(("已登记单路 ", "已授权整池 ", "已登记范围 ", "失败: ")) and not model.error:
+        overflow = status[len(clip_to_width(status, clip)):]
+    _safe_addnstr(stdscr, at["keys_rule"], 0, overflow or rule("-", clip), clip,
+                  attr("dim") if overflow else attr("rule"))
     _safe_addnstr(stdscr, at["keys1"], 0, GLOBAL_KEYS_1, clip, attr("dim"))
     _safe_addnstr(stdscr, at["keys2"], 0, GLOBAL_KEYS_2, clip, attr("dim"))
     stdscr.refresh()
@@ -5149,11 +5195,12 @@ def _run(stdscr: Any, model: SupervisorModel) -> None:
                 status = refusal
                 continue
             live = row.counts.get("all", 0) or None
-            if not _confirm(stdscr, workspace_confirm_prompt(row, action, live_codex=live)):
+            if not _confirm(stdscr, workspace_confirm_prompt(row, action, live_codex=live),
+                            wrap=action in {"workspace", "private_batch_workspace", "access_batch_workspace"}):
                 status = "已取消"
                 continue
             try:
-                success = (f"已授权整个 {row.workspace_ref}" if action == "workspace"
+                success = (f"已授权整池 {registration_context(row)}" if action == "workspace"
                           else f"已取消整个 {row.workspace_ref} 授权")
                 if action in {"pause_workspace", "resume_workspace"}:
                     success = (f"{row.workspace_ref} 已整池停发并发送 Interrupt" if action == "pause_workspace"
@@ -5165,14 +5212,15 @@ def _run(stdscr: Any, model: SupervisorModel) -> None:
                 elif action == "access_batch_workspace":
                     success = f"{row.workspace_ref} 节费50已提交；接通后不再新增检查，原B保留"
                 status = model.start_action(lambda row=row, action=action: model.mutate_workspace(row, action), success,
-                                            priority=action == "pause_workspace")
+                                            priority=action == "pause_workspace",
+                                            failure_target=row.workspace_ref if action == "workspace" else "")
             except Exception as exc:
                 status = f"失败: {exc}"
             continue
         candidate = row.candidate
         assert candidate is not None
         if action == "add" and candidate.source != "untracked":
-            status = "已监控目标不用再按 a；按 / 搜索未登记行，或按 f 切到「只看未登记」"
+            status = f"已登记范围 {watch_label(candidate)}  {registration_context(row)}"
             continue
         if action in {"pause", "resume"} and candidate.source in {"untracked", "workspace_non_codex"}:
             status = "未登记候选不能暂停/恢复；先按 a 加单路，或按 w 授权其 workspace"
@@ -5196,15 +5244,16 @@ def _run(stdscr: Any, model: SupervisorModel) -> None:
                 and str(item.record.get("workspace_id") or "") == workspace_id
             )
         if action in {"pause", "remove", "add", "workspace", "untrack_workspace", "pause_workspace", "resume_workspace", "batch_workspace", "private_batch_workspace", "access_batch_workspace"} and not _confirm(
-            stdscr, confirm_prompt(action, candidate, live_codex=live_codex)
+            stdscr, confirm_prompt(action, candidate, live_codex=live_codex),
+            wrap=action in {"add", "workspace", "private_batch_workspace", "access_batch_workspace"}
         ):
             status = "已取消"
             continue
         try:
             where = f"{candidate.workspace_ref}/{candidate.ref}"
             success = {
-                "add": f"已登记 {where}",
-                "workspace": f"已授权整个 {candidate.workspace_ref}",
+                "add": f"已登记单路 {registration_context(row)}",
+                "workspace": f"已授权整池 {candidate.workspace_ref}  {registration_context(row)}",
                 "pause": f"已暂停 {where}" if candidate.source == "explicit" else f"已排除 {where}",
                 "resume": f"已恢复监控 {where}，下一轮重新判定",
                 "remove": f"已删除 {where} 的单路登记",
@@ -5216,7 +5265,8 @@ def _run(stdscr: Any, model: SupervisorModel) -> None:
                 "access_batch_workspace": f"{candidate.workspace_ref} 节费50已提交；接通后不再新增检查，原B保留",
             }.get(action, f"已处理 {where}")
             status = model.start_action(lambda candidate=candidate, action=action: model.mutate_selected(candidate, action), success,
-                                        priority=action == "pause_workspace")
+                                        priority=action == "pause_workspace",
+                                        failure_target=where if action in {"add", "workspace"} else "")
         except Exception as exc:
             status = f"失败: {exc}"
 

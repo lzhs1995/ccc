@@ -1,129 +1,199 @@
-<p align="center"><img src="assets/logo.svg" width="96" alt="CCC: three nested C shapes and a continuation arrow"></p>
+<div align="center">
 
-# CCC · Keep your agents moving
+<img src="assets/logo.svg" alt="CCC" width="80">
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Agent guide](docs/agent-guide.md) · [Support status](docs/herdr.md)
+# CCC
 
-<picture>
-  <source srcset="assets/banner.svg" type="image/svg+xml">
-  <img src="assets/banner.png" width="1280" alt="CCC architecture: cmux outer workspace and Herdr inner agent panels">
-</picture>
+**When your coding agent stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
-**CCC manages guarded continuation for Claude Code and Codex in cmux on macOS.**
-It watches authorized sessions, checks native evidence before acting, and exposes
-continuation status in a terminal supervisor. The goal is to recover interrupted
-work while preserving the original session and the operator's input.
+[![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
+[![Release target v0.3.0](https://img.shields.io/badge/release_target-v0.3.0-255979)](CHANGELOG.md)
+[![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
+![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
+[![Agent guide for Codex · Claude · Gemini · Grok](https://img.shields.io/badge/agent_guide-Codex_%C2%B7_Claude_%C2%B7_Gemini_%C2%B7_Grok-555)](docs/agent-guide.md)
 
-The separate multi-Herdr installer bundles the guard, its paired CCC runtime
-and native observer. Start with a single observation cycle, then check the
-selected sessions and input policy. [Installation and rollback](docs/herdr.md).
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-## Demo
+[See an example](#example) · [Get started](#start) · [Support & limits](#boundaries) · [Check my setup](#check)
 
-- [Quick overview (34 seconds)](https://youtu.be/_T-k7GqMz0M)
-- [Walkthrough (3:20)](https://youtu.be/PD9xPhSQZvQ)
+![CCC Workflow Illustration](assets/hero-demo.svg)
 
-Five offline tests of the actual watcher logic with synthetic terminal fixtures and injected conditions. The videos do not show live model recovery; Herdr support is in development in the pinned version.
+<sub>Synthetic offline fixture. The illustration shows the sequence of checks for an interrupted turn.</sub>
 
-Silent, edited videos with burned-in Traditional Chinese and English captions.
+</div>
 
-以合成終端夾具與注入條件，測試真實守護程式邏輯的五個案例；未拍攝真實模型故障後續跑，影片固定版本的 Herdr 支援仍在開發。
+<a id="demo"></a>
 
-無聲剪輯版，附繁中／英文燒錄字幕。
+<details>
+<summary>Watch the earlier offline demos</summary>
 
-## What is available
+Five injected scenarios exercise the watcher in a pinned version. Silent videos have English and Traditional Chinese captions. The recordings use fixtures throughout. [Overview (0:34)](https://youtu.be/_T-k7GqMz0M) · [Walkthrough (3:20)](https://youtu.be/PD9xPhSQZvQ)
 
-| Component | In this public branch |
-| --- | --- |
-| cmux watcher | Claude Code / Codex discovery, explicit enrollment and guarded continuation |
-| Supervisor TUI | Workspace/surface inventory, current state, diagnostics and controls |
-| Auditing | Session and Hook diagnostics; original identities and delivery evidence |
-| Optional utilities | Profile editor, network guard and quarantine-based cleanup |
-| Herdr inner panels | Private endpoint discovery and guarded Codex/Claude continuation on macOS |
-| Other AI agents | Can use the documented CLI; automatic recovery of their own sessions is not claimed |
+</details>
 
-A sent command is not proof of receipt. Receipt is not proof of useful work.
-CCC preserves uncertain delivery instead of blindly replaying input. It cannot
-repair an exhausted provider balance or guarantee recovery from every upstream error.
+<a id="example"></a>
 
-Codex transport detection also accepts the complete bare causes
-`Encrypted function output content could not be decrypted or decoded.` and
-`idle timeout waiting for SSE`, even without a `stream disconnected before completion`
-prefix. They use the existing `stream` recovery path and its delivery, draft,
-turn and Goal checks, including the existing legacy-client compatibility behavior.
-This does not add encrypted-input repair, change retry budgets or install Herdr support.
+## Ten seconds with a stopped session
 
-## Start by inspecting
+Two Codex panes share a workspace. A hits a rate limit while you are typing in B. The following is an illustrative transcript with placeholder IDs.
 
-Requirements: macOS 13+, Python 3.10+, and [cmux](https://cmuxterm.app/).
-Runtime Python code uses the standard library. The optional access-check mode
-requires Python 3.11+. Install Codex and/or Claude Code separately.
-The current installer expects cmux and writable aliases under `/opt/homebrew/bin`;
-an alternate Homebrew prefix needs a separate installation review.
+```text
+Before CCC
+  /Users/demo/research  ·  Codex  ·  SID <DEMO-A>
+  ❯ Run the chapter checks.
+  ■ 429 Too Many Requests
+  ❯ Which pane stopped? Did my last retry get through?
+
+With CCC on the authorized pane
+  A  <DEMO-A>  ❯ Run the chapter checks.
+  B  <DEMO-B>  ❯ Add a note about the sample size…
+  A  429 → wait for the next eligible attempt → continue A once
+  A  <DEMO-A>  native transcript records the next turn → chapter check produces output
+  B  <DEMO-B>  original draft still in the editor
+```
+
+<a id="start-by-inspecting"></a>
+<a id="for-coding-agents"></a>
+
+<a id="start"></a>
+
+## Start with the workflow you use
+
+**Ask your agent to install the skill**
+
+> Install the CCC operator skill from https://github.com/lzhs1995/ccc for this client. Use its read-only check to show me which sessions it can see.
+
+Clients with Agent Skills support can install the root skill. Other agents can read it directly. Service installation and permission to send input are separate steps. [SKILL.md](SKILL.md) · [AGENTS.md](AGENTS.md) · [Operator guide](docs/agent-guide.md)
+
+**A 30-second read-only check**
+
+Use macOS 13+, Python 3.10+ and cmux. Install Codex or Claude Code separately. The optional access checker needs Python 3.11+, and the multi-Herdr guard uses Python 3.14. [cmux](https://cmuxterm.app/)
 
 ```sh
 git clone https://github.com/lzhs1995/ccc.git
 cd ccc
-python3 cmux_codex_watch.py --help
-python3 cmux_codex_watch.py status
-python3 bin/cmux-stack status --json
+python3 -B cmux_codex_watch.py status
+python3 -B bin/cmux-stack status --json
 ```
 
-These commands do not install or arm the watcher. An uninstalled component or
-missing cmux connection should be reported as unavailable, not as healthy.
+In an existing checkout, start with the two Python commands. Look for the watcher's mode, timestamp and unavailable components. A missing connection calls for inspection.
 
-## Install and opt in
+<a id="install-and-opt-in"></a>
 
-Read [the agent guide](docs/agent-guide.md) before installing onto a machine
-with existing sessions. **The following command changes local files and
-loads/replaces the CCC LaunchAgent. It is not a preview.**
+**Set up your terminal in three steps**
+
+| Where the work lives | 1. Find the target | 2. Check the match | 3. Choose the action |
+| --- | --- | --- | --- |
+| cmux | Install the watcher and open `ccc tui`. | Select the intended Codex surface and press `a` to enroll that surface. | Review all enrollments with `ccc status` before enabling global sending with `ccc arm`. |
+| cmux + Herdr | Install the separate observation instance. | Run `verify`, then `once` and inspect the inner pane and native session ID (SID). | After authorizing the intended workspace, follow the armed setup in the Herdr guide. |
+| Offline restore | Choose the v3 snapshot containing the saved panes. | Stage it in a fresh directory. Read `plan.json` and check held seats. | Rehearse in an isolated Herdr session and confirm the original history in each eligible CLI. |
+
+<details>
+<summary>Commands, identifiers and installation effects</summary>
+
+**cmux.** Installation writes local files, loads or replaces the CCC LaunchAgent and expects writable aliases under `/opt/homebrew/bin`. Fresh installations start in dry-run with Claude continuation disabled. Existing installations retain their configuration.
 
 ```sh
 python3 cmux_codex_watch.py install
+ccc tui
 ```
 
-Fresh installs default to dry-run; Claude continuation is disabled. Existing
-installations retain their current configuration. Verify the exact surface UUID,
-configure only the targets you intend to manage, then explicitly arm:
+For CLI enrollment, replace `FULL_SURFACE_UUID` with the verified full UUID. `arm` clears the global pause and affects all enrolled targets. Use `ccc dry-run` to return to observation.
 
 ```sh
 ccc track-surface FULL_SURFACE_UUID
 ccc status
 ccc arm
-ccc tui
 ```
 
-Replace `FULL_SURFACE_UUID` with the verified Codex target, never a title or assumed
-focused panel. `arm` enables the global mode and clears the global pause; review
-all existing enrollments first. Claude registration additionally requires
-`--allow-non-codex`, `claude_enabled: true` in the local configuration and valid
-native Hook evidence. See [registration](docs/registration-observation.md),
-[Codex Hooks](docs/codex-hooks.md) and [operations](docs/operations.md).
-Do not register an outer cmux surface as though it were a particular Herdr inner panel.
+Claude also requires `--allow-non-codex`, `claude_enabled: true` and valid native Hook evidence. The outer Herdr surface alone cannot identify an inner pane. [Registration](docs/registration-observation.md) · [Codex Hooks](docs/codex-hooks.md) · [Operations](docs/operations.md)
 
-## For coding agents
+**Herdr.** From the checkout, install an observation instance in a new directory and run one cycle. This creates instance files. The native reader targets Herdr 0.9.5, protocol 22.
 
-Start at [AGENTS.md](AGENTS.md), then [the agent guide](docs/agent-guide.md).
-`CLAUDE.md`, `GEMINI.md` and [llms.txt](llms.txt) point to the same shared guidance.
-Commands, side effects, supported agents and acceptance criteria are plain
-Markdown. Automatic discovery depends on the client; ask it to read `AGENTS.md`
-explicitly when needed. Reading these files does not add a runtime adapter.
-[config.example.json](config.example.json) is a reference, not a replacement
-for an existing user's configuration.
+```sh
+instance="$HOME/.ccc-herdr-observe"
+python3.14 -B integrations/herdr/manage.py install --instance "$instance"
+python3.14 -B integrations/herdr/manage.py verify --instance "$instance"
+python3.14 -B integrations/herdr/manage.py once --instance "$instance"
+```
 
-## Development and publication
+The guide identifies the direct watcher's control file for `--arm`, and explains how to stop `serve` before rolling back the instance. Existing guard state belongs to its original controller. [Herdr setup and rollback](docs/herdr.md)
 
-- [Contributing and checks](CONTRIBUTING.md)
-- [Security and private data](SECURITY.md)
-- [Detailed existing feature reference](docs/legacy-reference.md)
-- [Network guard](docs/network-guard.md)
-- [Changelog](CHANGELOG.md) · [Releases](https://github.com/lzhs1995/ccc/releases)
+**Offline restore.** Set `SNAPSHOT` to the file path and `SESSION` to the saved name. Choose an unused output directory.
 
-The public-content check scans the current tracked tree and proposed files for
-common credentials, private paths and runtime artifacts. It does not certify
-all Git history. Do not upload real sessions or credentials in bug reports.
+```sh
+python3 -B integrations/herdr-restore/restore.py stage --snapshot "$SNAPSHOT" --session "$SESSION" --out ./preview
+python3 -m json.tool ./preview/plan.json
+```
 
-The [SVG/PNG logo and banner](docs/branding.md) are original project assets, included under the
-[MIT license](LICENSE). This project is independent of cmux, Herdr, OpenAI and Anthropic.
+`stage` writes the layout and plan. The guide covers `--auto-enter`, the separate server and client, and original-history evidence for Codex, Claude, AGY and Grok. [Offline restore guide](integrations/herdr-restore/README.md)
 
-Rebuild saved workspaces and panes from a v3 snapshot, then resume proven native session IDs. [Offline recovery](integrations/herdr-restore/README.md)
+</details>
+
+## Five checks before CCC continues a turn
+
+1. **Authorization.** Check the mode, pauses, exclusions and scope of the existing controller.
+2. **Identity.** Match the surface or inner pane, foreground process and selected native session. Claude also needs its Hook evidence.
+3. **Current turn.** Check that the failure is recoverable and current. A later turn, an active reconnect or a completed Goal changes the decision.
+4. **Composer.** Preserve drafts and unanswered questions. A clear input line is one of several requirements for submitting.
+5. **Attempt and receipt.** Respect the applicable budget and backoff. Keep an unresolved attempt in its ledger and read the original session before deciding what to do next.
+
+<a id="what-is-available"></a>
+
+<a id="boundaries"></a>
+
+## What CCC can recover
+
+| CCC handles | Where its responsibility ends |
+| --- | --- |
+| Guarded continuation for enrolled Codex and Claude Code sessions, including supported Herdr panes. | Gemini and Grok can follow the operator guide. Their own live turns have no automatic continuation adapter here. |
+| Retryable transport failures, including `idle timeout waiting for SSE` and `Encrypted function output content could not be decrypted or decoded.` | A provider can keep returning 429 or 503. When its deadline is unavailable, the service's exact reset time is unknown. |
+| Separate evidence for detection, delivery, native receipt and subsequent work. | A delivery record alone cannot confirm receipt or completion. |
+| An offline reconstruction plan from the chosen snapshot and verifiable native histories. | Missing identities leave the affected seats held. Full reboot recovery depends on the saved state and each client. |
+
+## How the two terminal layers fit together
+
+```mermaid
+flowchart TD
+    W["cmux workspace"] --> S["cmux surface"]
+    W --> H["Herdr"]
+    H --> P["Inner agent pane"]
+    S --> G["Direct watcher"]
+    P --> I["Herdr guard"]
+    G --> C["Scope, identity, turn and draft checks"]
+    I --> C
+    C --> A["Authorized attempt"]
+    A --> R["Read original session for receipt"]
+```
+
+```text
+Observe & operate
+  cmux_codex_watch.py        cmux_supervisor_tui.py
+Nested terminals & offline recovery
+  integrations/herdr/        integrations/herdr-restore/
+Provider limits & networking
+  ccc_provider_retry.py      ccc_access_budget.py      ccc_network_guard.py
+Operator guides & checks
+  SKILL.md                   docs/                     tests/          scripts/
+```
+
+In `ccc tui`, lowercase `a` scopes enrollment to one surface and `w` enrolls its workspace. Lowercase `b` opens 50 empty-directory slots. Uppercase `N` opens the separate budgeted 50-slot mode. Usable concurrency depends on the provider and network. [Columns and shortcuts](docs/legacy-reference.md) · [Network guard](docs/network-guard.md)
+
+<a id="development-and-publication"></a>
+
+<a id="check"></a>
+
+## Check your setup in five commands
+
+Run from the repository root. The revision, available arguments, watcher state, enrolled targets and component status give you five points to compare when diagnosing a missed continuation.
+
+```sh
+git rev-parse --short HEAD
+python3 -B cmux_codex_watch.py --help
+python3 -B cmux_codex_watch.py status
+python3 -B cmux_codex_watch.py list
+python3 -B bin/cmux-stack status --json
+```
+
+Use sanitized examples when reporting a problem. [Changelog](CHANGELOG.md) · [Published releases](https://github.com/lzhs1995/ccc/releases) · [Contributing and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Project artwork](docs/branding.md) · [MIT](LICENSE)

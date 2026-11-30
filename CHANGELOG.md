@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Introduce a shared CCC operator skill and complete English, Simplified Chinese and Traditional Chinese guides with a synthetic recovery walkthrough.
+- Show pending work, enrollment feedback and separate direct and budgeted batch controls in the terminal supervisor.
+- Extend the public-content check to detect external references and sensitive content in the operator skill and SVG assets.
+
 ## 0.2.29
 
 - Add explicit manual-route failover in anonymous reachability mode. Probe the actual selected fixed route, retain a healthy manual choice, and transfer the named service selector to its automatic child only after consecutive fresh failures and a newly verified replacement. Show actual manual protection before background candidate counts.
