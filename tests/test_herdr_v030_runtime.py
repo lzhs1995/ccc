@@ -10,18 +10,29 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 GUARD_DIR = ROOT / 'integrations' / 'herdr' / 'guard'
 RT_DIR = ROOT / 'integrations' / 'herdr' / 'runtime'
-for p in (str(ROOT), str(RT_DIR), str(GUARD_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-import ccc_codex_goal as codex_goal
-import ccc_herdr_exit_context as exit_ctx
-import ccc_herdr_production187 as prod187
-import ccc_original_host_registration as host_reg
 
 
 class HerdrV030RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_path = list(sys.path)
+        self._orig_modules = dict(sys.modules)
+        for name in list(sys.modules):
+            if name.startswith('ccc_'):
+                sys.modules.pop(name, None)
+        for p in (str(ROOT), str(RT_DIR), str(GUARD_DIR)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+
+    def tearDown(self):
+        sys.path[:] = self._orig_path
+        for name in list(sys.modules):
+            if name not in self._orig_modules:
+                sys.modules.pop(name, None)
+        sys.modules.update(self._orig_modules)
+
     def test_open_goal_turn_accepts_user_message_kind(self):
+        import ccc_codex_goal as codex_goal
+
         target = {'workspace_id': 'ws-1', 'surface_id': 'sf-1'}
         turn = {
             'kind': 'user_message',
@@ -31,10 +42,10 @@ class HerdrV030RuntimeTests(unittest.TestCase):
             'birth': [1700000000, 123],
         }
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             locks = root / 'thread-writer-locks'
             locks.mkdir()
-            lock_file = locks / f"{turn['session_id']}.lock"
+            lock_file = locks / (turn['session_id'] + '.lock')
             lock_file.write_text('lock')
             state_db = root / 'state_5.sqlite'
             state_db.write_bytes(b'sqlite-placeholder')
@@ -59,6 +70,8 @@ class HerdrV030RuntimeTests(unittest.TestCase):
         self.assertEqual(res['session_id'], turn['session_id'])
 
     def test_exit_context_index_accepts_apfs_reboot_st_dev_shift_with_same_inodes(self):
+        import ccc_herdr_exit_context as exit_ctx
+
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp).resolve()
             state.chmod(0o700)
@@ -92,7 +105,6 @@ class HerdrV030RuntimeTests(unittest.TestCase):
             self.assertEqual(out['phase'], 'observed')
             self.assertEqual(out['errors'], [])
 
-            # Mismatched inode must still be rejected
             bad_payload = dict(idx_payload, directory_identity=[old_dev, dir_info.st_ino + 999])
             idx_file.write_bytes(exit_ctx.canonical(bad_payload) + b'\n')
             idx_file.chmod(0o600)
@@ -102,8 +114,12 @@ class HerdrV030RuntimeTests(unittest.TestCase):
             self.assertTrue(any('invalid_context_index_or_directory' in e for e in out2['errors']))
 
     def test_host_registry_retires_exited_prior_owner_claims_across_reboot(self):
+        import ccc_herdr_exit_context as exit_ctx
+        import ccc_original_host_registration as host_reg
+
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp).resolve()
+            state.chmod(0o700)
             hosts_dir = state / 'original-child-hosts'
             hosts_dir.mkdir(mode=0o700)
             st_info = state.lstat()
@@ -152,12 +168,13 @@ class HerdrV030RuntimeTests(unittest.TestCase):
             )
             registrations, held = reg.collect(guard, {'panel_inventory': []})
             self.assertEqual(registrations, [])
-            # Exited prior-owner claim is retired cleanly; live foreign-owner claim stays held!
             self.assertEqual(len(held), 1)
             self.assertEqual(held[0]['claim'], live_name)
             self.assertIn('original_host_claim_owner_changed', held[0]['reason'])
 
     def test_five_cycle_failed_turn_attribution_window(self):
+        import ccc_herdr_production187 as prod187
+
         win = collections.deque(maxlen=5)
         rows = [
             {'control_coverage': {'input_enrolled': True, 'current_reader_bound': True, 'current_selection_verified': True},
