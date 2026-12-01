@@ -44,11 +44,20 @@ def decode(raw):
 # is bound to the native boundary, endpoint, process birth and native session.
 CLAUDE_BINDING = ('pid', 'birth', 'session', 'pane_id', 'terminal_id', 'server',
                   'cmux_surface_id', 'cmux_workspace_id')
-CLAUDE_METADATA = {'api-request', 'api-request-blob', 'last-prompt', 'ai-title',
-                   'mode', 'permission-mode', 'atis-latch', 'pr-link',
-                   'file-history-snapshot'}
-CLAUDE_ATTACHMENTS = {'total_tokens_reminder', 'hook_additional_context',
-                      'hook_success', 'hook_non_blocking_error'}
+CLAUDE_METADATA = {'api-request', 'api-request-blob', 'api-request-shape',
+                   'last-prompt', 'ai-title', 'mode', 'permission-mode',
+                   'atis-latch', 'pr-link', 'file-history-snapshot',
+                   'file-history-delta', 'cost-state'}
+CLAUDE_ATTACHMENTS = {'total_tokens_reminder', 'silent_turn_reminder',
+                      'hook_additional_context', 'hook_success',
+                      'hook_non_blocking_error', 'prompt_snapshot',
+                      'deferred_tools_record', 'deferred_tools_delta',
+                      'environment', 'edited_text_file', 'instructions',
+                      'mcp_instructions_delta', 'skill_listing', 'task_reminder',
+                      'session_context', 'session_cron_carry', 'auto_mode',
+                      'date', 'ultra_effort_enter', 'file',
+                      'compact_file_reference', 'invoked_skills',
+                      'agent_listing_delta', 'agent_listing', 'model'}
 CLAUDE_STATE_LIMIT = 1024
 CLAUDE_CALL_LIMIT = 128
 
@@ -169,7 +178,7 @@ def summarize_claude(raw, start, state, session_id):
                 or 'session_id' in event and event['session_id'] != session_id):
             raise ValueError('Claude record session changed')
         if kind in CLAUDE_METADATA:
-            if kind != 'file-history-snapshot' and event.get('sessionId') != session_id:
+            if kind not in ('file-history-snapshot', 'file-history-delta', 'cost-state') and event.get('sessionId') != session_id:
                 raise ValueError('Claude telemetry session missing')
             # Even a replay containing tool_result/user blocks has no authority.
         elif kind == 'queue-operation':
@@ -185,8 +194,14 @@ def summarize_claude(raw, start, state, session_id):
                 state['next_offset'] = offset
                 continue
             uid, parent = event.get('uuid'), event.get('parentUuid')
+            compact_ok = (
+                kind == 'system' and event.get('subtype') in ('compact_boundary', 'microcompact_boundary')
+                and parent is None
+                and (event.get('logicalParentUuid') in state['nodes']
+                     or ((event.get('compactMetadata') or {}).get('preservedSegment') or {}).get('headUuid') in state['nodes'])
+            )
             if (event.get('isSidechain') is not False or not isinstance(uid, str) or not uid
-                    or uid in state['nodes'] or parent not in state['nodes']):
+                    or uid in state['nodes'] or (parent not in state['nodes'] and not compact_ok)):
                 raise ValueError('Claude native lineage unknown or duplicate')
             if len(state['nodes']) >= CLAUDE_STATE_LIMIT:
                 raise ValueError('Claude lineage state bound exceeded')
@@ -222,6 +237,9 @@ def summarize_claude(raw, start, state, session_id):
                         state['tool_outcomes_unknown'] += is_error is None
                         state['tool_content_missing_count'] += not content_present
                     state['last_activity'] = evidence
+                elif event.get('isCompactSummary') is True or (
+                        isinstance(content, str) and content.lstrip().startswith('<task-notification>')):
+                    pass
                 else:
                     # A new native input ends attribution to this attempt. Its
                     # contents never become evidence of work by the old turn.
@@ -278,9 +296,12 @@ def summarize_claude(raw, start, state, session_id):
                 elif attachment.get('type') not in CLAUDE_ATTACHMENTS:
                     raise ValueError('unsupported Claude attachment')
             elif kind == 'system':
-                if event.get('subtype') != 'turn_duration':
+                sub = event.get('subtype')
+                if sub == 'turn_duration':
+                    state['terminal'] = dict(evidence, kind='turn_duration')
+                elif sub not in ('stop_hook_summary', 'away_summary', 'api_error',
+                                 'compact_boundary', 'microcompact_boundary'):
                     raise ValueError('unsupported Claude system record')
-                state['terminal'] = dict(evidence, kind='turn_duration')
         else:
             raise ValueError('unsupported Claude native record type')
         state['records_scanned'] += 1

@@ -279,6 +279,7 @@ def current_turn_records(records, prompt, session):
 DISPLAY_METADATA = frozenset({
     'last-prompt', 'ai-title', 'mode', 'permission-mode',
     'atis-latch', 'pr-link', 'file-history-snapshot', 'file-history-delta',
+    'cost-state', 'api-request-shape',
 })
 
 
@@ -618,6 +619,10 @@ def absorbed_human_prompt_boundary(records, row, process):
 def _human_request_telemetry(item, session):
     """Validate the observed native log schema, never request delivery/receipt."""
     kind = item.get('type')
+    if kind == 'api-request-shape':
+        if item.get('sessionId', session) != session:
+            raise ValueError('Human-boundary request telemetry changed session')
+        return True
     if kind not in {'api-request', 'api-request-blob'}:
         return False
     hex64 = lambda value: isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
@@ -889,6 +894,14 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
                         raise ValueError('Human prompt context is not bound to the original arrival')
                 tool_sources.clear()
                 response_group, response_index, response_blocks = None, None, 0
+            elif value.get('type') in {'deferred_tools_record', 'deferred_tools_delta', 'prompt_snapshot',
+                                       'mcp_instructions_delta', 'instructions', 'skill_listing',
+                                       'edited_text_file', 'task_reminder', 'session_context',
+                                       'session_cron_carry', 'auto_mode', 'date', 'ultra_effort_enter',
+                                       'agent_listing_delta', 'agent_listing', 'model', 'file',
+                                       'compact_file_reference', 'invoked_skills'}:
+                if tool_sources:
+                    raise ValueError('Human context cannot discard uncompleted original tools')
             else:
                 raise ValueError('Absorbed human suffix contains an unclassified attachment')
         else:
@@ -929,6 +942,10 @@ def display_metadata(records, session, leaf):
                     or item.get('sessionId', session) != session
                     or not isinstance(item.get('trackingPath'), str)):
                 raise ValueError('Trailing file-history-delta metadata changed shape')
+            continue
+        if kind in {'cost-state', 'api-request-shape'}:
+            if item.get('sessionId', session) != session:
+                raise ValueError('Trailing display metadata schema or session changed')
             continue
         last_prompt_text = kind == 'last-prompt' and set(item) == shapes[kind] | {'lastPrompt'}
         if (kind not in shapes or (set(item) != shapes[kind] and not last_prompt_text)
@@ -1038,13 +1055,30 @@ def terminal_record(records, event):
                 continue
             item = records[index][0]
             attachment = item.get('attachment',{})
-            if (attachment.get('type') != 'hook_success' or attachment.get('hookEvent') != 'Stop'
-                    or attachment.get('exitCode') != 0
+            if attachment.get('type') == 'prompt_snapshot':
+                if not isinstance(attachment.get('systemPrompt'), list) or len(trailing) >= 34:
+                    raise ValueError('Trailing attachment is not completed original Stop bookkeeping')
+                trailing.insert(0, records[index])
+                index -= 1
+                drain_display()
+                continue
+            if (attachment.get('type') not in {'hook_success', 'hook_non_blocking_error'}
+                    or attachment.get('hookEvent') != 'Stop'
+                    or (attachment.get('type') == 'hook_success' and attachment.get('exitCode') != 0)
                     or attachment.get('toolUseID') != summary.get('toolUseID') or len(trailing) >= 34):
                 raise ValueError('Trailing attachment is not completed original Stop bookkeeping')
             trailing.insert(0, records[index])
             index -= 1
             drain_display()
+    while index >= 0 and records[index][0].get('type') == 'attachment':
+        item = records[index][0]
+        attachment = item.get('attachment', {})
+        if not (isinstance(attachment, dict) and attachment.get('type') == 'prompt_snapshot'
+                and isinstance(attachment.get('systemPrompt'), list) and len(trailing) < 34):
+            break
+        trailing.insert(0, records[index])
+        index -= 1
+        drain_display()
     if index < 0:
         raise ValueError('Native terminal message unavailable')
     message, offset, sha = records[index]

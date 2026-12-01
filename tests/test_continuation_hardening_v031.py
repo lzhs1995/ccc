@@ -587,6 +587,94 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             self.assertEqual(summary["schema"], "ccc-herdr-failed-turn-attribution-v2")
             self.assertEqual(summary["failed_turns"], 0)
 
+    def test_claude_prompt_snapshot_and_compaction_progress_v033(self):
+        import ccc_recovery_progress as recovery_progress
+
+        sid = str(uuid.uuid4())
+        now = time.time()
+        asst_uuid = str(uuid.uuid4())
+        snap_uuid = str(uuid.uuid4())
+        hook_uuid = str(uuid.uuid4())
+        sum_uuid = str(uuid.uuid4())
+        dur_uuid = str(uuid.uuid4())
+        rows = _jsonl_records([
+            {
+                "type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": asst_uuid,
+                "parentUuid": None, "timestamp": _iso(now - 5), "version": "2.1.303",
+                "cwd": "/tmp", "userType": "external", "entrypoint": "cli",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+            },
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid, "uuid": snap_uuid,
+                "parentUuid": asst_uuid, "timestamp": _iso(now - 4),
+                "attachment": {"type": "prompt_snapshot", "systemPrompt": ["sys"], "tools": []},
+            },
+            {"type": "last-prompt", "leafUuid": snap_uuid, "sessionId": sid},
+            {"type": "cost-state", "sessionId": sid},
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid, "uuid": hook_uuid,
+                "parentUuid": snap_uuid, "timestamp": _iso(now - 3),
+                "attachment": {"type": "hook_success", "hookEvent": "Stop", "exitCode": 0, "toolUseID": "t-stop"},
+            },
+            {
+                "type": "system", "subtype": "stop_hook_summary", "isSidechain": False, "sessionId": sid,
+                "uuid": sum_uuid, "parentUuid": hook_uuid, "timestamp": _iso(now - 2),
+                "preventedContinuation": False, "hookErrors": [], "stopReason": "", "hookAdditionalContext": [],
+                "toolUseID": "t-stop",
+            },
+            {
+                "type": "system", "subtype": "turn_duration", "isSidechain": False, "sessionId": sid,
+                "uuid": dur_uuid, "parentUuid": sum_uuid, "timestamp": _iso(now - 1),
+                "durationMs": 1200, "messageCount": 10, "isMeta": False,
+            },
+        ])
+        msg, _, _, trailing = life.terminal_record(rows, {"event_name": "Stop", "session_id": sid})
+        self.assertEqual(msg["uuid"], asst_uuid)
+        self.assertEqual(len(trailing), 6)
+
+        # Progress monitor handles stop_hook_summary, file-history-delta, prompt_snapshot, and compact_boundary
+        rc_uuid = str(uuid.uuid4())
+        a1_uuid = str(uuid.uuid4())
+        cb_uuid = str(uuid.uuid4())
+        cs_uuid = str(uuid.uuid4())
+        a2_uuid = str(uuid.uuid4())
+        raw = b"".join(
+            (json.dumps(r) + "\n").encode("utf-8")
+            for r in [
+                {"type": "file-history-delta", "trackingPath": "/tmp/x"},
+                {
+                    "type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": a1_uuid,
+                    "parentUuid": rc_uuid, "timestamp": _iso(now - 4),
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "step 1"}]},
+                },
+                {
+                    "type": "system", "subtype": "compact_boundary", "isSidechain": False, "sessionId": sid,
+                    "uuid": cb_uuid, "parentUuid": None, "logicalParentUuid": "later-uuid",
+                    "timestamp": _iso(now - 3),
+                    "compactMetadata": {"preservedSegment": {"headUuid": a1_uuid}},
+                },
+                {
+                    "type": "user", "isSidechain": False, "isCompactSummary": True, "sessionId": sid,
+                    "uuid": cs_uuid, "parentUuid": cb_uuid, "timestamp": _iso(now - 2),
+                    "message": {"role": "user", "content": "summary"},
+                },
+                {
+                    "type": "attachment", "isSidechain": False, "sessionId": sid, "uuid": str(uuid.uuid4()),
+                    "parentUuid": cs_uuid, "timestamp": _iso(now - 1.5),
+                    "attachment": {"type": "agent_listing_delta"},
+                },
+                {
+                    "type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": a2_uuid,
+                    "parentUuid": cs_uuid, "timestamp": _iso(now - 1),
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "step 2"}]},
+                },
+            ]
+        )
+        cstate = recovery_progress.claude_state({"offset": 0, "bytes": 100, "native_uuid": rc_uuid})
+        out_state, partial = recovery_progress.summarize_claude(raw, 100, cstate, sid)
+        self.assertFalse(partial)
+        self.assertEqual(recovery_progress.claude_phase(out_state), "reply_observed_no_tools")
+
 
 if __name__ == "__main__":
     unittest.main()

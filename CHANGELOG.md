@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Accept Claude `2.1.303+` `prompt_snapshot` and `hook_non_blocking_error` (`Stop`) bookkeeping records after terminal assistant messages in both `ccc_herdr_lifecycle` and `claude_provider_native_evidence`, plus `cost-state` and `api-request-shape` display records.
+- Extend `ccc_recovery_progress` post-receipt auditing to recognize Claude `2.1.303+` `stop_hook_summary`, `away_summary`, `compact_boundary` (`preservedSegment.headUuid` / `logicalParentUuid`), `isCompactSummary` turns, `<task-notification>` messages, `file-history-delta` and runtime context attachments (`prompt_snapshot`, `deferred_tools_record`, `deferred_tools_delta`, `agent_listing_delta`, `environment`, `instructions`, etc.).
+
 ## 0.3.2
 
 - Handle out-of-order Claude `2.1.303+` `queued_command` attachments flushed after `queue-operation: remove` (`absorbed_mid_turn`), accept `file-history-delta` display records and optional tool-result `is_error` omissions across absorbed human turns, and support chained multi-subagent `task-notification` hooks (including optional `usage` telemetry) in `ccc_herdr_lifecycle`.
