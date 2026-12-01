@@ -362,6 +362,32 @@ def statusline_rollout_locator(guard, root, sid, lock, files, process):
     return path, identity, held
 
 
+def _has_multiple_primary_cli_writers(process):
+    """Detect when one Codex PID simultaneously holds >=2 primary CLI thread locks."""
+    try:
+        import ccc_codex_queue as queue
+        from ccc_standalone_primary import primary_metadata
+        root = (Path(process.get('environment', {}).get('CODEX_HOME', str(Path.home() / '.codex'))) / 'sessions').resolve(strict=True)
+        files = queue.process_writable_files(process['pid'], identities=True)
+        locks = [p for p in files if p.parent.name == 'thread-writer-locks' and p.suffix == '.lock']
+        if len(locks) < 2:
+            return False
+        open_rollouts = [p for p in files if p.suffix == '.jsonl' and p.is_relative_to(root)]
+        primaries = 0
+        for lock in locks:
+            sid = lock.stem
+            matches = [p for p in open_rollouts if p.name.endswith('-' + sid + '.jsonl')]
+            if not matches:
+                matches = list(root.rglob('*-' + sid + '.jsonl'))
+            if len(matches) == 1 and primary_metadata(matches[0], sid):
+                primaries += 1
+                if primaries >= 2:
+                    return True
+        return False
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
 def _read_statusline_current(guard, endpoint, pane, process, state):
     import ccc_herdr_codex as codex
     import ccc_herdr_guard as transport
@@ -376,6 +402,8 @@ def _read_statusline_current(guard, endpoint, pane, process, state):
         specs=[guard.guard_config.get('statusline_diagnostic'),*guard.guard_config.get('statusline_diagnostics',[])]
         specs=[s for s in specs if s and s['session']==endpoint['session'] and s['pane_id']==pane['pane_id']]
         if len(specs)!=1:
+            if _has_multiple_primary_cli_writers(process):
+                return unknown('multiple_primary_cli_threads_open_without_selector')
             return unknown('original observed statusline diagnostic is not registered')
         spec=specs[0]
         if transport.generation(endpoint,pane,process,spec['binding']['server'])!=spec['binding']:
@@ -683,10 +711,10 @@ def compact_observation_clock(owned, name, old, session_id, facts, compact):
     return clock
 
 
-COMPACT_PANEL_BYTES = 16 * 1024 * 1024
+COMPACT_PANEL_BYTES = 8 * 1024 * 1024
 COMPACT_STEADY_BYTES = 1024 * 1024
-COMPACT_CYCLE_BYTES = 64 * 1024 * 1024
-COMPACT_CYCLE_SECONDS = 0.75
+COMPACT_CYCLE_BYTES = 16 * 1024 * 1024
+COMPACT_CYCLE_SECONDS = 0.35
 
 
 def compact_catch_up_allowance(guard, backlog):
@@ -939,6 +967,10 @@ def reader_observation(guard, row, state):
                         last_closed=clock.get('last_closed'))
         start = clock['episode']['first_unbound_at']
         elapsed = now - start
+        if row.get('native_reader_reason') == 'multiple_primary_cli_threads_open_without_selector':
+            return dict(result, phase='multi_primary_held', started_at=start, elapsed_seconds=elapsed,
+                        attention_required=False,
+                        reason='multiple_primary_cli_threads_open_without_selector')
         phase = ('deadline_exceeded' if elapsed >= 300 else
                  'warning' if elapsed >= 180 else 'observing')
         return dict(result, phase=phase, started_at=start, elapsed_seconds=elapsed,

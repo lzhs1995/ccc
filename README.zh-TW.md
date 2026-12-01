@@ -7,7 +7,7 @@
 **Codex 或 Claude Code 中斷時，CCC 可以在原終端工作階段接著做，也保住隔壁窗格裡打到一半的草稿。**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![Release v0.3.3](https://img.shields.io/badge/release-v0.3.3-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.3)
+[![Release v0.3.4](https://img.shields.io/badge/release-v0.3.4-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)

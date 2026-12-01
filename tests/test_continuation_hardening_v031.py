@@ -675,6 +675,48 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
         self.assertFalse(partial)
         self.assertEqual(recovery_progress.claude_phase(out_state), "reply_observed_no_tools")
 
+    def test_v034_multi_primary_codex_hold_and_claude_safeguards_breaker(self):
+        # 1. Safeguards / context-limit refusal blocks auto-continuation on screen and in native_observation
+        safeguards_screen = (
+            "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n"
+            "Double press esc to edit your last message, or try a different model with /model.\n"
+            "─────────────────────────────────────────\n"
+            "❯\n"
+            "─────────────────────────────────────────\n"
+        )
+        self.assertEqual(life.screen_guard(safeguards_screen), "claude_safeguards_or_context_limit_held")
+        allowed, reason = life.admission(
+            {"continuation_eligible": True, "recovery_reason": "incomplete_native_turn"},
+            safeguards_screen,
+            enabled=True,
+        )
+        self.assertFalse(allowed)
+        self.assertEqual(reason, "claude_safeguards_or_context_limit_held")
+
+        # 2. Compaction catch-up budget capped at 16 MiB / 0.35s
+        self.assertEqual(herdr_codex.COMPACT_CYCLE_BYTES, 16 * 1024 * 1024)
+        self.assertLessEqual(herdr_codex.COMPACT_CYCLE_SECONDS, 0.35)
+
+        # 3. Multi-primary CLI hold suppresses false-positive reader deadline alarm while staying unbound
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            os.chmod(state, 0o700)
+            proc = {"pid": 11746, "birth": [1795975163, 293438]}
+            guard = mock.MagicMock()
+            guard.process.return_value = proc
+            row = {
+                "agent": "codex", "process_bound": True,
+                "key": "sock#w1:p2", "session": "ccc", "pane_id": "w1:p2",
+                "terminal_id": "term_1", "cmux_workspace_id": "WS-1", "cmux_surface_id": "SF-1",
+                "server": {"pid": 1, "birth": [1, 0], "socket_device": 1, "socket_inode": 2},
+                "pid": 11746, "birth": [1795975163, 293438],
+                "native_reader_available": False,
+                "native_reader_reason": "multiple_primary_cli_threads_open_without_selector",
+            }
+            obs = herdr_codex.reader_observation(guard, row, state)
+            self.assertEqual(obs["phase"], "multi_primary_held")
+            self.assertFalse(obs["attention_required"])
+
 
 if __name__ == "__main__":
     unittest.main()
