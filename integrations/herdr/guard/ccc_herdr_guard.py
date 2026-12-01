@@ -516,33 +516,150 @@ def verify_original(observer, endpoint, pane, process, server, journal, proof, c
     return view, text, config
 
 
-def receipt(intent):
-    """Only a fresh original mainline user message proves receiving our prompt."""
+CLAUDE_HIGH_FRICTION_ERROR_KINDS = frozenset({
+    'claude_auth', 'claude_billing', 'claude_model_unavailable', 'claude_request_invalid',
+})
+CLAUDE_TRANSIENT_BACKOFF_SCHEDULE = (15.0, 30.0, 60.0, 120.0, 300.0)
+CLAUDE_FRICTION_BACKOFF_SCHEDULE = (60.0, 180.0, 600.0, 900.0)
+
+
+def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message='', base_interval=1.0):
+    """Compute bounded per-panel retry delay without creating permanent deadlocks."""
+    from ccc_provider_retry import retry_after
+    base_floor = max(1.0, float(base_interval or 1.0))
+    server_floor = retry_after(error_message or '', 0.0)
+    streak = 0
+    if isinstance(prior_attempts, list):
+        ordered = sorted(
+            (a for a in prior_attempts if isinstance(a, dict) and a.get('phase') in {'native_received', 'submitted'}),
+            key=lambda a: float(a.get('attempted_at') or 0.0),
+        )
+        prev_at = None
+        for item in reversed(ordered):
+            at = float(item.get('attempted_at') or 0.0)
+            if prev_at is not None and prev_at - at > 960.0:
+                break
+            streak += 1
+            prev_at = at
+    if error_kind in CLAUDE_HIGH_FRICTION_ERROR_KINDS:
+        delay = CLAUDE_FRICTION_BACKOFF_SCHEDULE[min(streak, len(CLAUDE_FRICTION_BACKOFF_SCHEDULE) - 1)]
+    elif streak == 0:
+        delay = base_floor
+    else:
+        delay = CLAUDE_TRANSIENT_BACKOFF_SCHEDULE[min(streak - 1, len(CLAUDE_TRANSIENT_BACKOFF_SCHEDULE) - 1)]
+    return max(base_floor, delay, server_floor)
+
+
+def _read_native_slice_from(path, start_offset, limit):
+    import fcntl
+    import claude_dispatch_recovery as dispatch
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError('noncanonical native transcript source')
+    signature = dispatch.fingerprint(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        opened = os.fstat(fd)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid()
+                or opened.st_mode & 0o022
+                or [getattr(opened, k) for k in dispatch.STAT_FIELDS] != signature):
+            raise ValueError('untrusted or replaced native source')
+        stream.seek(start_offset)
+        data = stream.read(limit)
+        last_nl = data.rfind(b'\n')
+        if last_nl >= 0:
+            data = data[:last_nl + 1]
+        else:
+            data = b''
+    return data, signature
+
+
+def _scan_receipt_bytes(raw, base_offset, min_offset, intent, device_inode, path):
+    import claude_dispatch_recovery as dispatch
+    offset = base_offset
+    for line in raw.splitlines(keepends=True):
+        line_offset = offset
+        offset += len(line)
+        if line_offset < min_offset:
+            continue
+        row = json.loads(line)
+        if (row.get('type') == 'user' and row.get('isSidechain') is False
+                and row.get('sessionId') == intent['session_id']
+                and not any(row.get(k) for k in ('isMeta', 'isSynthetic', 'isCompactSummary'))
+                and isinstance(row.get('message'), dict)
+                and row['message'].get('role') == 'user'
+                and dispatch._text(row) == intent['message']):
+            return {'schema': 'herdr-native-user-receipt-v174',
+                    'transcript_path': str(path), 'device_inode': device_inode,
+                    'offset': line_offset, 'bytes': len(line), 'sha256': life.digest(line),
+                    'native_uuid': row.get('uuid'), 'native_timestamp': row.get('timestamp')}
+    return None
+
+
+def _superseded_by_later_human_turn(intent, now=None):
+    """Detect when a lost/unconfirmed attempt was overtaken by a newer human turn."""
     import ccc_claude_closeout as closeout
     import claude_dispatch_recovery as dispatch
-    source = intent['native_proof']['native_boundary']
+    import claude_provider_native_evidence as provider
+    now = time.time() if now is None else now
+    attempted_at = float(intent.get('attempted_at') or 0.0)
+    if attempted_at <= 0 or now - attempted_at < 10.0:
+        return None
+    source = (intent.get('native_proof') or {}).get('native_boundary')
+    if not isinstance(source, dict) or not source.get('path') or not isinstance(source.get('stat'), list):
+        return None
     path = Path(source['path'])
     raw, current = closeout.native_tail(path)
-    if current['stat'][:2] != source['stat'][:2] or current['stat'][2] < source['stat'][2]:
-        raise ValueError('Original transcript replaced or truncated after submission')
+    if current['stat'][:2] != source['stat'][:2] or current['stat'][2] <= source['stat'][2]:
+        return None
     offset = current['offset_bytes']
+    later_human = None
+    later_assistant = False
     for line in raw.splitlines(keepends=True):
         line_offset = offset
         offset += len(line)
         if line_offset < source['stat'][2]:
             continue
         row = json.loads(line)
-        if (row.get('type') == 'user' and row.get('isSidechain') is False
-                and row.get('sessionId') == intent['session_id']
-                and not any(row.get(k) for k in ('isMeta','isSynthetic','isCompactSummary'))
-                and isinstance(row.get('message'), dict)
-                and row['message'].get('role') == 'user'
-                and dispatch._text(row) == intent['message']):
-            return {'schema':'herdr-native-user-receipt-v174',
-                    'transcript_path':str(path), 'device_inode':current['stat'][:2],
-                    'offset':line_offset, 'bytes':len(line), 'sha256':life.digest(line),
-                    'native_uuid':row.get('uuid'), 'native_timestamp':row.get('timestamp')}
-    return None
+        if row.get('sessionId') != intent.get('session_id') or row.get('isSidechain') is not False:
+            continue
+        if (row.get('type') == 'user'
+                and not any(row.get(k) for k in ('isMeta', 'isSynthetic', 'isCompactSummary'))
+                and isinstance(row.get('message'), dict) and row['message'].get('role') == 'user'):
+            text = dispatch._text(row)
+            if text is not None and text != intent.get('message'):
+                try:
+                    ts = provider._epoch(row.get('timestamp'))
+                except ValueError:
+                    ts = 0.0
+                if ts >= attempted_at + 2.0:
+                    later_human = {'offset': line_offset, 'uuid': row.get('uuid'), 'timestamp': row.get('timestamp')}
+                    later_assistant = False
+        elif later_human is not None and row.get('type') == 'assistant':
+            later_assistant = True
+    return later_human if (later_human is not None and later_assistant) else None
+
+
+def receipt(intent):
+    """Only a fresh original mainline user message proves receiving our prompt."""
+    import ccc_claude_closeout as closeout
+    source = intent['native_proof']['native_boundary']
+    path = Path(source['path'])
+    raw, current = closeout.native_tail(path)
+    if current['stat'][:2] != source['stat'][:2] or current['stat'][2] < source['stat'][2]:
+        raise ValueError('Original transcript replaced or truncated after submission')
+    if current['offset_bytes'] > source['stat'][2]:
+        forward_raw, sig = _read_native_slice_from(path, source['stat'][2], closeout.NATIVE_TAIL_LIMIT)
+        if sig[:2] == source['stat'][:2] and forward_raw:
+            found = _scan_receipt_bytes(
+                forward_raw, source['stat'][2], source['stat'][2], intent, sig[:2], path,
+            )
+            if found is not None:
+                return found
+    return _scan_receipt_bytes(
+        raw, current['offset_bytes'], source['stat'][2], intent, current['stat'][:2], path,
+    )
 
 
 def _tty_inventory():
@@ -1336,7 +1453,9 @@ def step(guard,snapshot,state):
     """Persistent per-inner-panel transaction; no unknown submission is retried."""
     path = state / 'herdr-input-ledger.json'
     ledger = json.loads(path.read_bytes()) if path.exists() else {'schema':'herdr-input-ledger-v174','attempts':{}}
-    rollover_ledger(path, ledger, frozenset({'native_received', 'host_refused', 'prewrite_refused'}))
+    rollover_ledger(path, ledger, frozenset({
+        'native_received', 'native_superseded', 'host_refused', 'prewrite_refused',
+    }))
     attempts = ledger['attempts']
     if len(attempts)>8192:
         raise ValueError('Herdr original input ledger exceeds bound; history preserved')
@@ -1355,6 +1474,13 @@ def step(guard,snapshot,state):
         for attempt in related:
             if attempt['phase'] not in {'intent','submitted','write_unknown','receipt_unknown'}:
                 continue
+            if (attempt['phase'] == 'intent'
+                    and attempt.get('input_operations', 0) == 0
+                    and attempt.get('wire_requests', 0) == 0
+                    and 'write_started_at' not in attempt):
+                attempt.update(phase='prewrite_refused', reason='orphaned_prewrite_intent_before_io')
+                ledger_changed = True
+                continue
             if not same_generation(attempt, row):
                 isolated.append(attempt.get('intent_id'))
                 continue
@@ -1368,7 +1494,15 @@ def step(guard,snapshot,state):
                 attempt.update(phase='native_received',receipt=observed,confirmed_at=time.time())
                 atomic(path,ledger)
             else:
-                pending=True
+                try:
+                    superseded = _superseded_by_later_human_turn(attempt)
+                except (OSError, ValueError, KeyError, TypeError, ImportError):
+                    superseded = None
+                if superseded is not None:
+                    attempt.update(phase='native_superseded', superseded_by=superseded, confirmed_at=time.time())
+                    ledger_changed = True
+                else:
+                    pending=True
         if ledger_changed:
             atomic(path,ledger)
         row.update(send_count=len(related),submit_phase='pending' if pending else 'none',
@@ -1387,9 +1521,29 @@ def step(guard,snapshot,state):
             row.update(recovery_reason='original_event_already_attempted')
             continue
         config=json.loads(Path(guard.guard_config['ccc_config']).read_bytes())
-        last=max((a.get('attempted_at',0) for a in related),default=0)
-        if time.time()-last<max(1.0,float(config.get('send_interval_sec',1))):
-            row.update(recovery_reason='original_retry_interval')
+        base_interval = max(1.0, float(config.get('send_interval_sec', 1)))
+        now_ts = time.time()
+        same_gen_recent = [
+            a for a in related
+            if same_generation(a, row)
+            and a.get('phase') in {'native_received', 'submitted'}
+            and now_ts - float(a.get('attempted_at') or 0.0) <= 960.0
+        ]
+        err_kind = row.get('native_error_type')
+        err_msg = str(row.get('native_error_message') or '')
+        required_delay = claude_retry_backoff_seconds(
+            same_gen_recent, error_kind=err_kind, error_message=err_msg, base_interval=base_interval,
+        )
+        last=max((float(a.get('attempted_at') or 0.0) for a in related if not retryable_zero_input(a)),default=0.0)
+        anchor = max(last, float(row.get('native_at') or 0.0)) if required_delay > base_interval and last == 0.0 else max(
+            last, float(row.get('native_at') or 0.0) if err_kind in CLAUDE_HIGH_FRICTION_ERROR_KINDS else last,
+        )
+        if now_ts - anchor < required_delay:
+            row.update(
+                continuation_eligible=False,
+                recovery_reason='claude_provider_retry_backoff' if required_delay > base_interval else 'original_retry_interval',
+                retry_at=round(anchor + required_delay, 3),
+            )
             continue
         try:
             snapshot_now=guard.cli(endpoint['session'],['api','snapshot'])['snapshot']
@@ -1414,6 +1568,7 @@ def step(guard,snapshot,state):
                      'intent_id':previous['intent_id'] if unused else uuid.uuid4().hex,'attempted_at':time.time(),
                      'binding':generation(endpoint,pane,native,row['server']),
                      'session_id':view['native_session_id'],'source_event_id':view['native_event_id'],
+                     'error_kind':view.get('native_error_type'),
                      'native_proof':proof,'message':message,'message_sha256':life.digest(message.encode()),
                      'input_operations':0,'wire_requests':0,
                      'preflight_rechecks':previous.get('preflight_rechecks',0)+1 if unused else 0,

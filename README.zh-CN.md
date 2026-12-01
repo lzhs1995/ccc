@@ -7,7 +7,7 @@
 **Codex 或 Claude Code 中断时，CCC 可以在原终端会话接着做，也保住隔壁面板里打到一半的草稿。**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.0)
+[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.1)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -19,7 +19,7 @@
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
-<sub>合成离线夹具示意图。图中展示一次中断从识别到原会话收件的过程。</sub>
+<sub>合成离线流程示意图。图中的控制台标签与本地退避用于说明流程。实际 TUI 遇到 429 且没有服务端期限记录时，会显示“provider deadline unknown”。</sub>
 
 </div>
 
@@ -174,7 +174,7 @@ flowchart TD
   SKILL.md                   docs/                     tests/          scripts/
 ```
 
-`ccc tui` 里小写 `a` 登记所选终端，`w` 登记其工作区；小写 `b` 开 50 个空目录槽位，大写 `N` 开独立的节费 50 槽模式。实际可用并发取决于供应商和网络。 [列含义与快捷键](docs/legacy-reference.md) · [网络守卫](docs/network-guard.md)
+`ccc tui` 里小写 `a` 登记所选终端，`w` 登记其工作区；小写 `b` 开 50 个空目录槽位，大写 `N` 开 50 个节费短请求槽位，每次最多申请 128 个输出 token。新批次不设累计 HTTP 请求数或运行时长上限，收到一条完整回复后停止新增检查。实际可用并发取决于供应商和网络。 [列含义与快捷键](docs/legacy-reference.md) · [网络守卫](docs/network-guard.md)
 
 <a id="check"></a>
 

@@ -1419,7 +1419,11 @@ CLAUDE_ACTIVE_SPINNER_RE = re.compile(
 )
 CLAUDE_ACTIVE_TOOL_RE = re.compile(r"^\s*◐\s+\S.*(?:…|\.\.\.)\s*(?:\([^)]*\))?\s*$", re.IGNORECASE)
 CLAUDE_PROGRESS_RE = re.compile(r"^\s*▸\s*\(\s*\d+\s*/\s*\d+\s*\)", re.IGNORECASE)
-CLAUDE_COMPLETED_RE = re.compile(r"^\s*✻\s+.+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b", re.IGNORECASE)
+CLAUDE_COMPLETED_RE = re.compile(
+    r"^\s*(?:[✻✶✽✢✳]\s+.+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b"
+    r"|\*\s+[A-Z][a-z]+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b)",
+    re.IGNORECASE,
+)
 CLAUDE_QUESTION_RE = re.compile(
     r"(?:do you want to|would you like to|permission required|press enter to confirm)",
     re.IGNORECASE,
@@ -1455,7 +1459,7 @@ CLAUDE_COMPACTION_PROGRESS_RE = re.compile(
 # prefix).  Unanchored "Retrying in 5s" / "attempt 10/10" in recap prose is
 # not a send trigger.
 CLAUDE_LIVE_BANNER_RE = re.compile(
-    r"^\s*(?:[✻※✶●◐◑✘✗xX✖]\s+).*(?:"
+    r"^\s*(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+).*(?:"
     r"retrying in\s+\d|"
     r"attempt\s+\d+\s*/\s*\d+|"
     r"no available accounts|"
@@ -1464,7 +1468,7 @@ CLAUDE_LIVE_BANNER_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 CLAUDE_CLIENT_RETRY_RE = re.compile(
-    r"\s*[✻※✶✳✢✽●◐◑]\s+(?:API error\b|[45]\d{2}\b)[^\r\n]*?"
+    r"\s*[⏺✻※✶✳✢✽*●◐◑]\s+(?:API error\b|[45]\d{2}\b)[^\r\n]*?"
     r"\bRetrying in\s+\d+(?:\.\d+)?s"
     r"\s*·\s*attempt\s+[1-9]\d*/[1-9]\d*\s*", re.IGNORECASE,
 )
@@ -1472,8 +1476,8 @@ CLAUDE_CLIENT_RETRY_RE = re.compile(
 # sentence that *mentions* an API Error is not a send trigger.  Optional
 # spinner/bullet prefix covers the rows Claude actually draws.
 CLAUDE_LIVE_API_LINE_RE = re.compile(
-    r"^\s*(?:[✻※✶●◐◑✘✗xX✖]\s+)?(?:"
-    r"api error\s*[:（(]|"
+    r"^\s*(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+)?(?:"
+    r"(?:please run /login\s*·\s*)?api error\s*[:（(]|"
     r"connection lost|"
     r"stream disconnected before completion"
     r")",
@@ -1727,7 +1731,9 @@ def _claude_error_type(text: str) -> str | None:
     return "claude_api"
 
 
-CLAUDE_RULE_RE = re.compile(r"^[─━═\-│┌┐└┘├┤┬┴┼\s]{8,}$")
+CLAUDE_RULE_RE = re.compile(
+    r"^(?:[─━═\-│┌┐└┘├┤┬┴┼\s]{8,}|[─━═\-]{8,}\s+[^\r\n❯\x00-\x1f]{1,160}\s+[─━═\-]{1,8})$"
+)
 CLAUDE_CHOICE_RE = re.compile(r"待你选一条才能继续|待你选一条")
 CLAUDE_NUDGE_WRAP_RE = re.compile(
     r"^(?:。)?如果任务没有中断就请继续",

@@ -4278,6 +4278,8 @@ def view_row_attr(row: ViewRow) -> int:
 
 GLOBAL_KEYS_1 = "↑↓ jk 移动  Tab 折/展  z/Z 全折/展  [ ] 跳 workspace  / 查找  c 清除  y 复制ID（也可点击ID）"
 GLOBAL_KEYS_2 = "b 空目录50槽  |  N 节费50槽  |  f 筛选 R 刷新 G 存储 v 三件套 e 配置 A 开启发 S 停发 d 观察 q 退出"
+NARROW_KEYS_1 = "↑↓/jk 移动 Tab 折展 z/Z 全折展 [ ] 跳组 / 查找 c 清除 y 复制ID v 三件套 e 配置"
+NARROW_KEYS_2 = "b 空目录50槽 N 节费50槽 A 开启发 S 停发 d 观察 q 退出 f 筛选 R 刷新 G 存储"
 
 
 def workspace_buttons():
@@ -4547,8 +4549,11 @@ def _draw(
         overflow = status[len(clip_to_width(status, clip)):]
     _safe_addnstr(stdscr, at["keys_rule"], 0, overflow or rule("-", clip), clip,
                   attr("dim") if overflow else attr("rule"))
-    _safe_addnstr(stdscr, at["keys1"], 0, GLOBAL_KEYS_1, clip, attr("dim"))
-    _safe_addnstr(stdscr, at["keys2"], 0, GLOBAL_KEYS_2, clip, attr("dim"))
+    keys1, keys2 = GLOBAL_KEYS_1, GLOBAL_KEYS_2
+    if clip < display_width(GLOBAL_KEYS_2):
+        keys1, keys2 = NARROW_KEYS_1, NARROW_KEYS_2
+    _safe_addnstr(stdscr, at["keys1"], 0, keys1, clip, attr("dim"))
+    _safe_addnstr(stdscr, at["keys2"], 0, keys2, clip, attr("dim"))
     stdscr.refresh()
 
 

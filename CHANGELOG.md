@@ -1,12 +1,20 @@
 # Changelog
 
+## 0.3.1
+
+- Retire orphaned pre-I/O `intent` ledger entries (`input_operations == 0`, `wire_requests == 0`) to `prewrite_refused` across both Herdr Claude and Codex continuation loops, and mark unconfirmed attempts `native_superseded` when a newer human turn and assistant reply advance the same session, eliminating multi-day `original_input_pending` deadlocks after daemon restarts.
+- Read Herdr Claude native user receipts forward from the original submission byte offset when transcript growth exceeds the 4 MiB tail window.
+- Verify Claude Code `2.1.303+` session-titled upper composer borders (including CJK titles whose byte/character length differs from display column width) in both `cmux` and Herdr while preserving exact column-0 and bare-lower-border draft protection.
+- Accept interleaved Claude `2.1.303+` display metadata (`last-prompt`, `ai-title`, `mode`, `permission-mode`, `atis-latch`, `pr-link`, `file-history-snapshot`), `away_summary` (`※ recap: ...` with `slug` on both `Stop` and `StopFailure`), `queue-operation: remove` (`absorbed_mid_turn`), `* Cooked/Churned/Cogitated for ... · done ...` timers, `Please run /login · API Error: 403 ...` banners and `* API error · Retrying in ... · attempt N/M` active countdowns across both `cmux` and Herdr.
+- Add per-panel exponential retry backoff and `Retry-After` floor enforcement to Herdr Claude continuation (`15s`–`300s` on repeated transient/rate-limit failures; `60s`–`900s` on `401`/`403`/subscription/model rejections) and replace panel-cycle failed-turn heuristics with `(pane, session_id, turn_id)` deduplicated 5-round input-ledger attribution (`ccc-herdr-failed-turn-attribution-v2`).
+
 ## 0.3.0
 
 - Introduce a shared CCC operator skill (`SKILL.md`), inline synthetic recovery illustration (`assets/hero-demo.svg`), social preview card (`assets/social-preview.png`) and complete English, Simplified Chinese and Traditional Chinese guides.
-- Ship the portable multi-Herdr guard (`integrations/herdr`) with incremental cycle caching, 5-cycle failed-turn attribution, APFS across-reboot inode continuity and open Goal `user_message` recognition.
+- Ship the portable multi-Herdr guard (`integrations/herdr`) with incremental cycle caching, initial cycle-window failed-turn accounting (superseded in `0.3.1` by per-turn input-ledger attribution), APFS across-reboot inode continuity and open Goal `user_message` recognition.
 - Ship the offline Herdr v3 topology and session restoration tool (`integrations/herdr-restore`) with SHA-pinned native epoch witness support and Grok `updates.jsonl` / `.cwd` group verification.
 - Distinguish non-retryable upstream model rejections (`model_not_served` HTTP 404/403) from retryable congestion, recognize `codex -p review` interactive sessions and native resume arguments, and require matching native failure before acting on network reconnect cards.
-- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`, reporting `provider deadline unknown` when upstream rate limits do not expose a native `Retry-After` timestamp.
+- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`. The TUI shows a provider deadline only when the Herdr runtime watcher records the server’s earliest permitted retry time. The public direct cmux watcher reports `provider deadline unknown`.
 - Extend `scripts/check_public_content.py` (24 self-test cases) to inspect `SKILL.md` and `assets/*.svg` for external references and personal paths.
 
 ## 0.2.29
