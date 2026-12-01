@@ -276,7 +276,14 @@ def current_turn_records(records, prompt, session):
     return records[index:], proof
 
 
-DISPLAY_METADATA = frozenset({'last-prompt','ai-title','mode','permission-mode','atis-latch','pr-link'})
+DISPLAY_METADATA = frozenset({
+    'last-prompt', 'ai-title', 'mode', 'permission-mode',
+    'atis-latch', 'pr-link', 'file-history-snapshot',
+})
+
+
+def _valid_claude_semver(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?', value))
 
 
 def background_notification_boundary(records, row):
@@ -446,7 +453,7 @@ def absorbed_human_prompt_boundary(records, row, process):
     if (set(attachment) != keys or attachment['type'] != 'queued_command'
             or attachment['commandMode'] != 'prompt' or attachment['origin'] != {'kind': 'human'}
             or attachment['humanTurn'] is not True or item.get('renderedRole') != 'system'
-            or not _human_mainline(item, session) or item.get('version') != '2.1.303'
+            or not _human_mainline(item, session) or not _valid_claude_semver(item.get('version'))
             or item.get('timestamp') != attachment['timestamp']
             or not all(_human_uuid(attachment[k]) for k in ('source_uuid', 'delivery_id'))):
         raise ValueError('Absorbed human prompt origin or schema changed')
@@ -579,7 +586,7 @@ def _human_request_telemetry(item, session):
                 'params', 'base', 'keep', 'tail', 'cacheControl', 'requestDigest'}
         params = item.get('params')
         if (set(item) != keys or not _human_uuid(item['id']) or not _human_uuid(item['base'])
-                or item['version'] != '2.1.303' or item['querySource'] != 'repl_main_thread'
+                or not _valid_claude_semver(item['version']) or item['querySource'] != 'repl_main_thread'
                 or not hex64(item['shapeHash']) or not hex64(item['requestDigest'])
                 or type(item['keep']) is not int or item['keep'] < 0
                 or not isinstance(item['tail'], list) or not all(hex64(h) for h in item['tail'])
@@ -849,7 +856,8 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
 
 
 def display_metadata(records, session, leaf):
-    """Only the observed display schema, anchored to the same completed leaf."""
+    """Only the observed display schema, anchored to the terminal chain leaves."""
+    valid_leaves = {leaf} if isinstance(leaf, str) else set(leaf)
     shapes = {'last-prompt':{'type','leafUuid','sessionId'},
               'ai-title':{'type','aiTitle','sessionId'},
               'mode':{'type','mode','sessionId'},
@@ -859,6 +867,13 @@ def display_metadata(records, session, leaf):
     anchors = 0
     for item, _, _ in records:
         kind = item.get('type')
+        if kind == 'file-history-snapshot':
+            snap_keys = {'type', 'isSnapshotUpdate', 'messageId', 'snapshot'}
+            if (not set(item) <= snap_keys | {'sessionId', 'timestamp'}
+                    or item.get('sessionId', session) != session
+                    or not isinstance(item.get('snapshot'), dict)):
+                raise ValueError('Trailing file-history-snapshot metadata changed shape')
+            continue
         last_prompt_text = kind == 'last-prompt' and set(item) == shapes[kind] | {'lastPrompt'}
         if (kind not in shapes or (set(item) != shapes[kind] and not last_prompt_text)
                 or item.get('sessionId') != session):
@@ -868,7 +883,7 @@ def display_metadata(records, session, leaf):
         if kind == 'last-prompt':
             anchors += 1
             try:
-                valid = str(uuid.UUID(item['leafUuid'])) == item['leafUuid'] == leaf
+                valid = str(uuid.UUID(item['leafUuid'])) == item['leafUuid'] and item['leafUuid'] in valid_leaves
             except (ValueError,TypeError,AttributeError):
                 valid = False
             if not valid:
@@ -902,27 +917,36 @@ def display_metadata(records, session, leaf):
                 raise ValueError('Trailing PR display metadata changed shape')
             # This display timestamp grants no authority. The native assistant,
             # original Hook, process time and unique leaf checks remain below.
-    if anchors != 1:
+    if anchors > 1:
         raise ValueError('Trailing display metadata lacks one original leaf anchor')
 
 
 def terminal_record(records, event):
-    """Recognize completed Stop bookkeeping and a strictly bound display suffix."""
+    """Recognize completed Stop/StopFailure bookkeeping and interleaved display metadata."""
     import claude_provider_native_evidence as provider
     index = len(records) - 1
     metadata = []
-    while index >= 0 and records[index][0].get('type') in DISPLAY_METADATA:
-        if len(metadata) >= 16:
-            raise ValueError('Trailing display metadata exceeds bound')
-        metadata.insert(0,records[index])
-        index -= 1
+
+    def drain_display():
+        nonlocal index
+        while index >= 0 and records[index][0].get('type') in DISPLAY_METADATA:
+            if len(metadata) >= 24:
+                raise ValueError('Trailing display metadata exceeds bound')
+            metadata.insert(0, records[index])
+            index -= 1
+
+    drain_display()
     trailing = []
     away = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'away_summary':
         away = records[index][0]
-        shape = {'parentUuid', 'isSidechain', 'type', 'subtype', 'content', 'timestamp',
-                 'uuid', 'isMeta', 'userType', 'entrypoint', 'cwd', 'sessionId', 'version', 'gitBranch'}
-        if (event['event_name'] != 'Stop' or set(away) not in (shape, shape | {'session_id'})
+        away_allowed = {'parentUuid', 'isSidechain', 'type', 'subtype', 'content', 'timestamp',
+                        'uuid', 'isMeta', 'userType', 'entrypoint', 'cwd', 'sessionId', 'session_id',
+                        'version', 'gitBranch', 'slug'}
+        away_required = {'parentUuid', 'isSidechain', 'type', 'subtype', 'content', 'timestamp',
+                         'uuid', 'isMeta', 'sessionId'}
+        if (event['event_name'] not in {'Stop', 'StopFailure'}
+                or not away_required <= set(away) <= away_allowed
                 or away.get('session_id', event['session_id']) != event['session_id']
                 or away.get('isMeta') is not False or not isinstance(away.get('content'), str)
                 or not 0 < len(away['content']) <= 32768):
@@ -933,16 +957,15 @@ def terminal_record(records, event):
             valid_uuid = False
         if not valid_uuid:
             raise ValueError('Trailing away summary has no native identity')
-        # This recap is presentation only. It never supplies reply text, a
-        # completion decision, or a prompt receipt. The original assistant and
-        # Stop Hook remain the authority after the full parent chain is checked.
         trailing.append(records[index])
         index -= 1
+        drain_display()
     duration = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'turn_duration':
         duration = records[index][0]
         trailing.insert(0, records[index])
         index -= 1
+        drain_display()
     summary = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'stop_hook_summary':
         summary = records[index][0]
@@ -952,7 +975,11 @@ def terminal_record(records, event):
             raise ValueError('Stop Hook summary requires input or further work')
         trailing.insert(0, records[index])
         index -= 1
-        while index >= 0 and records[index][0].get('type') == 'attachment':
+        drain_display()
+        while index >= 0 and records[index][0].get('type') in ({'attachment'} | DISPLAY_METADATA):
+            if records[index][0].get('type') in DISPLAY_METADATA:
+                drain_display()
+                continue
             item = records[index][0]
             attachment = item.get('attachment',{})
             if (attachment.get('type') != 'hook_success' or attachment.get('hookEvent') != 'Stop'
@@ -961,13 +988,17 @@ def terminal_record(records, event):
                 raise ValueError('Trailing attachment is not completed original Stop bookkeeping')
             trailing.insert(0, records[index])
             index -= 1
+            drain_display()
     if index < 0:
         raise ValueError('Native terminal message unavailable')
     message, offset, sha = records[index]
-    if away is not None and (summary is None or duration is None
-            or any(away.get(k) != message.get(k) for k in ('version', 'cwd', 'userType', 'entrypoint'))):
-        raise ValueError('Trailing away summary is not attached to completed original Stop bookkeeping')
+    if away is not None:
+        if event['event_name'] == 'Stop' and (summary is None or duration is None):
+            raise ValueError('Trailing away summary is not attached to completed original Stop bookkeeping')
+        if any(away.get(k) not in (None, message.get(k)) for k in ('version', 'cwd', 'userType', 'entrypoint')):
+            raise ValueError('Trailing away summary is not attached to completed original Stop bookkeeping')
     previous, stamp = message.get('uuid'), provider._epoch(message.get('timestamp'))
+    chain_leaves = {previous} if previous else set()
     for item, _, _ in trailing:
         later = provider._epoch(item.get('timestamp'))
         if (item.get('parentUuid') != previous or item.get('sessionId') != event['session_id']
@@ -976,8 +1007,9 @@ def terminal_record(records, event):
                 or not stamp <= later <= time.time() + 1):
             raise ValueError('Trailing bookkeeping is not bound to this native terminal message')
         previous, stamp = item['uuid'], later
+        chain_leaves.add(previous)
     if metadata:
-        display_metadata(metadata,event['session_id'],previous)
+        display_metadata(metadata, event['session_id'], chain_leaves)
     return message, offset, sha, trailing + metadata
 
 
@@ -1133,12 +1165,15 @@ def composer_state(text, kind):
     if not prompt_rows:
         return 'unknown'
     i = prompt_rows[-1]
-    divider = lambda s: bool(s.strip()) and bool(re.fullmatch(r'[─━\- ]+(?:ultracode[─━\- ]*)?', s.strip(), re.I))
-    if i == 0 or not divider(lines[i - 1]):
+    upper_divider = lambda s: bool(s.strip()) and bool(
+        re.fullmatch(r'[─━\- ]+(?:[^\r\n❯\x00-\x1f]{1,160}\s+[─━\-]{1,8})?', s.strip(), re.I)
+    )
+    lower_divider = lambda s: bool(s.strip()) and bool(re.fullmatch(r'[─━\- ]+', s.strip()))
+    if i == 0 or not upper_divider(lines[i - 1]):
         return 'unknown'
     if lines[i].strip() != '❯':
         return 'draft'
-    end = next((j for j in range(i + 1, len(lines)) if divider(lines[j])), None)
+    end = next((j for j in range(i + 1, len(lines)) if lower_divider(lines[j])), None)
     if end is None:
         return 'unknown'
     if any(line.strip() for line in lines[i + 1:end]):
@@ -1156,7 +1191,11 @@ def screen_guard(text):
         return 'user_interrupted'
     if re.search(r'Esc to cancel|Do you trust|Permission required|Enter to confirm|Select.{0,25}model', footer, re.I):
         return 'dialog'
-    if re.search(r'(?:running (?:Pre|Post)ToolUse hooks|esc to interrupt|Reconnecting\s+\d+/\d+)', footer, re.I):
+    if re.search(
+        r'(?:running (?:Pre|Post)ToolUse hooks|esc to interrupt|Reconnecting\s+\d+/\d+'
+        r'|Retrying in\s+\d+(?:\.\d+)?\s*(?:seconds?|s)\s*(?:·|…|\.\.\.)\s*\(?attempt\s+\d+/\d+)',
+        footer, re.I,
+    ):
         return 'client_working_or_reconnecting'
     return None
 

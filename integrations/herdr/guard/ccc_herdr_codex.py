@@ -1058,6 +1058,124 @@ def fleet_control_coverage(rows):
             'original_terminal_respawn_implemented': False}
 
 
+FAILED_TURN_WINDOW_ROUNDS = 5
+FAILED_TURN_OUTCOMES = ('received', 'input_pending', 'backing_off', 'draft_blocked',
+                        'identity_unknown', 'unattributed')
+FAILED_TURN_RECEIVED = frozenset({'native_received', 'native_goal_resumed', 'native_compact_observed'})
+# Native admission refusals of a retryable failed turn that only lack a current
+# selection, Goal or original-request proof. A paused Goal is the user's choice.
+FAILED_TURN_ADMISSION_IDENTITY = frozenset({'native_blocked_goal_selection_unverified',
+    'blocked_goal_evidence_unavailable', 'completed_goal_requires_original_request_proof',
+    'native_goal_unknown'})
+FAILED_TURN_BACKING_OFF = frozenset({'original_retry_interval', 'client_working_or_reconnecting',
+    'provider_retry_server_floor', 'provider_retry_shared_slot', 'provider_retry_local_cooldown'})
+FAILED_TURN_DRAFT_BLOCKED = frozenset({'user_draft_preserved', 'dialog_or_queued_input',
+    'composer_not_verified_empty', 'composer_footer_unrecognized',
+    'sgr_input_fragment_preserved', 'user_interrupted'})
+FAILED_TURN_IDENTITY_UNKNOWN = FAILED_TURN_ADMISSION_IDENTITY | frozenset({
+    'Original inner terminal changed', 'Original inner foreground generation changed',
+    'Original Codex pane changed or requires user input',
+    'Unlabelled pane lost its original Codex foreground',
+    'Original Herdr foreground process changed', 'Original Codex turn or Goal changed',
+    'Original unlabelled pane changed during final input checks',
+    'Original foreground changed during final input checks',
+    'Original native source changed during final input checks',
+    'Original native EOF fence changed before input', 'Original native EOF changed',
+    'Original native transcript header changed', 'Original native transcript path refused',
+    'original_turn_attempted_in_previous_generation; no replay'})
+
+
+def failed_turn_candidate(row, turn, allowed, reason, kind):
+    """Select an enrolled retryable failed turn before screen and input-time checks.
+
+    Successful active-Goal turns, open turns and non-retryable terminals are
+    outside this denominator. The record is accounting only, never admission.
+    """
+    if (row.get('auto_input_enabled') is not True or not turn.get('error')
+            or not turn.get('session_id') or not turn.get('turn_id')
+            or not (allowed or reason in FAILED_TURN_ADMISSION_IDENTITY)):
+        return None
+    return {'session_id': turn.get('session_id'), 'turn_id': turn.get('turn_id'), 'error_kind': kind}
+
+
+def _failed_turn_attempts(attempts, key, failed):
+    return [a for a in attempts.values() if a.get('key') == key
+            and (a.get('source') or {}).get('turn', {}).get('session_id') == failed['session_id']
+            and (a.get('source') or {}).get('turn', {}).get('turn_id') == failed['turn_id']]
+
+
+def failed_turn_outcome(row, failed, attempts):
+    """Attribute one failed turn from its own ledger attempts, then this cycle's blocker."""
+    own = _failed_turn_attempts(attempts, row['key'], failed)
+    received = [a['phase'] for a in own if a.get('phase') in FAILED_TURN_RECEIVED]
+    if received:
+        return 'received', received[0]
+    unsettled = [a['phase'] for a in own if a.get('phase') not in FINAL_PHASES]
+    if unsettled:
+        return 'input_pending', unsettled[0]
+    reason = str(row.get('recovery_reason') or '')
+    if row.get('submit_phase') == 'pending':
+        # An older unsettled attempt on this panel holds every new input.
+        return 'input_pending', reason
+    if reason in FAILED_TURN_DRAFT_BLOCKED:
+        return 'draft_blocked', reason
+    if reason in FAILED_TURN_BACKING_OFF:
+        return 'backing_off', reason
+    if reason in FAILED_TURN_IDENTITY_UNKNOWN:
+        return 'identity_unknown', reason
+    return 'unattributed', reason
+
+
+def failed_turn_attribution(guard, snapshot, attempts):
+    """Rolling per-turn denominator over the last five completed guard rounds.
+
+    A turn stays in the window for five rounds after it was last current, so a
+    later native receipt still reaches the turn that was continued.
+    """
+    window = getattr(guard, 'codex_failed_turn_window', None)
+    if window is None:
+        window = guard.codex_failed_turn_window = {'round': 0, 'turns': {}}
+    window['round'] += 1
+    now, turns, current = window['round'], window['turns'], set()
+    candidates = getattr(guard, 'codex_failed_turns', {})
+    for row in snapshot['agents']:
+        failed = candidates.get(row.get('key')) if row.get('agent') == 'codex' else None
+        if failed is None or row.get('auto_input_enabled') is not True:
+            # step() withdraws monitor-only endpoints after capture.
+            continue
+        tkey = (row['key'], failed['session_id'], failed['turn_id'])
+        current.add(tkey)
+        outcome, reason = failed_turn_outcome(row, failed, attempts)
+        entry = turns.setdefault(tkey, {'session': row['session'], 'pane_id': row['pane_id'],
+            'session_id': failed['session_id'], 'turn_id': failed['turn_id'],
+            'error_kind': failed['error_kind'], 'first_round': now, 'rounds_current': 0})
+        entry.update(outcome=outcome, reason=reason[:160], last_round=now, current=True,
+                     rounds_current=entry['rounds_current'] + 1)
+    for tkey, entry in list(turns.items()):
+        if tkey in current:
+            continue
+        if entry['last_round'] <= now - FAILED_TURN_WINDOW_ROUNDS:
+            del turns[tkey]
+            continue
+        entry['current'] = False
+        own = _failed_turn_attempts(attempts, tkey[0], entry)
+        if any(a.get('phase') in FAILED_TURN_RECEIVED for a in own):
+            entry.update(outcome='received', reason=next(
+                a['phase'] for a in own if a.get('phase') in FAILED_TURN_RECEIVED))
+        elif any(a.get('phase') not in FINAL_PHASES for a in own):
+            entry.update(outcome='input_pending', reason=next(
+                a['phase'] for a in own if a.get('phase') not in FINAL_PHASES))
+    counts = dict.fromkeys(FAILED_TURN_OUTCOMES, 0)
+    for entry in turns.values():
+        counts[entry['outcome']] += 1
+    unreceived = sorted((dict(entry) for entry in turns.values() if entry['outcome'] != 'received'),
+                        key=lambda entry: (-entry['last_round'], entry['session'], entry['pane_id']))
+    return dict(counts, schema='ccc-herdr-failed-turn-attribution-v2', mode='read_only',
+                input_operations=0, window_rounds=FAILED_TURN_WINDOW_ROUNDS,
+                rounds_observed=min(now, FAILED_TURN_WINDOW_ROUNDS), failed_turns=len(turns),
+                current_failed_turns=len(current), unreceived=unreceived[:32])
+
+
 def build_guard_class(base):
     class CodexGuard(base):
         def __init__(self, config):
@@ -1122,6 +1240,7 @@ def build_guard_class(base):
             import ccc_herdr_guard as transport
             config = transport.observed_config(self.guard_config['ccc_config'])
             shared_attempts = None
+            self.codex_failed_turns = {}
             for row in result['agents']:
                 if row.get('agent') != 'codex' or not row.get('process_bound'):
                     continue
@@ -1134,7 +1253,7 @@ def build_guard_class(base):
                         raise ValueError('native_thread_unbound')
                     if shared_attempts is None:
                         shared_attempts = request_attempts(state)
-                    allowed, reason, _ = native_admission(endpoint, self.process(row['pid']),
+                    allowed, reason, error_kind = native_admission(endpoint, self.process(row['pid']),
                                                         proof['turn'], proof['goal'], request_attempts=shared_attempts)
                     text = self.screens.get((row['session'], row['pane_id']), '')
                     empty, screen_reason = screen_admission(text)
@@ -1144,6 +1263,9 @@ def build_guard_class(base):
                                auto_input_enabled=bool(self.guard_config.get('armed') and enabled),
                                dialog_observed=not empty and screen_reason == 'dialog_or_queued_input',
                                codex_iec_request_respawn_available=False)
+                    failed = failed_turn_candidate(row, proof['turn'], allowed, reason, error_kind)
+                    if failed is not None:
+                        self.codex_failed_turns[row['key']] = failed
                 except (OSError, ValueError, TypeError, KeyError, ImportError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as error:
                     row.update(continuation_eligible=False, auto_input_enabled=False,
                                recovery_reason=str(error)[:160])
@@ -1549,6 +1671,13 @@ def step(guard, snapshot, state):
         for attempt in related:
             if attempt['phase'] in FINAL_PHASES:
                 continue
+            if (attempt.get('phase') == 'intent'
+                    and attempt.get('input_operations', 0) == 0
+                    and attempt.get('wire_requests', 0) == 0
+                    and 'write_started_at' not in attempt):
+                attempt.update(phase='prewrite_refused', reason='orphaned_prewrite_intent_before_io')
+                changed = True
+                continue
             if (attempt.get('route') == 'compact' and repair
                     and repair['identity'].get('turn_id') == attempt['source']['turn'].get('turn_id')
                     and phase in COMPACT_RESULTS
@@ -1822,6 +1951,13 @@ def step(guard, snapshot, state):
         snapshot['codex_control_coverage'] = fleet_control_coverage(snapshot['agents'])
     snapshot['input_operations'] = snapshot.get('input_operations', 0) + snapshot['codex_input_operations']
     snapshot['native_receipts'] = snapshot.get('native_receipts', 0) + snapshot['codex_native_receipts']
+    try:
+        snapshot['codex_failed_turn_attribution'] = failed_turn_attribution(guard, snapshot, attempts)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        # Accounting never holds the cycle, admission or any ledger write.
+        snapshot['codex_failed_turn_attribution'] = {
+            'schema': 'ccc-herdr-failed-turn-attribution-v2', 'mode': 'read_only',
+            'input_operations': 0, 'failed_turns': None, 'error': str(error)[:160]}
 
 
 """Append-only candidate helpers for the original owning Herdr guard.

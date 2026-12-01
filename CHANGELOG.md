@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+- Retire orphaned pre-I/O `intent` ledger entries (`input_operations == 0`, `wire_requests == 0`) to `prewrite_refused` across both Herdr Claude and Codex continuation loops, and mark unconfirmed attempts `native_superseded` when a newer human turn and assistant reply advance the same session, eliminating multi-day `original_input_pending` deadlocks after daemon restarts.
+- Read Herdr Claude native user receipts forward from the original submission byte offset when transcript growth exceeds the 4 MiB tail window.
+- Verify Claude Code `2.1.303+` session-titled upper composer borders (including CJK titles whose byte/character length differs from display column width) in both `cmux` and Herdr while preserving exact column-0 and bare-lower-border draft protection.
+- Accept interleaved Claude `2.1.303+` display metadata (`last-prompt`, `ai-title`, `mode`, `permission-mode`, `atis-latch`, `pr-link`, `file-history-snapshot`), `away_summary` (`※ recap: ...` with `slug` on both `Stop` and `StopFailure`), `queue-operation: remove` (`absorbed_mid_turn`), `* Cooked/Churned/Cogitated for ... · done ...` timers, `Please run /login · API Error: 403 ...` banners and `* API error · Retrying in ... · attempt N/M` active countdowns across both `cmux` and Herdr.
+- Add per-panel exponential retry backoff and `Retry-After` floor enforcement to Herdr Claude continuation (`15s`–`300s` on repeated transient/rate-limit failures; `60s`–`900s` on `401`/`403`/subscription/model rejections) and replace panel-cycle failed-turn heuristics with `(pane, session_id, turn_id)` deduplicated 5-round input-ledger attribution (`ccc-herdr-failed-turn-attribution-v2`).
+
 ## 0.3.0
 
 - Introduce a shared CCC operator skill (`SKILL.md`), inline synthetic recovery illustration (`assets/hero-demo.svg`), social preview card (`assets/social-preview.png`) and complete English, Simplified Chinese and Traditional Chinese guides.

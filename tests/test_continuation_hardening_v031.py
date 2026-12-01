@@ -1,0 +1,564 @@
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HERDR_GUARD = REPO_ROOT / "integrations" / "herdr" / "guard"
+HERDR_RUNTIME = REPO_ROOT / "integrations" / "herdr" / "runtime"
+
+watch = None
+protocol = None
+dispatch = None
+provider_evidence = None
+life = None
+herdr_guard = None
+herdr_codex = None
+prod187 = None
+
+
+def _iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(epoch))
+
+
+def _jsonl_records(lines_dicts):
+    raw = b"".join((json.dumps(d, ensure_ascii=False) + "\n").encode("utf-8") for d in lines_dicts)
+    boundary = {
+        "offset_bytes": 0,
+        "bytes_read": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "stat": [1, 1, len(raw), 1, 1],
+    }
+    return provider_evidence._records(raw, boundary)
+
+
+def _make_grid(lines, columns: int, cursor_row: int):
+    spans = tuple(
+        watch.Span(row=idx, column=0, cell_width=len(ln), style_id=0, text=ln)
+        for idx, ln in enumerate(lines)
+    )
+    return watch.Grid(
+        rows=len(lines),
+        columns=columns,
+        spans=spans,
+        styles={0: {"faint": False}},
+        cursor=watch.Cursor(row=cursor_row, column=2, visible=False),
+        lines=tuple(lines),
+        raw={},
+    )
+
+
+class ContinuationHardeningV031Tests(unittest.TestCase):
+    def setUp(self):
+        global watch, protocol, dispatch, provider_evidence, life, herdr_guard, herdr_codex, prod187
+        self._orig_path = list(sys.path)
+        self._orig_modules = dict(sys.modules)
+        for name in list(sys.modules):
+            if name.startswith(("ccc_", "claude_", "cmux_")):
+                sys.modules.pop(name, None)
+        for _p in (str(REPO_ROOT), str(HERDR_GUARD), str(HERDR_RUNTIME)):
+            if _p not in sys.path:
+                sys.path.insert(0, _p)
+        import cmux_codex_watch as _watch
+        import claude_ccc_protocol as _protocol
+        import claude_dispatch_recovery as _dispatch
+        import claude_provider_native_evidence as _provider_evidence
+        import ccc_herdr_lifecycle as _life
+        import ccc_herdr_guard as _herdr_guard
+        import ccc_herdr_codex as _herdr_codex
+        import ccc_herdr_production187 as _prod187
+        watch = _watch
+        protocol = _protocol
+        dispatch = _dispatch
+        provider_evidence = _provider_evidence
+        life = _life
+        herdr_guard = _herdr_guard
+        herdr_codex = _herdr_codex
+        prod187 = _prod187
+
+    def tearDown(self):
+        sys.path[:] = self._orig_path
+        for name in list(sys.modules):
+            if name not in self._orig_modules:
+                sys.modules.pop(name, None)
+        sys.modules.update(self._orig_modules)
+
+    def test_claude_2_1_303_composer_box_with_cjk_session_title_verified_in_cmux_and_herdr(self):
+        # CJK title: 9 CJK chars (width 18, len 9) + ASCII; total display columns must match lower bare rule.
+        title = "Antigravity Tools 账号导入与 agy-us3 出口锁定"
+        title_cols = sum(2 if "\u4e00" <= c <= "\u9fff" else 1 for c in title)
+        total_cols = 120
+        prefix_dashes = total_cols - title_cols - 3  # " " + title + " ─"
+        upper = ("─" * prefix_dashes) + f" {title} ─"
+        lower = "─" * total_cols
+        self.assertNotEqual(len(upper), len(lower))
+
+        lines = [
+            "⏺ Previous reply text",
+            upper,
+            "❯\xa0",
+            lower,
+            "  [Opus 5.5] │ tasks/demo │ ⏱ 1h",
+        ]
+        box = watch._claude_composer_box(lines)
+        self.assertEqual(box, (1, 3))
+
+        grid = _make_grid(lines, total_cols, cursor_row=2)
+        state, _ = watch._claude_composer_state(grid)
+        self.assertEqual(state, "empty")
+
+        # Pasted fake prompt or mismatched lower border width must NOT verify as empty box
+        bad_lines = [
+            "⏺ Previous reply text",
+            upper,
+            "❯\xa0",
+            "─" * (total_cols - 5),
+        ]
+        self.assertIsNone(watch._claude_composer_box(bad_lines))
+
+        # Herdr composer_state must also recognize session-titled upper borders
+        herdr_screen = "\n".join(lines)
+        self.assertEqual(life.composer_state(herdr_screen, "claude"), "empty")
+        herdr_draft_screen = "\n".join([lines[0], upper, "❯ 正在输入草稿", lower])
+        self.assertEqual(life.composer_state(herdr_draft_screen, "claude"), "draft")
+
+    def test_herdr_lifecycle_terminal_record_interleaved_display_metadata_and_away_summary_variants(self):
+        sid = str(uuid.uuid4())
+        msg_uuid = str(uuid.uuid4())
+        att1_uuid = str(uuid.uuid4())
+        att2_uuid = str(uuid.uuid4())
+        sum_uuid = str(uuid.uuid4())
+        dur_uuid = str(uuid.uuid4())
+        away_uuid = str(uuid.uuid4())
+        now = time.time() - 30.0
+
+        # Case 1: Stop with DISPLAY_METADATA interleaved between attachments & stop_hook_summary + away_summary with slug
+        rows_stop = [
+            {
+                "type": "assistant", "isSidechain": False, "sessionId": sid,
+                "uuid": msg_uuid, "parentUuid": None, "timestamp": _iso(now),
+                "version": "2.1.304", "cwd": "/tmp/demo", "userType": "external", "entrypoint": "cli",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "阶段一处理中"}]},
+            },
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid,
+                "uuid": att1_uuid, "parentUuid": msg_uuid, "timestamp": _iso(now + 0.1),
+                "attachment": {"type": "hook_success", "hookEvent": "Stop", "exitCode": 0, "toolUseID": "t1"},
+            },
+            {"type": "last-prompt", "sessionId": sid, "leafUuid": att2_uuid, "lastPrompt": "请继续"},
+            {"type": "ai-title", "sessionId": sid, "aiTitle": "测试会话标题"},
+            {"type": "mode", "sessionId": sid, "mode": "normal"},
+            {"type": "permission-mode", "sessionId": sid, "permissionMode": "bypassPermissions"},
+            {"type": "atis-latch", "sessionId": sid, "atis": ""},
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid,
+                "uuid": att2_uuid, "parentUuid": att1_uuid, "timestamp": _iso(now + 0.2),
+                "attachment": {"type": "hook_success", "hookEvent": "Stop", "exitCode": 0, "toolUseID": "t1"},
+            },
+            {
+                "type": "pr-link", "sessionId": sid, "prNumber": 63,
+                "prRepository": "owner/repo", "prUrl": "https://github.com/owner/repo/pull/63",
+                "timestamp": _iso(now + 0.25),
+            },
+            {
+                "type": "system", "subtype": "stop_hook_summary", "isSidechain": False, "sessionId": sid,
+                "uuid": sum_uuid, "parentUuid": att2_uuid, "timestamp": _iso(now + 0.3),
+                "preventedContinuation": False, "hookErrors": [], "stopReason": "", "hookAdditionalContext": [],
+                "toolUseID": "t1",
+            },
+            {
+                "type": "system", "subtype": "turn_duration", "isSidechain": False, "sessionId": sid,
+                "uuid": dur_uuid, "parentUuid": sum_uuid, "timestamp": _iso(now + 0.4),
+            },
+            {
+                "type": "system", "subtype": "away_summary", "isSidechain": False, "isMeta": False,
+                "sessionId": sid, "uuid": away_uuid, "parentUuid": dur_uuid, "timestamp": _iso(now + 5.0),
+                "content": "我们在推进升级", "version": "2.1.304", "cwd": "/tmp/demo",
+                "userType": "external", "entrypoint": "cli", "gitBranch": "main", "slug": "hidden-zooming-aurora",
+            },
+        ]
+        event_stop = {"event_name": "Stop", "session_id": sid}
+        msg, _, _, trailing = life.terminal_record(_jsonl_records(rows_stop), event_stop)
+        self.assertEqual(msg["uuid"], msg_uuid)
+        self.assertGreaterEqual(len(trailing), 8)
+
+        # Case 2: StopFailure followed by turn_duration + file-history-snapshot + away_summary (no stop_hook_summary)
+        err_uuid = str(uuid.uuid4())
+        err_dur_uuid = str(uuid.uuid4())
+        err_away_uuid = str(uuid.uuid4())
+        rows_fail = [
+            {
+                "type": "assistant", "isSidechain": False, "isApiErrorMessage": True,
+                "error": "rate_limit", "apiErrorStatus": 429, "sessionId": sid,
+                "uuid": err_uuid, "parentUuid": None, "timestamp": _iso(now),
+                "version": "2.1.303", "cwd": "/tmp/demo", "userType": "external", "entrypoint": "cli",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "API Error: 429 rate limit"}]},
+            },
+            {
+                "type": "system", "subtype": "turn_duration", "isSidechain": False, "sessionId": sid,
+                "uuid": err_dur_uuid, "parentUuid": err_uuid, "timestamp": _iso(now + 0.1),
+            },
+            {
+                "type": "file-history-snapshot", "isSnapshotUpdate": False,
+                "messageId": err_uuid, "snapshot": {"messageId": err_uuid, "trackedFileBackups": {}},
+            },
+            {
+                "type": "system", "subtype": "away_summary", "isSidechain": False, "isMeta": False,
+                "sessionId": sid, "uuid": err_away_uuid, "parentUuid": err_dur_uuid, "timestamp": _iso(now + 10.0),
+                "content": "我们在等待限流恢复", "version": "2.1.303", "cwd": "/tmp/demo",
+                "userType": "external", "entrypoint": "cli", "gitBranch": "main", "slug": "calm-river",
+            },
+        ]
+        event_fail = {"event_name": "StopFailure", "session_id": sid}
+        fmsg, _, _, _ = life.terminal_record(_jsonl_records(rows_fail), event_fail)
+        self.assertEqual(fmsg["uuid"], err_uuid)
+
+    def test_outer_cmux_stop_failure_with_recap_and_display_metadata_recognized(self):
+        # 1. Screen _claude_current_error when ※ recap sits below API Error
+        lines = [
+            "⏺ API Error: Request rejected (429) · Gateway: Upstream rate limit exceeded, please retry later",
+            "",
+            "* Churned for 10m 0s · done 7:21 AM",
+            "",
+            "※ recap: 我们在做升级，下一步是核对目标文件。",
+            "  (disable recaps in /config)",
+            "─" * 100,
+            "❯\xa0",
+            "─" * 100,
+        ]
+        grid = _make_grid(lines, 100, cursor_row=7)
+        err = watch._claude_current_error(grid, 7)
+        self.assertIsNotNone(err)
+        self.assertEqual(err["error_kind"], "claude_429")
+
+        # 1b. Screenshot 11:40 AM: "● Please run /login · API Error: 403 ..." + "* Cogitated for 12m 31s · done 11:40 AM" + recap
+        lines_403 = [
+            "● Please run /login · API Error: 403 Station: No active subscription found for this group",
+            "",
+            "* Cogitated for 12m 31s · done 11:40 AM",
+            "",
+            "※ recap: 我们在推进升级，下一步是在根目录定位文件。",
+            "  (disable recaps in /config)",
+            "─" * 100,
+            "❯\xa0",
+            "─" * 100,
+        ]
+        err_403 = watch._claude_current_error(_make_grid(lines_403, 100, cursor_row=7), 7)
+        self.assertIsNotNone(err_403)
+        self.assertIn(err_403["error_kind"], {"claude_auth", "claude_billing"})
+
+        # 1c. Screenshot active client retry countdown "* API error · Retrying in 24s · attempt 1/10" holds send in both cmux & Herdr
+        retry_screen = "\n".join([
+            "❯ 请继续",
+            "",
+            "* API error · Retrying in 24s · attempt 1/10",
+            "",
+            "─" * 100,
+            "❯\xa0",
+            "─" * 100,
+        ])
+        self.assertEqual(life.screen_guard(retry_screen), "client_working_or_reconnecting")
+        self.assertEqual(watch._claude_native_activity(retry_screen.splitlines(), 5), "retry")
+
+        # 2. claude_provider_native_evidence.read_evidence with trailing turn_duration + away_summary + display metadata
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            proj_dir = base / "projects" / "demo"
+            proj_dir.mkdir(parents=True)
+            sid = str(uuid.uuid4())
+            tpath = proj_dir / f"{sid}.jsonl"
+            hook_path = base / "claude-events.jsonl"
+            now = time.time() - 20.0
+            err_text = "API Error: Request rejected (429) · Upstream rate limit exceeded"
+            err_uuid = str(uuid.uuid4())
+            dur_uuid = str(uuid.uuid4())
+            away_uuid = str(uuid.uuid4())
+            native_rows = [
+                {
+                    "type": "assistant", "isSidechain": False, "isApiErrorMessage": True,
+                    "error": "rate_limit", "apiErrorStatus": 429, "sessionId": sid,
+                    "uuid": err_uuid, "parentUuid": None, "timestamp": _iso(now),
+                    "version": "2.1.303", "cwd": "/tmp", "userType": "external", "entrypoint": "cli",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": err_text}]},
+                },
+                {
+                    "type": "system", "subtype": "turn_duration", "isSidechain": False, "isMeta": False,
+                    "sessionId": sid, "uuid": dur_uuid, "parentUuid": err_uuid, "timestamp": _iso(now + 0.05),
+                    "durationMs": 1200, "messageCount": 4, "version": "2.1.303", "cwd": "/tmp",
+                    "userType": "external", "entrypoint": "cli", "gitBranch": "main", "slug": "demo-slug",
+                },
+                {
+                    "type": "file-history-snapshot", "isSnapshotUpdate": False,
+                    "messageId": err_uuid, "snapshot": {},
+                },
+                {
+                    "type": "system", "subtype": "away_summary", "isSidechain": False, "isMeta": False,
+                    "sessionId": sid, "uuid": away_uuid, "parentUuid": dur_uuid, "timestamp": _iso(now + 8.0),
+                    "content": "recap summary", "version": "2.1.303", "cwd": "/tmp",
+                    "userType": "external", "entrypoint": "cli", "gitBranch": "main", "slug": "demo-slug",
+                },
+                {"type": "mode", "sessionId": sid, "mode": "normal"},
+            ]
+            tpath.write_text("".join(json.dumps(r) + "\n" for r in native_rows), encoding="utf-8")
+            os.chmod(tpath, 0o600)
+
+            cls = protocol.classify_stop_failure("rate_limit", err_text)
+            source_event = {
+                "version": 1, "event_id": "evt-429", "created_at": now + 0.1,
+                "event_name": "StopFailure", "session_id": sid,
+                "transcript_id": dispatch.digest(str(tpath)),
+                "surface_id": "SURFACE-1", "workspace_id": "WS-1",
+                "agent_pid": 4321, "process_generation": "4321:100",
+                "completed": False, "message_hash": dispatch.digest(err_text),
+                **cls,
+            }
+            hook_path.write_text(json.dumps(source_event) + "\n", encoding="utf-8")
+            os.chmod(hook_path, 0o600)
+            binding = {
+                "surface_id": "SURFACE-1", "workspace_id": "WS-1", "session_id": sid,
+                "agent_pid": 4321, "process_generation": "4321:100",
+                "started_epoch": now - 100.0, "turn_started_at": now - 10.0,
+            }
+            failure = {**cls, "screen_fingerprint": "fp1"}
+            with mock.patch.object(dispatch, "PROJECTS_DIR", base / "projects"):
+                proof = provider_evidence.read_evidence(
+                    source_event=source_event, hook_journal_path=hook_path,
+                    binding=binding, failure=failure,
+                )
+            self.assertEqual(proof["native_error_uuid"], err_uuid)
+            self.assertEqual(proof["error_kind"], "claude_429")
+
+    def test_claude_queue_operation_remove_absorbed_mid_turn_and_paired_queued_command(self):
+        sid = str(uuid.uuid4())
+        payload = "[DELTA:TASK-1 FROM:peer MODE:pipeline] update"
+        rows = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": payload},
+            {
+                "type": "attachment", "sessionId": sid, "isSidechain": False,
+                "attachment": {"type": "queued_command", "prompt": payload},
+            },
+            {
+                "type": "queue-operation", "operation": "remove", "sessionId": sid,
+                "content": payload, "reason": "absorbed_mid_turn",
+            },
+        ])
+        provider_evidence._unresolved_queue(rows, sid)
+
+        # Unresolved enqueue without remove or user consumption MUST still fail closed
+        unresolved = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": "still-queued"},
+        ])
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(unresolved, sid)
+
+    def test_herdr_claude_orphaned_prewrite_intent_and_superseded_turn_unblock_pane(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            state = base / "state"
+            state.mkdir()
+            tpath = base / "transcript.jsonl"
+            sid = str(uuid.uuid4())
+            now = time.time()
+
+            # Write initial transcript + later human turn (> 4 MiB test + supersede test)
+            initial_line = json.dumps({
+                "type": "assistant", "isSidechain": False, "sessionId": sid,
+                "uuid": str(uuid.uuid4()), "timestamp": _iso(now - 100),
+                "message": {"role": "assistant", "content": "initial"},
+            }) + "\n"
+            tpath.write_text(initial_line, encoding="utf-8")
+            os.chmod(tpath, 0o600)
+            st0 = dispatch.fingerprint(tpath)
+
+            ledger_path = state / "herdr-input-ledger.json"
+            pane_key = "/tmp/herdr.sock#w1:p1"
+            binding = {"pid": 42918, "birth": [1000, 0], "server": "srv1", "terminal_id": "t1", "pane_id": "w1:p1", "socket": "/tmp/herdr.sock"}
+            ledger = {
+                "schema": "herdr-input-ledger-v174",
+                "attempts": {
+                    "orphan-intent": {
+                        "key": pane_key, "phase": "intent", "intent_id": "id-orphan",
+                        "attempted_at": now - 3600, "binding": binding,
+                        "session_id": sid, "source_event_id": "ev-old",
+                        "message": "继续", "input_operations": 0, "wire_requests": 0,
+                        "native_proof": {"native_boundary": {"path": str(tpath), "stat": st0}},
+                    },
+                    "stale-submitted": {
+                        "key": pane_key, "phase": "write_unknown", "intent_id": "id-stale",
+                        "attempted_at": now - 600, "binding": binding,
+                        "session_id": sid, "source_event_id": "ev-stale",
+                        "message": "继续", "input_operations": 1, "wire_requests": 1,
+                        "write_started_at": now - 600,
+                        "native_proof": {"native_boundary": {"path": str(tpath), "stat": st0}},
+                    },
+                },
+            }
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+
+            # Append a newer human prompt + assistant reply after st0[2] and after attempted_at + 5s
+            later_lines = [
+                json.dumps({
+                    "type": "user", "isSidechain": False, "sessionId": sid,
+                    "uuid": str(uuid.uuid4()), "timestamp": _iso(now - 300),
+                    "message": {"role": "user", "content": "人工手动继续处理"},
+                }) + "\n",
+                json.dumps({
+                    "type": "assistant", "isSidechain": False, "sessionId": sid,
+                    "uuid": str(uuid.uuid4()), "timestamp": _iso(now - 200),
+                    "message": {"role": "assistant", "content": "好的，正在处理"},
+                }) + "\n",
+            ]
+            with tpath.open("a", encoding="utf-8") as f:
+                f.writelines(later_lines)
+
+            ccc_cfg = base / "config.json"
+            ccc_cfg.write_text(json.dumps({"mode": "armed", "send_interval_sec": 1, "claude_message": "继续"}), encoding="utf-8")
+
+            fake_guard = mock.Mock()
+            fake_guard.config = {"endpoints": [{"session": "ccc", "socket": "/tmp/herdr.sock", "discovered_read_only": False}]}
+            fake_guard.guard_config = {"armed": False, "ccc_config": str(ccc_cfg)}
+
+            snapshot = {
+                "agents": [{
+                    "agent": "claude", "process_bound": True, "session": "ccc",
+                    "key": pane_key, "pane_id": "w1:p1", "terminal_id": "t1",
+                    "server": "srv1", "pid": 42918, "birth": [1000, 0],
+                    "native_session_id": sid, "native_event_id": "ev-current",
+                    "continuation_eligible": True, "recovery_reason": "native_incomplete_turn",
+                }],
+            }
+            herdr_guard.step(fake_guard, snapshot, state)
+            saved = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["attempts"]["orphan-intent"]["phase"], "prewrite_refused")
+            self.assertEqual(saved["attempts"]["stale-submitted"]["phase"], "native_superseded")
+            self.assertEqual(snapshot["agents"][0]["submit_phase"], "none")
+            self.assertNotEqual(snapshot["agents"][0]["recovery_reason"], "original_input_pending")
+
+    def test_herdr_claude_receipt_reads_forward_across_large_transcript_growth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = Path(tmp).resolve() / "big.jsonl"
+            sid = str(uuid.uuid4())
+            now = time.time()
+            first = json.dumps({"type": "assistant", "isSidechain": False, "sessionId": sid, "message": {"role": "assistant", "content": "x"}}) + "\n"
+            tpath.write_text(first, encoding="utf-8")
+            os.chmod(tpath, 0o600)
+            st0 = dispatch.fingerprint(tpath)
+
+            # Immediately after st0[2], our watchdog message arrives, followed by 4.3 MiB of tool output
+            watchdog_row = json.dumps({
+                "type": "user", "isSidechain": False, "sessionId": sid,
+                "uuid": "u-receipt-1", "timestamp": _iso(now),
+                "message": {"role": "user", "content": "继续任务"},
+            }) + "\n"
+            big_filler = json.dumps({
+                "type": "assistant", "isSidechain": False, "sessionId": sid,
+                "uuid": "a-big", "timestamp": _iso(now + 1),
+                "message": {"role": "assistant", "content": "A" * (4_300_000)},
+            }) + "\n"
+            with tpath.open("a", encoding="utf-8") as f:
+                f.write(watchdog_row)
+                f.write(big_filler)
+
+            intent = {
+                "session_id": sid,
+                "message": "继续任务",
+                "native_proof": {"native_boundary": {"path": str(tpath), "stat": st0}},
+            }
+            rec = herdr_guard.receipt(intent)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["native_uuid"], "u-receipt-1")
+
+    def test_herdr_claude_exponential_backoff_and_403_subscription_classification(self):
+        # 1. Screenshot 11:40 AM exact pattern
+        cls = protocol.classify_stop_failure(
+            "authentication_failed",
+            "Please run /login · API Error: 403 Station: No active subscription found for this group",
+        )
+        self.assertIn(cls["error_kind"], {"claude_auth", "claude_billing"})
+
+        # 2. Backoff calculation on consecutive Herdr Claude failures
+        now = 10_000.0
+        # First transient 503 failure -> immediate (<= send_interval_sec)
+        delay0 = herdr_guard.claude_retry_backoff_seconds([], error_kind="claude_503", error_message="", base_interval=1.0)
+        self.assertEqual(delay0, 1.0)
+
+        # Consecutive unrecovered attempts on same error kind escalate exponentially
+        prior_one = [{"phase": "native_received", "attempted_at": now - 5, "error_kind": "claude_429"}]
+        delay1 = herdr_guard.claude_retry_backoff_seconds(prior_one, error_kind="claude_429", error_message="", base_interval=1.0)
+        self.assertGreaterEqual(delay1, 15.0)
+
+        prior_three = [
+            {"phase": "native_received", "attempted_at": now - 50, "error_kind": "claude_429"},
+            {"phase": "native_received", "attempted_at": now - 30, "error_kind": "claude_429"},
+            {"phase": "native_received", "attempted_at": now - 5, "error_kind": "claude_429"},
+        ]
+        delay3 = herdr_guard.claude_retry_backoff_seconds(prior_three, error_kind="claude_429", error_message="", base_interval=1.0)
+        self.assertGreaterEqual(delay3, 60.0)
+
+        # 403 auth / subscription error starts at >= 60s backoff even on first or repeated failure so it never spams 9x in 2m
+        delay_auth = herdr_guard.claude_retry_backoff_seconds(
+            [{"phase": "native_received", "attempted_at": now - 5, "error_kind": "claude_auth"}],
+            error_kind="claude_auth",
+            error_message="API Error: 403 No active subscription found for this group",
+            base_interval=1.0,
+        )
+        self.assertGreaterEqual(delay_auth, 60.0)
+
+        # Explicit Retry-After in error message is respected
+        delay_ra = herdr_guard.claude_retry_backoff_seconds(
+            [], error_kind="claude_429", error_message="API Error: 429 Retry-After: 95", base_interval=1.0,
+        )
+        self.assertGreaterEqual(delay_ra, 95.0)
+
+    def test_codex_orphaned_prewrite_intent_and_v2_failed_turn_attribution(self):
+        from types import SimpleNamespace
+        import collections
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve()
+            ledger_path = state / "herdr-codex-input-ledger.json"
+            ledger_path.write_text(json.dumps({
+                "schema": "herdr-codex-input-ledger-v176",
+                "attempts": {
+                    "orphan-codex": {
+                        "key": "sock#w1:p4", "phase": "intent", "intent_id": "cid-1",
+                        "attempted_at": time.time() - 120,
+                        "input_operations": 0, "wire_requests": 0,
+                        "binding": {"pid": 999, "birth": [1, 0], "server": "s1", "terminal_id": "t4"},
+                        "source": {"turn": {"session_id": "sid-p4", "turn_id": "tid-p4"}},
+                    }
+                },
+            }), encoding="utf-8")
+            guard = SimpleNamespace(
+                guard_config={"armed": False},
+                config={"endpoints": [{"session": "ccc", "socket": "sock", "discovered_read_only": False,
+                                       "cmux_workspace_id": "WS-1", "cmux_surface_id": "SF-1"}]},
+                codex_sources={},
+                codex_failed_turns={},
+            )
+            snapshot = {
+                "agents": [{
+                    "agent": "codex", "key": "sock#w1:p4", "session": "ccc", "pane_id": "w1:p4",
+                    "process_bound": True, "auto_input_enabled": True,
+                    "pid": 999, "birth": [1, 0], "server": "s1", "terminal_id": "t4",
+                    "recovery_reason": "native_failed_turn_unverified",
+                    "native_error_type": None, "continuation_eligible": False,
+                }],
+            }
+            herdr_codex.step(guard, snapshot, state)
+            saved = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["attempts"]["orphan-codex"]["phase"], "prewrite_refused")
+            self.assertEqual(snapshot["agents"][0]["submit_phase"], "none")
+            summary = prod187.summarize_failed_turn_attribution(snapshot, collections.deque(maxlen=5), 1.2)
+            self.assertEqual(summary["schema"], "ccc-herdr-failed-turn-attribution-v2")
+            self.assertEqual(summary["failed_turns"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

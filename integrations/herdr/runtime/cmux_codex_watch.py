@@ -1945,7 +1945,11 @@ CLAUDE_ACTIVE_SPINNER_RE = re.compile(
 )
 CLAUDE_ACTIVE_TOOL_RE = re.compile(r"^\s*◐\s+\S.*(?:…|\.\.\.)\s*(?:\([^)]*\))?\s*$", re.IGNORECASE)
 CLAUDE_PROGRESS_RE = re.compile(r"^\s*▸\s*\(\s*\d+\s*/\s*\d+\s*\)", re.IGNORECASE)
-CLAUDE_COMPLETED_RE = re.compile(r"^\s*✻\s+.+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b", re.IGNORECASE)
+CLAUDE_COMPLETED_RE = re.compile(
+    r"^\s*(?:[✻✶✽✢✳]\s+.+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b"
+    r"|\*\s+[A-Z][a-z]+\s+for\s+\d+(?:\.\d+)?\s*[hms]\b)",
+    re.IGNORECASE,
+)
 CLAUDE_QUESTION_RE = re.compile(
     r"(?:do you want to|would you like to|permission required|press enter to confirm)",
     re.IGNORECASE,
@@ -1983,7 +1987,7 @@ CLAUDE_COMPACTION_PROGRESS_RE = re.compile(
 # prefix).  Unanchored "Retrying in 5s" / "attempt 10/10" in recap prose is
 # not a send trigger.
 CLAUDE_LIVE_BANNER_RE = re.compile(
-    r"^\s*(?:[⏺✻※✶●◐◑✘✗xX✖]\s+).*(?:"
+    r"^\s*(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+).*(?:"
     r"retrying in\s+\d|"
     r"attempt\s+\d+\s*/\s*\d+|"
     r"no available accounts|"
@@ -1992,12 +1996,12 @@ CLAUDE_LIVE_BANNER_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 CLAUDE_CLIENT_RETRY_RE = re.compile(
-    r"\s*(?:[⏺✻※✶✳✢✽●◐◑]\s+)?(?:API error\b|[45]\d{2}\b)[^\r\n]*?"
+    r"\s*(?:[⏺✻※✶✳✢✽*●◐◑]\s+)?(?:API error\b|[45]\d{2}\b)[^\r\n]*?"
     r"\bRetrying in\s+\d+(?:\.\d+)?\s*(?:seconds?|s)"
     r"\s*(?:·|…|\.\.\.)\s*\(?attempt\s+[1-9]\d*/[1-9]\d*\)?\s*", re.IGNORECASE,
 )
 CLAUDE_NATIVE_WAIT_RE = re.compile(
-    r"\s*[✻※✶✳✢✽●◐◑]\s+(?:"
+    r"\s*[✻※✶✳✢✽*●◐◑]\s+(?:"
     r"Waiting for API response(?:…|\.\.\.)?"
     r"(?:\s*·\s*will retry in\s+(?:\d+(?:\.\d+)?\s*"
     r"(?:hours?|minutes?|seconds?|h|m|s)\s*)+)?"
@@ -2009,8 +2013,8 @@ CLAUDE_NATIVE_WAIT_RE = re.compile(
 # sentence that *mentions* an API Error is not a send trigger.  Optional
 # spinner/bullet prefix covers the rows Claude actually draws.
 CLAUDE_LIVE_API_LINE_RE = re.compile(
-    r"^\s*(?:[⏺✻※✶●◐◑✘✗xX✖]\s+)?(?:"
-    r"api error\s*[:（(]|"
+    r"^\s*(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+)?(?:"
+    r"(?:please run /login\s*·\s*)?api error\s*[:（(]|"
     r"connection lost|"
     r"stream disconnected before completion"
     r")",
@@ -2134,7 +2138,11 @@ def _claude_faint(grid: Grid, span: Span) -> bool:
 
 
 CLAUDE_COMPOSER_BORDER_RE = re.compile(r"─{8,}")
-CLAUDE_COMPOSER_LABELED_BORDER_RE = re.compile(r"─{8,} ultracode ─")
+CLAUDE_COMPOSER_LABELED_BORDER_RE = re.compile(r"─{8,} [^\r\n❯\x00-\x1f]{1,160} ─{1,4}")
+
+
+def _claude_display_cols(value: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in value)
 
 
 def _claude_composer_box(lines: Sequence[str]) -> tuple[int, int] | None:
@@ -2142,12 +2150,10 @@ def _claude_composer_box(lines: Sequence[str]) -> tuple[int, int] | None:
 
     The structural start is a column-0 ``────`` border directly above a
     column-0 ``❯``; the end is the first later matching bare rule. Claude
-    2.1.303 can put the exact ``ultracode`` label in the upper rule; its
-    lower rule must still be bare and have the same width. Only the live box draws
-    borders, and draft rows carry a two-column gutter, so a pasted ``❯``, rule
-    or footer text can never move either boundary. Every row between the
-    borders is draft. A missing closing border (cropped viewport) or a
-    column-0 ``❯`` below it means no live box is proven.
+    2.1.303+ can put ``ultracode`` or the session title (including CJK) in the
+    upper rule; its lower rule must still be bare and have the same display column
+    width. Only the live box draws borders, and draft rows carry a two-column
+    gutter, so a pasted ``❯``, rule or footer text can never move either boundary.
     """
 
     for top in range(len(lines) - 2, -1, -1):
@@ -2157,7 +2163,7 @@ def _claude_composer_box(lines: Sequence[str]) -> tuple[int, int] | None:
         if CLAUDE_COMPOSER_BORDER_RE.fullmatch(border):
             lower = border
         elif CLAUDE_COMPOSER_LABELED_BORDER_RE.fullmatch(border):
-            lower = "─" * len(border)
+            lower = "─" * _claude_display_cols(border)
         else:
             continue
         bottom = next((row for row in range(top + 2, len(lines))
@@ -2319,7 +2325,9 @@ def _claude_error_type(text: str) -> str | None:
     return "claude_api"
 
 
-CLAUDE_RULE_RE = re.compile(r"^[─━═\-│┌┐└┘├┤┬┴┼\s]{8,}$")
+CLAUDE_RULE_RE = re.compile(
+    r"^(?:[─━═\-│┌┐└┘├┤┬┴┼\s]{8,}|[─━═\-]{8,}\s+[^\r\n❯\x00-\x1f]{1,160}\s+[─━═\-]{1,8})$"
+)
 CLAUDE_CHOICE_RE = re.compile(r"待你选一条才能继续|待你选一条")
 CLAUDE_NUDGE_WRAP_RE = re.compile(
     r"^(?:。)?如果任务没有中断就请继续",
@@ -2589,7 +2597,7 @@ def _claude_live_error_type(
 
 _CLAUDE_ERROR_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _CLAUDE_CURRENT_ERROR_START_RE = re.compile(
-    r"^(?:[⏺✻※✶●◐◑✘✗xX✖]\s+)?(?:API\s*Error\b|Connection lost\b|"
+    r"^(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+)?(?:(?:Please run /login\s*·\s*)?API\s*Error\b|Connection lost\b|"
     r"Stream disconnected before completion\b|There's an issue with the selected model\b)",
     re.IGNORECASE,
 )
@@ -2604,6 +2612,13 @@ def _claude_current_error(grid: Grid, prompt_row: int) -> dict[str, Any] | None:
     """
     lines = [_CLAUDE_ERROR_ANSI_RE.sub("", line)
              for line in grid.lines[:_claude_reply_end(grid.lines, prompt_row)]]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and lines[-1].rstrip().endswith("(disable recaps in /config)"):
+        for r_idx in range(len(lines) - 1, -1, -1):
+            if lines[r_idx].strip().startswith("※ recap:"):
+                lines = lines[:r_idx]
+                break
     code_rows: set[int] = set()
     fence = None
     for row, line in enumerate(lines):

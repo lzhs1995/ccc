@@ -168,7 +168,8 @@ def classify_stop_failure(error: Any, error_details: Any = "") -> dict[str, Any]
     if re.search(
         r"insufficient.{0,32}(?:credit|balance|quota)|credit balance.{0,32}(?:low|exhaust|insufficient)|"
         r"(?:billing|payment)[_ ](?:error|required)|account[_ ]on[_ ]hold|"
-        r"余额不足|余额已耗尽|预扣费.{0,16}(?:失败|拒绝|不足)|欠费|额度不足", folded,
+        r"no active subscription|subscription.{0,24}(?:expired|inactive|not found|required)|"
+        r"余额不足|余额已耗尽|预扣费.{0,16}(?:失败|拒绝|不足)|欠费|额度不足|无有效订阅|订阅已过期", folded,
     ) or "402" in codes or enum in {"billing_error", "account_on_hold"}:
         kind, reason = "claude_billing", "billing_rejected"
     elif enum in {"authentication_failed", "oauth_org_not_allowed", "cloud_credential_error"}:
@@ -177,7 +178,7 @@ def classify_stop_failure(error: Any, error_details: Any = "") -> dict[str, Any]
         kind, reason = "claude_model_unavailable", "model_unavailable"
     elif re.search(
         r"authentication[_ ](?:failed|error)|oauth_org_not_allowed|cloud_credential_error|"
-        r"invalid[_ ](?:api[_ ]?)?key|(?:api[_ ]?key|credentials?).{0,32}(?:expired|revoked|invalid)|"
+        r"please run /login|invalid[_ ](?:api[_ ]?)?key|(?:api[_ ]?key|credentials?).{0,32}(?:expired|revoked|invalid)|"
         r"permission[_ ]error|unauthorized|forbidden|所属分组.{0,12}(?:已删除|不存在|禁用)|"
         r"无效.{0,8}(?:密钥|令牌)|(?:密钥|令牌).{0,8}(?:失效|过期|禁用)|无权访问|认证失败", folded,
     ) or codes.intersection({"401", "403"}):

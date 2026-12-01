@@ -417,8 +417,7 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
             # never triggers catch-up inputs or skips fresh admission checks.
             elapsed = max(0.0, time.monotonic() - cycle_started)
             next_poll = max(0.25, 5.0 - elapsed)
-            attribution = summarize_failed_turn_attribution(
-                snapshot.get('agents', []), attribution_window, elapsed)
+            attribution = summarize_failed_turn_attribution(snapshot, attribution_window, elapsed)
             snapshot['failed_turn_attribution'] = attribution
             snapshot['cycle_metrics'] = {'elapsed_seconds': elapsed,
                 'target_interval_seconds': 5.0, 'next_poll_in_seconds': next_poll,
@@ -432,51 +431,18 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
             time.sleep(next_poll)
 
 
-def summarize_failed_turn_attribution(rows, window, elapsed):
-    """Account for enrolled failed turns across a rolling 5-cycle window."""
-    counts = {'eligible_failed_turns': 0, 'received': 0, 'backing_off': 0,
-              'draft_blocked': 0, 'identity_unknown': 0, 'other_blocked': 0}
-    for row in rows if isinstance(rows, list) else ():
-        if not isinstance(row, dict) or row.get('discovered_read_only') is True:
-            continue
-        cov = row.get('control_coverage') or {}
-        if cov.get('input_enrolled') is not True and row.get('auto_input_enabled') is not True:
-            continue
-        reason = str(row.get('recovery_reason') or cov.get('reason') or '')
-        submit_phase = str(row.get('submit_phase') or '')
-        has_failed_episode = (
-            row.get('continuation_eligible') is True
-            or row.get('native_turn_kind') in {'error', 'turn_aborted', 'goal_blocked'}
-            or submit_phase in {'native_received', 'native_goal_resumed', 'submitted', 'intent'}
-            or any(tok in reason for tok in (
-                'backoff', 'retry_after', 'provider_retry', 'cooldown',
-                'user_draft_preserved', 'composer_not_verified_empty', 'dialog_or_queued_input',
-                'sgr_input_fragment_preserved', 'unbound', 'unverified', 'selection_unavailable'))
-        )
-        if not has_failed_episode:
-            continue
-        counts['eligible_failed_turns'] += 1
-        if submit_phase in {'native_received', 'native_goal_resumed'}:
-            counts['received'] += 1
-        elif any(tok in reason for tok in ('backoff', 'retry_after', 'provider_retry', 'cooldown', 'reconnecting')):
-            counts['backing_off'] += 1
-        elif any(tok in reason for tok in ('user_draft_preserved', 'composer_not_verified_empty',
-                                           'dialog_or_queued_input', 'sgr_input_fragment_preserved')):
-            counts['draft_blocked'] += 1
-        elif (not cov.get('current_reader_bound', True)
-              or not cov.get('current_selection_verified', True)
-              or any(tok in reason for tok in ('unbound', 'unverified', 'selection', 'identity'))):
-            counts['identity_unknown'] += 1
-        else:
-            counts['other_blocked'] += 1
-    window.append({'elapsed': round(float(elapsed), 4), 'counts': counts})
-    totals = {k: sum(item['counts'][k] for item in window) for k in counts}
-    return {
-        'window_cycles': len(window),
-        'recent_five_elapsed_seconds': [item['elapsed'] for item in window],
-        'current_cycle': counts,
-        'five_cycle_totals': totals,
-    }
+def summarize_failed_turn_attribution(snapshot, window, elapsed):
+    """Publish codex.step's per-turn five-round denominator with cycle latency.
+
+    Turn counts come from native admission and the original input ledger,
+    once per distinct failed turn. A held cycle keeps only its latency sample.
+    """
+    window.append(round(float(elapsed), 4))
+    turns = snapshot.pop('codex_failed_turn_attribution', None)
+    if not isinstance(turns, dict):
+        turns = {'schema': 'ccc-herdr-failed-turn-attribution-v2', 'mode': 'read_only',
+                 'input_operations': 0, 'failed_turns': None, 'error': 'codex_step_not_completed'}
+    return dict(turns, recent_five_elapsed_seconds=list(window))
 
 
 def main():

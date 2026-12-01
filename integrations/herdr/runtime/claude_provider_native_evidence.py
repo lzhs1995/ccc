@@ -84,10 +84,18 @@ def _diagnostic(failure):
         raise ValueError("not a classified provider diagnostic")
 
 
+_STOP_FAILURE_DISPLAY_TYPES = frozenset({
+    "last-prompt", "ai-title", "mode", "permission-mode",
+    "atis-latch", "pr-link", "file-history-snapshot",
+})
+
+
 def _unresolved_queue(rows, session):
     # An enqueue/dequeue banner alone is not a native receipt. Only a later
-    # exact mainline user record can consume one known queued payload.
+    # exact mainline user record or an explicit native queue remove/absorption
+    # can resolve one known queued payload.
     pending = []
+    last_enqueued_source = None  # ("attachment" | "queue", payload)
     for row, _, _ in rows:
         attachment = row.get("attachment")
         queued = (isinstance(attachment, Mapping)
@@ -98,12 +106,35 @@ def _unresolved_queue(rows, session):
                 raise ValueError("queue identity unknown or changed")
             if queued:
                 payload = attachment.get("prompt")
-                pending.append(payload if isinstance(payload, str) and payload else None)
+                norm = payload if isinstance(payload, str) and payload else None
+                if norm is not None and last_enqueued_source == ("queue", norm) and pending and pending[-1] == norm:
+                    last_enqueued_source = None
+                else:
+                    pending.append(norm)
+                    last_enqueued_source = ("attachment", norm)
             else:
                 action = row.get("operation")
                 if action == "enqueue":
                     payload = row.get("content")
-                    pending.append(payload if isinstance(payload, str) and payload else None)
+                    norm = payload if isinstance(payload, str) and payload else None
+                    if norm is not None and last_enqueued_source == ("attachment", norm) and pending and pending[-1] == norm:
+                        last_enqueued_source = None
+                    else:
+                        pending.append(norm)
+                        last_enqueued_source = ("queue", norm)
+                elif action == "clear":
+                    pending.clear()
+                    last_enqueued_source = None
+                elif action in ("remove", "pop", "cancel"):
+                    payload = row.get("content")
+                    norm = payload if isinstance(payload, str) and payload else None
+                    last_enqueued_source = None
+                    if norm is not None and norm in pending:
+                        pending.remove(norm)
+                    elif pending:
+                        pending.pop(0)
+                    elif row.get("reason") not in ("absorbed_mid_turn", "cancelled", "cleared", "user_cancelled"):
+                        raise ValueError("queue consumption predates bounded evidence")
                 elif action != "dequeue":
                     raise ValueError("unknown queue operation")
                 # A dequeue without the exact native user receipt proves no input.
@@ -125,6 +156,7 @@ def _unresolved_queue(rows, session):
             text = dispatch._text(row)
             if pending and text is not None and pending[0] == text:
                 pending.pop(0)
+                last_enqueued_source = None
     if pending:
         raise ValueError("unresolved queued input")
 
@@ -191,14 +223,35 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
     native = _records(native_raw, native_boundary)
     if not native:
         raise ValueError("empty native tail")
-    # Claude 2.1.170 writes a parent-bound turn_duration directly after an API
-    # error (verified in the frozen 7063 sample). It contains no input. No other
-    # trailing record, including progress/file-history, is silently admitted.
+    # Claude 2.1.170+ writes a parent-bound turn_duration directly after an API
+    # error, and Claude 2.1.303+ may also append non-input display metadata
+    # (mode/permission-mode/atis-latch/file-history-snapshot/etc.) and an idle
+    # away_summary recap. Validate every trailing record strictly.
     trailing = None
+    away = None
+    display_count = 0
     error_index = len(native) - 1
-    if native[-1][0].get("type") == "system" and native[-1][0].get("subtype") == "turn_duration":
-        trailing = native[-1][0]
-        error_index -= 1
+    while error_index >= 0:
+        cand = native[error_index][0]
+        ctype = cand.get("type")
+        csub = cand.get("subtype")
+        if ctype in _STOP_FAILURE_DISPLAY_TYPES:
+            display_count += 1
+            if display_count > 24:
+                raise ValueError("unverified trailing turn bookkeeping")
+            if ctype != "file-history-snapshot" and cand.get("sessionId") != identity["session_id"]:
+                raise ValueError("unverified trailing turn bookkeeping")
+            error_index -= 1
+            continue
+        if ctype == "system" and csub == "away_summary" and away is None and trailing is None:
+            away = cand
+            error_index -= 1
+            continue
+        if ctype == "system" and csub == "turn_duration" and trailing is None:
+            trailing = cand
+            error_index -= 1
+            continue
+        break
     if error_index < 0:
         raise ValueError("missing native API error")
     error, offset, row_sha = native[error_index]
@@ -226,7 +279,20 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
                 or not isinstance(trailing.get("uuid"), str) or not trailing["uuid"]
                 or type(trailing.get("durationMs")) is not int or trailing["durationMs"] < 0
                 or type(trailing.get("messageCount")) is not int or trailing["messageCount"] < 0
-                or not native_stamp <= _epoch(trailing.get("timestamp")) <= stamp):
+                or not native_stamp <= _epoch(trailing.get("timestamp")) <= stamp + 2):
+            raise ValueError("unverified trailing turn bookkeeping")
+    if away is not None:
+        away_allowed = {"parentUuid", "isSidechain", "type", "subtype", "content", "timestamp",
+                        "uuid", "isMeta", "userType", "entrypoint", "cwd", "sessionId", "session_id",
+                        "version", "gitBranch", "slug"}
+        expected_parent = trailing["uuid"] if trailing is not None else error["uuid"]
+        if (set(away) - away_allowed or away.get("parentUuid") != expected_parent
+                or away.get("sessionId") != identity["session_id"]
+                or away.get("session_id", identity["session_id"]) != identity["session_id"]
+                or away.get("isSidechain") is not False or away.get("isMeta") is not False
+                or not isinstance(away.get("uuid"), str) or not away["uuid"]
+                or not isinstance(away.get("content"), str) or not 0 < len(away["content"]) <= 32768
+                or _epoch(away.get("timestamp")) < native_stamp):
             raise ValueError("unverified trailing turn bookkeeping")
     content = message.get("content")
     if not (isinstance(content, str) or (
