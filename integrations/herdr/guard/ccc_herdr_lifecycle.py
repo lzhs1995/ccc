@@ -1226,9 +1226,16 @@ def native_observation(row, process, *, allow_cache=False):
     if bool(event.get('completed')) != completed:
         raise ValueError('Original completion result and actual native reply disagree')
     result['native_completion_reported'] = completed
-    result['continuation_eligible'] = not completed and not protocol_hold and not event.get('stop_hook_active')
-    result['recovery_reason'] = ('completed' if completed else 'collaboration_protocol_held'
-        if protocol_hold else 'stop_hook_active' if event.get('stop_hook_active') else 'incomplete_native_turn')
+    user_action_hold = bool(failed and _CLAUDE_USER_ACTION_REQUIRED_RE.search(text))
+    result['continuation_eligible'] = (
+        not completed and not protocol_hold and not event.get('stop_hook_active') and not user_action_hold
+    )
+    result['recovery_reason'] = (
+        'completed' if completed else 'collaboration_protocol_held' if protocol_hold
+        else 'stop_hook_active' if event.get('stop_hook_active')
+        else 'claude_safeguards_or_context_limit_held' if user_action_hold
+        else 'incomplete_native_turn'
+    )
     proof = {'schema': 'herdr-original-native-terminal-v174', 'event': row['latest'],
              'native_boundary': boundary, 'native_message_uuid': message['uuid'],
              'native_record_offset': offset, 'native_record_sha256': record_sha,
@@ -1271,6 +1278,14 @@ def composer_state(text, kind):
     return 'empty'
 
 
+_CLAUDE_USER_ACTION_REQUIRED_RE = re.compile(
+    r"safeguards flagged this message|double press esc to edit your last message|"
+    r"claude code can't respond to this message|prompt (?:is )?too long|"
+    r"context (?:length|window).{0,24}exceed",
+    re.I,
+)
+
+
 def screen_guard(text):
     """Current bottom-of-reply guards; historical banners do not authorize input."""
     import re
@@ -1279,6 +1294,8 @@ def screen_guard(text):
     footer = '\n'.join(lines[max(0, prompts[-1] - 16):]) if prompts else '\n'.join(lines[-25:])
     if re.search(r'Interrupted\s*·|What should Claude do instead', footer):
         return 'user_interrupted'
+    if _CLAUDE_USER_ACTION_REQUIRED_RE.search(footer):
+        return 'claude_safeguards_or_context_limit_held'
     if re.search(r'Esc to cancel|Do you trust|Permission required|Enter to confirm|Select.{0,25}model', footer, re.I):
         return 'dialog'
     if re.search(

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.4
+
+- Detect Codex processes holding multiple concurrent primary CLI thread locks (`source == "cli"`) without a selector, reporting `multiple_primary_cli_threads_open_without_selector` (`phase: "multi_primary_held"`, `attention_required: false`) while preserving fail-closed input safety.
+- Cap cold compaction catch-up budgets (`16 MiB` / `0.35s` per cycle, `8 MiB` per panel) to prevent rollout catch-up spikes from pushing steady-state guard cycles above `5.0s`.
+- Block automatic `"继续"` retries when Claude Code stops on safeguards/AUP message refusals or context-window overflow (`claude_safeguards_or_context_limit_held`), and unify `StopFailure` source hash verification (`enum_only`, `exact_text`, `enum_and_exact_details`) across `claude_provider_native_evidence`.
+
 ## 0.3.3
 
 - Accept Claude `2.1.303+` `prompt_snapshot` and `hook_non_blocking_error` (`Stop`) bookkeeping records after terminal assistant messages in both `ccc_herdr_lifecycle` and `claude_provider_native_evidence`, plus `cost-state` and `api-request-shape` display records.

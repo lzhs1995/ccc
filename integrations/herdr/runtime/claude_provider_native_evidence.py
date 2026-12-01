@@ -340,8 +340,8 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
     _diagnostic(native_failure)
     if any(native_failure.get(k) != failure.get(k) for k in ("error_kind", "error_reason")):
         raise ValueError("current screen and native diagnostic differ")
-    enum_hash = dispatch.digest(source["stop_failure_error"] + "\n")
-    if source.get("message_hash") not in (enum_hash, dispatch.digest(text)):
+    hash_binding = protocol.stop_failure_source_hash_binding(source, text)
+    if hash_binding is None:
         raise ValueError("source hash is neither original enum-only nor exact native text")
     _unresolved_queue(native, identity["session_id"])
     # Reject same-session message records with ambiguous mainline identity.
@@ -360,7 +360,7 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
             "native_error_record_sha256": row_sha,
             "native_error_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
             "error_kind": native_failure["error_kind"], "error_reason": native_failure["error_reason"],
-            "source_hash_binding": "enum_only" if source["message_hash"] == enum_hash else "exact_text"}
+            "source_hash_binding": hash_binding}
 
 
 def current(proof, *, source_event, hook_journal_path, binding, failure) -> bool:
