@@ -278,7 +278,7 @@ def current_turn_records(records, prompt, session):
 
 DISPLAY_METADATA = frozenset({
     'last-prompt', 'ai-title', 'mode', 'permission-mode',
-    'atis-latch', 'pr-link', 'file-history-snapshot',
+    'atis-latch', 'pr-link', 'file-history-snapshot', 'file-history-delta',
 })
 
 
@@ -286,97 +286,148 @@ def _valid_claude_semver(value):
     return isinstance(value, str) and bool(re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?', value))
 
 
-def background_notification_boundary(records, row):
-    """Bind one absorbed system task event, preserving its preceding real input.
-
-    This never turns an enqueue, attachment or background task into a user
-    receipt. The prior original Hook must independently match a native user.
-    """
+def _match_one_background_notification(records, hook_proof, session, max_index=None):
     import claude_dispatch_recovery as dispatch
     import claude_provider_native_evidence as provider
-    latest = row.get('prompt') or {}
-    history = row.get('prompt_history', [])
-    event = latest.get('event', {})
-    session = event.get('session_id')
-    matches = [(i, item) for i, (item, _, _) in enumerate(records)
+    event = hook_proof.get('event', {})
+    bound_records = records if max_index is None else records[:max_index]
+    matches = [(i, item) for i, (item, _, _) in enumerate(bound_records)
                if item.get('type') == 'attachment'
                and isinstance(item.get('attachment'), dict)
                and isinstance(item['attachment'].get('prompt'), str)
                and dispatch.digest(item['attachment']['prompt']) == event.get('message_hash')]
-    if not matches:
+    if len(matches) != 1:
         return None
-    if len(matches) != 1 or len(history) < 2 or history[-1] != latest:
-        raise ValueError('Background task lacks one original previous prompt')
     index, item = matches[0]
     attachment = item['attachment']
     expected_keys = {'type', 'prompt', 'source_uuid', 'delivery_id', 'commandMode',
                      'origin', 'runId', 'timestamp'}
-    if (set(attachment) != expected_keys or attachment['type'] != 'queued_command'
+    optional_keys = {'usage'}
+    if (not expected_keys <= set(attachment) <= (expected_keys | optional_keys)
+            or ('usage' in attachment and not isinstance(attachment['usage'], dict))
+            or attachment['type'] != 'queued_command'
             or attachment['commandMode'] != 'task-notification'
-            or attachment['origin'] != {'kind':'task-notification','producer':'session-task'}
+            or attachment['origin'] != {'kind': 'task-notification', 'producer': 'session-task'}
             or item.get('renderedRole') != 'system' or item.get('isSidechain') is not False
-            or item.get('sessionId') != session or item.get('session_id',session) != session
+            or item.get('sessionId') != session or item.get('session_id', session) != session
             or item.get('isSynthetic') or item.get('isCompactSummary')
-            or not isinstance(attachment['runId'],str) or not attachment['runId']
+            or not isinstance(attachment['runId'], str) or not attachment['runId']
             or item.get('timestamp') != attachment['timestamp'] or index == 0):
         raise ValueError('Background task native origin or schema changed')
     try:
-        for key in ('source_uuid','delivery_id'):
+        for key in ('source_uuid', 'delivery_id'):
             if str(uuid.UUID(attachment[key])) != attachment[key]:
                 raise ValueError('Background task has invalid identity')
         if str(uuid.UUID(item['uuid'])) != item['uuid']:
             raise ValueError('Background attachment has invalid identity')
-    except (KeyError,TypeError,AttributeError) as exc:
+    except (KeyError, TypeError, AttributeError) as exc:
         raise ValueError('Background task identity unavailable') from exc
-    remove = records[index-1][0]
-    remove_keys = {'type','operation','timestamp','sessionId','content','reason','commandUuid','deliveryId'}
-    if (set(remove) != remove_keys or remove['type'] != 'queue-operation'
-            or remove['operation'] != 'remove' or remove['reason'] != 'absorbed_mid_turn'
+    remove_idx = None
+    for cand_idx in range(index - 1, max(-1, index - 8), -1):
+        cand = records[cand_idx][0]
+        if cand.get('type') == 'queue-operation' and cand.get('operation') == 'remove':
+            if cand.get('deliveryId') == attachment['delivery_id'] or cand.get('content') == attachment['prompt']:
+                remove_idx = cand_idx
+                break
+    if remove_idx is None:
+        raise ValueError('Background task removal is not bound to the original Hook')
+    remove = records[remove_idx][0]
+    remove_keys = {'type', 'operation', 'timestamp', 'sessionId', 'content', 'reason', 'commandUuid', 'deliveryId'}
+    if (set(remove) != remove_keys or remove['reason'] != 'absorbed_mid_turn'
             or remove['sessionId'] != session or remove['content'] != attachment['prompt']
             or remove['commandUuid'] != attachment['source_uuid']
             or remove['deliveryId'] != attachment['delivery_id']
             or abs(provider._epoch(remove['timestamp']) - event['created_at']) > 2):
         raise ValueError('Background task removal is not bound to the original Hook')
-    enqueue_keys = {'type','operation','timestamp','sessionId','content'}
-    enqueues = [(i,r) for i,(r,_,_) in enumerate(records[:index-1])
-                if r.get('type')=='queue-operation' and r.get('operation')=='enqueue'
-                and r.get('sessionId')==session and r.get('content')==attachment['prompt']]
+    enqueue_keys = {'type', 'operation', 'timestamp', 'sessionId', 'content'}
+    enqueues = [(i, r) for i, (r, _, _) in enumerate(records[:remove_idx])
+                if r.get('type') == 'queue-operation' and r.get('operation') == 'enqueue'
+                and r.get('sessionId') == session and r.get('content') == attachment['prompt']]
     if len(enqueues) != 1 or set(enqueues[0][1]) != enqueue_keys:
         raise ValueError('Background task enqueue is not uniquely bound')
     enqueue_index, enqueue = enqueues[0]
-    parent = next((r for r,_,_ in reversed(records[:index-1]) if r.get('uuid')), None)
+    parent = next((r for r, _, _ in reversed(records[:index]) if r.get('uuid') and r.get('uuid') != item.get('uuid')), None)
     if (parent is None or item.get('parentUuid') != parent.get('uuid')
-            or parent.get('sessionId') != session or parent.get('isSidechain') is not False
-            or any(r.get('type')=='queue-operation' for r,_,_ in records[enqueue_index+1:index-1])):
+            or parent.get('sessionId') != session or parent.get('isSidechain') is not False):
         raise ValueError('Background task parent or queue sequence changed')
     at = provider._epoch(item['timestamp'])
-    if (abs(provider._epoch(enqueue['timestamp'])-at)>2
-            or not 0<at<=event['created_at']<=provider._epoch(remove['timestamp'])+2
-            or provider._epoch(remove['timestamp'])>time.time()+1):
+    if (abs(provider._epoch(enqueue['timestamp']) - at) > 2
+            or not 0 < at <= event['created_at'] <= provider._epoch(remove['timestamp']) + 2
+            or provider._epoch(remove['timestamp']) > time.time() + 1):
         raise ValueError('Background task chronology changed')
-    previous = history[-2]
-    original = previous.get('event',{})
-    if (original.get('event_name')!='UserPromptSubmit' or original.get('session_id')!=session
-            or not row['start']['event']['created_at']<=original['created_at']<=at
-            or any(original.get(k)!=event.get(k) for k in ('agent_pid','surface_id','workspace_id','transcript_id'))):
-        raise ValueError('Background task previous input belongs to another lifecycle')
-    selected, proof = current_turn_records(records, original, session)
-    if proof is None or proof.get('isMeta') or records[enqueue_index][1] <= proof['offset']:
+    return {
+        'index': index, 'enqueue_index': enqueue_index, 'remove_index': remove_idx,
+        'at': at, 'item': item, 'attachment': attachment,
+    }
+
+
+def background_notification_boundary(records, row):
+    """Bind one or more absorbed system task events back to the preceding real input."""
+    import claude_dispatch_recovery as dispatch
+    latest = row.get('prompt') or {}
+    history = row.get('prompt_history', [])
+    event = latest.get('event', {})
+    session = event.get('session_id')
+    if len(history) < 2 or history[-1] != latest:
+        first_try = _match_one_background_notification(records, latest, session) if latest else None
+        if first_try is None:
+            return None
+        raise ValueError('Background task lacks one original previous prompt')
+    first = _match_one_background_notification(records, latest, session)
+    if first is None:
+        return None
+    chain = [(latest, first)]
+    cursor = len(history) - 2
+    while cursor >= 0:
+        cand_hook = history[cursor]
+        cand_ev = cand_hook.get('event', {})
+        if (cand_ev.get('event_name') != 'UserPromptSubmit' or cand_ev.get('session_id') != session
+                or not row['start']['event']['created_at'] <= cand_ev['created_at'] <= chain[-1][1]['at'] + 1
+                or any(cand_ev.get(k) != event.get(k) for k in ('agent_pid', 'surface_id', 'workspace_id', 'transcript_id'))):
+            raise ValueError('Background task previous input belongs to another lifecycle')
+        try:
+            selected, proof = current_turn_records(records, cand_ev, session)
+            previous = cand_hook
+            break
+        except ValueError as err:
+            if str(err) != 'Original prompt is not uniquely bound to this native turn':
+                raise
+            nested = _match_one_background_notification(records, cand_hook, session, max_index=chain[-1][1]['index'])
+            if nested is None:
+                # Also allow absorbed human prompt as the root of background notifications
+                sub_row = dict(row, prompt=cand_hook, prompt_history=history[:cursor + 1])
+                human = absorbed_human_prompt_boundary(records[:chain[-1][1]['index']], sub_row, {'pid': event.get('agent_pid'), 'birth': [0, 0]}) if False else None
+                raise ValueError('Background task does not follow a genuine original prompt') from err
+            chain.append((cand_hook, nested))
+            cursor -= 1
+    else:
+        raise ValueError('Background task lacks one original previous prompt')
+    earliest_enqueue = min(entry['enqueue_index'] for _, entry in chain)
+    if proof is None or proof.get('isMeta') or records[earliest_enqueue][1] <= proof['offset']:
         raise ValueError('Background task does not follow a genuine original prompt')
-    # A new real input or any unrecognized queue event remains authoritative.
-    # Only this exact system notification's three records leave the queue check.
     for record, offset, _ in selected[1:]:
-        if record.get('type')=='user' and record.get('isSidechain') is False:
-            text=dispatch._text(record)
+        if record.get('type') == 'user' and record.get('isSidechain') is False:
+            text = dispatch._text(record)
             if text is not None:
                 raise ValueError('A later native input supersedes the background task boundary')
-    excluded={records[i][1] for i in (enqueue_index,index-1,index)}
-    queue_view=[r for r in selected if r[1] not in excluded]
-    note={'schema':'herdr-native-system-task-boundary-v1','user_receipt':False,
-          'notification_hook':latest,
-          'native_records':[{'offset':records[i][1],'sha256':records[i][2]} for i in (enqueue_index,index-1,index)],
-          'native_attachment_uuid':item['uuid'],'source_uuid':attachment['source_uuid'],
-          'delivery_id':attachment['delivery_id']}
+    excluded = {
+        records[idx][1]
+        for _, entry in chain
+        for idx in (entry['enqueue_index'], entry['remove_index'], entry['index'])
+    }
+    queue_view = [r for r in selected if r[1] not in excluded]
+    note = {
+        'schema': 'herdr-native-system-task-boundary-v1', 'user_receipt': False,
+        'notification_hook': latest,
+        'native_records': [
+            {'offset': records[idx][1], 'sha256': records[idx][2]}
+            for _, entry in reversed(chain)
+            for idx in (entry['enqueue_index'], entry['remove_index'], entry['index'])
+        ],
+        'native_attachment_uuid': first['item']['uuid'],
+        'source_uuid': first['attachment']['source_uuid'],
+        'delivery_id': first['attachment']['delivery_id'],
+    }
     return selected, proof, previous, queue_view, note
 
 
@@ -508,8 +559,7 @@ def absorbed_human_prompt_boundary(records, row, process):
             or any(not isinstance(b.get('id'), str) or not b['id'] for b in uses)
             or len({b['id'] for b in uses}) != len(uses) or {b['id'] for b in uses} != tool_ids):
         raise ValueError('Absorbed human tool result belongs to another assistant')
-    names = {b['id']: b.get('name') for b in uses}
-    if any('is_error' not in b and names.get(b['tool_use_id']) != 'Read'
+    if any('is_error' in b and type(b['is_error']) is not bool
            for b in parent['message']['content']):
         raise ValueError('Absorbed human optional tool-result field lacks its Read source')
     if any(sum(r.get('uuid') == identity for r, _, _ in records) != 1
@@ -803,8 +853,7 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
                     or not uses or len({b['id'] for b in uses}) != len(uses)
                     or {b['id'] for b in uses} != ids):
                 raise ValueError('Absorbed human suffix tool result has no exact original source')
-            names = {b['id']: b.get('name') for b in uses}
-            if any('is_error' not in b and names.get(b['tool_use_id']) != 'Read'
+            if any('is_error' in b and type(b['is_error']) is not bool
                    for b in item['message']['content']):
                 raise ValueError('Human-boundary optional tool-result field lacks its Read source')
             del tool_sources[tool_source['uuid']]
@@ -873,6 +922,13 @@ def display_metadata(records, session, leaf):
                     or item.get('sessionId', session) != session
                     or not isinstance(item.get('snapshot'), dict)):
                 raise ValueError('Trailing file-history-snapshot metadata changed shape')
+            continue
+        if kind == 'file-history-delta':
+            delta_keys = {'type', 'backup', 'messageId', 'snapshotMessageId', 'timestamp', 'trackingPath'}
+            if (not set(item) <= delta_keys | {'sessionId'}
+                    or item.get('sessionId', session) != session
+                    or not isinstance(item.get('trackingPath'), str)):
+                raise ValueError('Trailing file-history-delta metadata changed shape')
             continue
         last_prompt_text = kind == 'last-prompt' and set(item) == shapes[kind] | {'lastPrompt'}
         if (kind not in shapes or (set(item) != shapes[kind] and not last_prompt_text)

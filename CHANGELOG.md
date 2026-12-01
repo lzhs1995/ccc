@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Handle out-of-order Claude `2.1.303+` `queued_command` attachments flushed after `queue-operation: remove` (`absorbed_mid_turn`), accept `file-history-delta` display records and optional tool-result `is_error` omissions across absorbed human turns, and support chained multi-subagent `task-notification` hooks (including optional `usage` telemetry) in `ccc_herdr_lifecycle`.
+
 ## 0.3.1
 
 - Retire orphaned pre-I/O `intent` ledger entries (`input_operations == 0`, `wire_requests == 0`) to `prewrite_refused` across both Herdr Claude and Codex continuation loops, and mark unconfirmed attempts `native_superseded` when a newer human turn and assistant reply advance the same session, eliminating multi-day `original_input_pending` deadlocks after daemon restarts.

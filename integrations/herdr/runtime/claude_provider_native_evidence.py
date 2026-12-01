@@ -86,7 +86,7 @@ def _diagnostic(failure):
 
 _STOP_FAILURE_DISPLAY_TYPES = frozenset({
     "last-prompt", "ai-title", "mode", "permission-mode",
-    "atis-latch", "pr-link", "file-history-snapshot",
+    "atis-latch", "pr-link", "file-history-snapshot", "file-history-delta",
 })
 
 
@@ -96,6 +96,8 @@ def _unresolved_queue(rows, session):
     # can resolve one known queued payload.
     pending = []
     last_enqueued_source = None  # ("attachment" | "queue", payload)
+    absorbed_ids = set()
+    absorbed_prompts = []
     for row, _, _ in rows:
         attachment = row.get("attachment")
         queued = (isinstance(attachment, Mapping)
@@ -107,7 +109,18 @@ def _unresolved_queue(rows, session):
             if queued:
                 payload = attachment.get("prompt")
                 norm = payload if isinstance(payload, str) and payload else None
-                if norm is not None and last_enqueued_source == ("queue", norm) and pending and pending[-1] == norm:
+                did = attachment.get("delivery_id")
+                suid = attachment.get("source_uuid")
+                if (isinstance(did, str) and did in absorbed_ids) or (isinstance(suid, str) and suid in absorbed_ids):
+                    if isinstance(did, str):
+                        absorbed_ids.discard(did)
+                    if isinstance(suid, str):
+                        absorbed_ids.discard(suid)
+                    if norm in absorbed_prompts:
+                        absorbed_prompts.remove(norm)
+                elif norm is not None and norm in absorbed_prompts:
+                    absorbed_prompts.remove(norm)
+                elif norm is not None and last_enqueued_source == ("queue", norm) and pending and pending[-1] == norm:
                     last_enqueued_source = None
                 else:
                     pending.append(norm)
@@ -129,6 +142,13 @@ def _unresolved_queue(rows, session):
                     payload = row.get("content")
                     norm = payload if isinstance(payload, str) and payload else None
                     last_enqueued_source = None
+                    if row.get("reason") == "absorbed_mid_turn":
+                        for id_key in ("deliveryId", "commandUuid"):
+                            val = row.get(id_key)
+                            if isinstance(val, str) and val:
+                                absorbed_ids.add(val)
+                        if norm is not None:
+                            absorbed_prompts.append(norm)
                     if norm is not None and norm in pending:
                         pending.remove(norm)
                     elif pending:
@@ -239,7 +259,7 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
             display_count += 1
             if display_count > 24:
                 raise ValueError("unverified trailing turn bookkeeping")
-            if ctype != "file-history-snapshot" and cand.get("sessionId") != identity["session_id"]:
+            if ctype not in ("file-history-snapshot", "file-history-delta") and cand.get("sessionId") != identity["session_id"]:
                 raise ValueError("unverified trailing turn bookkeeping")
             error_index -= 1
             continue
