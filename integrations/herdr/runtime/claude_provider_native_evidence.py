@@ -87,6 +87,7 @@ def _diagnostic(failure):
 _STOP_FAILURE_DISPLAY_TYPES = frozenset({
     "last-prompt", "ai-title", "mode", "permission-mode",
     "atis-latch", "pr-link", "file-history-snapshot", "file-history-delta",
+    "cost-state", "api-request-shape",
 })
 
 
@@ -249,6 +250,7 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
     # away_summary recap. Validate every trailing record strictly.
     trailing = None
     away = None
+    prompt_snap = None
     display_count = 0
     error_index = len(native) - 1
     while error_index >= 0:
@@ -259,16 +261,20 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
             display_count += 1
             if display_count > 24:
                 raise ValueError("unverified trailing turn bookkeeping")
-            if ctype not in ("file-history-snapshot", "file-history-delta") and cand.get("sessionId") != identity["session_id"]:
+            if ctype not in ("file-history-snapshot", "file-history-delta", "cost-state") and cand.get("sessionId") != identity["session_id"]:
                 raise ValueError("unverified trailing turn bookkeeping")
             error_index -= 1
             continue
-        if ctype == "system" and csub == "away_summary" and away is None and trailing is None:
+        if ctype == "system" and csub == "away_summary" and away is None and trailing is None and prompt_snap is None:
             away = cand
             error_index -= 1
             continue
-        if ctype == "system" and csub == "turn_duration" and trailing is None:
+        if ctype == "system" and csub == "turn_duration" and trailing is None and prompt_snap is None:
             trailing = cand
+            error_index -= 1
+            continue
+        if ctype == "attachment" and prompt_snap is None and isinstance(cand.get("attachment"), Mapping) and cand["attachment"].get("type") == "prompt_snapshot":
+            prompt_snap = cand
             error_index -= 1
             continue
         break
@@ -289,11 +295,20 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
     if (not max(birth, turn) <= native_stamp <= stamp
             or (prior is not None and native_stamp <= prior)):
         raise ValueError("native error is outside the source lifecycle interval")
+    expected_after_error = error["uuid"]
+    if prompt_snap is not None:
+        if (prompt_snap.get("parentUuid") != expected_after_error
+                or prompt_snap.get("sessionId") != identity["session_id"]
+                or prompt_snap.get("isSidechain") is not False
+                or not isinstance(prompt_snap.get("uuid"), str) or not prompt_snap["uuid"]
+                or not isinstance(prompt_snap["attachment"].get("systemPrompt"), list)):
+            raise ValueError("unverified trailing turn bookkeeping")
+        expected_after_error = prompt_snap["uuid"]
     if trailing is not None:
         allowed = {"parentUuid", "isSidechain", "type", "subtype", "durationMs", "messageCount",
                    "timestamp", "uuid", "isMeta", "userType", "entrypoint", "cwd", "sessionId",
                    "version", "gitBranch", "slug"}
-        if (set(trailing) - allowed or trailing.get("parentUuid") != error["uuid"]
+        if (set(trailing) - allowed or trailing.get("parentUuid") != expected_after_error
                 or trailing.get("sessionId") != identity["session_id"]
                 or trailing.get("isSidechain") is not False or trailing.get("isMeta") is not False
                 or not isinstance(trailing.get("uuid"), str) or not trailing["uuid"]
@@ -301,12 +316,12 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
                 or type(trailing.get("messageCount")) is not int or trailing["messageCount"] < 0
                 or not native_stamp <= _epoch(trailing.get("timestamp")) <= stamp + 2):
             raise ValueError("unverified trailing turn bookkeeping")
+        expected_after_error = trailing["uuid"]
     if away is not None:
         away_allowed = {"parentUuid", "isSidechain", "type", "subtype", "content", "timestamp",
                         "uuid", "isMeta", "userType", "entrypoint", "cwd", "sessionId", "session_id",
                         "version", "gitBranch", "slug"}
-        expected_parent = trailing["uuid"] if trailing is not None else error["uuid"]
-        if (set(away) - away_allowed or away.get("parentUuid") != expected_parent
+        if (set(away) - away_allowed or away.get("parentUuid") != expected_after_error
                 or away.get("sessionId") != identity["session_id"]
                 or away.get("session_id", identity["session_id"]) != identity["session_id"]
                 or away.get("isSidechain") is not False or away.get("isMeta") is not False
