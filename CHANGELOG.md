@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Handle out-of-order Claude `2.1.303+` `queued_command` attachments flushed after `queue-operation: remove` (`absorbed_mid_turn`), accept `file-history-delta` display records and optional tool-result `is_error` omissions across absorbed human turns, and support chained multi-subagent `task-notification` hooks (including optional `usage` telemetry) in `ccc_herdr_lifecycle`.
+
 ## 0.3.1
 
 - Retire orphaned pre-I/O `intent` ledger entries (`input_operations == 0`, `wire_requests == 0`) to `prewrite_refused` across both Herdr Claude and Codex continuation loops, and mark unconfirmed attempts `native_superseded` when a newer human turn and assistant reply advance the same session, eliminating multi-day `original_input_pending` deadlocks after daemon restarts.
@@ -14,7 +18,7 @@
 - Ship the portable multi-Herdr guard (`integrations/herdr`) with incremental cycle caching, initial cycle-window failed-turn accounting (superseded in `0.3.1` by per-turn input-ledger attribution), APFS across-reboot inode continuity and open Goal `user_message` recognition.
 - Ship the offline Herdr v3 topology and session restoration tool (`integrations/herdr-restore`) with SHA-pinned native epoch witness support and Grok `updates.jsonl` / `.cwd` group verification.
 - Distinguish non-retryable upstream model rejections (`model_not_served` HTTP 404/403) from retryable congestion, recognize `codex -p review` interactive sessions and native resume arguments, and require matching native failure before acting on network reconnect cards.
-- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`. The TUI shows a provider deadline only when the Herdr runtime watcher records the server’s earliest permitted retry time. The public direct cmux watcher reports `provider deadline unknown`.
+- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`. Rate-limited rows in the public release show `provider deadline unknown` unless `state.json` carries a recorded server floor.
 - Extend `scripts/check_public_content.py` (24 self-test cases) to inspect `SKILL.md` and `assets/*.svg` for external references and personal paths.
 
 ## 0.2.29

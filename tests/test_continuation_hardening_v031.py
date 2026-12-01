@@ -350,6 +350,34 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
         ])
         provider_evidence._unresolved_queue(rows, sid)
 
+        # Out-of-order flush where queued_command attachment is written AFTER queue-operation remove
+        rows_post_remove = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": payload},
+            {
+                "type": "queue-operation", "operation": "remove", "sessionId": sid,
+                "content": payload, "reason": "absorbed_mid_turn",
+                "commandUuid": "cmd-1", "deliveryId": "del-1",
+            },
+            {
+                "type": "attachment", "sessionId": sid, "isSidechain": False,
+                "attachment": {
+                    "type": "queued_command", "prompt": payload,
+                    "source_uuid": "cmd-1", "delivery_id": "del-1",
+                },
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_post_remove, sid)
+
+        # file-history-delta accepted in display_metadata
+        delta_rows = _jsonl_records([
+            {
+                "type": "file-history-delta",
+                "backup": {}, "messageId": "m1", "snapshotMessageId": "s1",
+                "timestamp": _iso(time.time()), "trackingPath": "/tmp/a.py",
+            }
+        ])
+        life.display_metadata(delta_rows, sid, {str(uuid.uuid4())})
+
         # Unresolved enqueue without remove or user consumption MUST still fail closed
         unresolved = _jsonl_records([
             {"type": "queue-operation", "operation": "enqueue", "sessionId": sid, "content": "still-queued"},
