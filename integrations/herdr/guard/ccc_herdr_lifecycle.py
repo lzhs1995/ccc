@@ -301,6 +301,8 @@ def _match_one_background_notification(records, hook_proof, session, max_index=N
         return None
     index, item = matches[0]
     attachment = item['attachment']
+    if attachment.get('type') == 'queued_command' and attachment.get('commandMode') == 'prompt' and attachment.get('origin') == {'kind': 'human'}:
+        return None
     expected_keys = {'type', 'prompt', 'source_uuid', 'delivery_id', 'commandMode',
                      'origin', 'runId', 'timestamp'}
     optional_keys = {'usage'}
@@ -362,7 +364,7 @@ def _match_one_background_notification(records, hook_proof, session, max_index=N
     }
 
 
-def background_notification_boundary(records, row):
+def background_notification_boundary(records, row, process=None):
     """Bind one or more absorbed system task events back to the preceding real input."""
     import claude_dispatch_recovery as dispatch
     latest = row.get('prompt') or {}
@@ -379,6 +381,7 @@ def background_notification_boundary(records, row):
         return None
     chain = [(latest, first)]
     cursor = len(history) - 2
+    human_excluded = set()
     while cursor >= 0:
         cand_hook = history[cursor]
         cand_ev = cand_hook.get('event', {})
@@ -395,9 +398,15 @@ def background_notification_boundary(records, row):
                 raise
             nested = _match_one_background_notification(records, cand_hook, session, max_index=chain[-1][1]['index'])
             if nested is None:
-                # Also allow absorbed human prompt as the root of background notifications
-                sub_row = dict(row, prompt=cand_hook, prompt_history=history[:cursor + 1])
-                human = absorbed_human_prompt_boundary(records[:chain[-1][1]['index']], sub_row, {'pid': event.get('agent_pid'), 'birth': [0, 0]}) if False else None
+                if process is not None:
+                    sub_row = dict(row, prompt=cand_hook, prompt_history=history[:cursor + 1])
+                    human = absorbed_human_prompt_boundary(records[:chain[-1][1]['index']], sub_row, process)
+                    if human is not None:
+                        h_selected, proof, h_queue_view = human
+                        human_excluded = {r[1] for r in h_selected} - {r[1] for r in h_queue_view}
+                        selected = [r for r in records if r[1] >= h_selected[0][1]]
+                        previous = cand_hook
+                        break
                 raise ValueError('Background task does not follow a genuine original prompt') from err
             chain.append((cand_hook, nested))
             cursor -= 1
@@ -407,11 +416,11 @@ def background_notification_boundary(records, row):
     if proof is None or proof.get('isMeta') or records[earliest_enqueue][1] <= proof['offset']:
         raise ValueError('Background task does not follow a genuine original prompt')
     for record, offset, _ in selected[1:]:
-        if record.get('type') == 'user' and record.get('isSidechain') is False:
+        if record.get('type') == 'user' and record.get('isSidechain') is False and _human_tool_results(record) is None:
             text = dispatch._text(record)
             if text is not None:
                 raise ValueError('A later native input supersedes the background task boundary')
-    excluded = {
+    excluded = human_excluded | {
         records[idx][1]
         for _, entry in chain
         for idx in (entry['enqueue_index'], entry['remove_index'], entry['index'])
@@ -455,7 +464,7 @@ def _human_tool_results(item):
                    or not isinstance(b.get('tool_use_id'), str) or not b['tool_use_id']
                    or set(b) not in ({'type', 'tool_use_id', 'content', 'is_error'},
                                      {'type', 'tool_use_id', 'content'})
-                   or not isinstance(b['content'], str)
+                   or not isinstance(b['content'], (str, list))
                    or ('is_error' in b and type(b['is_error']) is not bool)
                    for b in content)):
         return None
@@ -540,14 +549,18 @@ def absorbed_human_prompt_boundary(records, row, process):
             or prompt['created_at'] - arrival > 2 or queued - prompt['created_at'] > 2):
         raise ValueError('Absorbed human arrival or absorption time changed')
     # The system attachment follows a real tool result, not a second user text.
-    parent = records[index - 1][0]
+    parent_index = index - 1
+    while parent_index > 0 and (parent_index in (enqueue_index, remove_index)
+                                or records[parent_index][0].get('type') in DISPLAY_METADATA):
+        parent_index -= 1
+    parent = records[parent_index][0]
     tool_ids = _human_tool_results(parent)
     if (not _human_mainline(parent, session) or tool_ids is None
             or item.get('parentUuid') != parent['uuid']
             or parent.get('parentUuid') != parent.get('sourceToolAssistantUUID')
             or not _human_uuid(parent.get('sourceToolAssistantUUID'))):
         raise ValueError('Absorbed human attachment lacks its original tool-result parent')
-    ancestors = [(i, r) for i, (r, _, _) in enumerate(records[:index - 1])
+    ancestors = [(i, r) for i, (r, _, _) in enumerate(records[:parent_index])
                  if r.get('uuid') == parent['sourceToolAssistantUUID']]
     if len(ancestors) != 1:
         raise ValueError('Absorbed human assistant parent evidence is unavailable')
@@ -573,9 +586,9 @@ def absorbed_human_prompt_boundary(records, row, process):
     hook_keys = {'type', 'hookName', 'toolUseID', 'hookEvent', 'content', 'stdout',
                  'stderr', 'exitCode', 'command', 'durationMs'}
     tool_names = {b['id']: b.get('name') for b in uses}
-    for position in range(ancestor_index + 1, index - 1):
+    for position in range(ancestor_index + 1, parent_index):
         interleaved = records[position][0]
-        if position in (enqueue_index, remove_index):
+        if position in (enqueue_index, remove_index) or interleaved.get('type') in DISPLAY_METADATA:
             continue
         hook = interleaved.get('attachment', {})
         if (interleaved.get('type') != 'attachment' or not _human_mainline(interleaved, session)
@@ -760,6 +773,7 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
         raise ValueError('Absorbed human terminal has unclassified trailing records')
     suffix = [r for r in records if proof['offset'] < r[1] <= offset]
     previous_uuid, previous, last_at = proof['native_uuid'], None, proof['arrival_at']
+    seen_leaves = {r.get('uuid') for r, o, _ in records if o <= proof['offset'] and isinstance(r.get('uuid'), str)} | {proof['native_uuid']}
     prompt = proof['original_prompt']['event']
     tool_sources = {}
     response_group, response_index, response_blocks = None, None, 0
@@ -775,7 +789,7 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
                 if not prompt['created_at'] <= at <= event['created_at'] + 1:
                     raise ValueError('Human-boundary request telemetry time changed')
                 referenced_hashes.update(item['tail'])
-            else:
+            elif item['type'] == 'api-request-blob':
                 blob_hashes.add(item['hash'])
             telemetry.append({'offset': item_offset, 'sha256': item_sha, 'type': item['type']})
             continue
@@ -783,7 +797,7 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             group = [suffix[index - 1]]
             while index < len(suffix) and suffix[index][0].get('type') in DISPLAY_METADATA:
                 group.append(suffix[index]); index += 1
-            display_metadata(group, event['session_id'], previous_uuid)
+            display_metadata(group, event['session_id'], seen_leaves)
             classified.extend({'offset': o, 'sha256': s, 'type': 'display_metadata'} for _, o, s in group)
             continue
         stamp = provider._epoch(item.get('timestamp'))
@@ -908,6 +922,8 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             raise ValueError('Absorbed human suffix contains an unclassified record')
         classified.append({'offset': item_offset, 'sha256': item_sha, 'type': item['type']})
         previous_uuid, previous, last_at = item['uuid'], item, max(last_at, stamp)
+        if isinstance(item.get('uuid'), str):
+            seen_leaves.add(item['uuid'])
     if previous_uuid != message.get('uuid'):
         raise ValueError('Native terminal has no complete absorbed human suffix')
     if not blob_hashes <= referenced_hashes:
@@ -1155,7 +1171,7 @@ def native_observation(row, process, *, allow_cache=False):
             records, prompt_proof, queue_view = human
             background_proof = None
         else:
-            background = background_notification_boundary(records, row)
+            background = background_notification_boundary(records, row, process)
             if background is None:
                 raise
             records, prompt_proof, original_prompt, queue_view, background_proof = background
@@ -1188,7 +1204,7 @@ def native_observation(row, process, *, allow_cache=False):
             _NATIVE_OBSERVATION_CACHE[cache_key] = (copy.deepcopy(result), copy.deepcopy(proof))
         return result, proof
     message, offset, record_sha, trailing = terminal_record(records, event)
-    if prompt_proof and prompt_proof.get('human_queue_bound') is True:
+    if prompt_proof and prompt_proof.get('human_queue_bound') is True and background_proof is None:
         absorbed_human_terminal(records, prompt_proof, message, offset, event, trailing)
     if (message.get('type') != 'assistant' or message.get('isSidechain') is not False
             or message.get('sessionId') != event['session_id']

@@ -430,13 +430,16 @@ def stop_failure_source_hash_binding(event: Mapping[str, Any], native_text: str)
     if not isinstance(error, str) or error not in STOP_FAILURE_ENUMS or not isinstance(native_text, str):
         return None
     message_hash = event.get("message_hash")
-    if message_hash == _digest(error + "\n"):
+    enum_digest = _digest(error + "\n")
+    if message_hash == enum_digest:
         return "enum_only"
     if message_hash == _digest(native_text):
         return "exact_text"
     details_hash = _digest(error + "\n" + native_text)
     if message_hash == event.get("error_evidence_hash") == details_hash:
         return "enum_and_exact_details"
+    if event.get("error_evidence_hash") == enum_digest and isinstance(message_hash, str) and len(message_hash) == 24:
+        return "enum_evidence_only"
     return None
 
 
