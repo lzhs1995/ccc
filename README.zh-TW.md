@@ -19,7 +19,7 @@
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
-<sub>合成離線流程示意圖。圖中的控制台標籤與 8 秒等待用來說明流程。實際 TUI 遇到 429 且沒有伺服器期限紀錄時，會顯示「provider deadline unknown」。</sub>
+<sub>合成離線流程示意圖。圖中的控制台標籤與本地退避用來說明流程。實際 TUI 遇到 429 且沒有伺服器期限紀錄時，會顯示「provider deadline unknown」。</sub>
 
 </div>
 
