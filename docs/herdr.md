@@ -15,9 +15,9 @@ and named Herdr endpoints. The parent of the instance path must exist.
 
 ```sh
 instance="$HOME/.ccc-herdr-observe"
-python3 -B integrations/herdr/manage.py install --instance "$instance"
-python3 -B integrations/herdr/manage.py verify --instance "$instance"
-python3 -B integrations/herdr/manage.py once --instance "$instance"
+python3.14 -B integrations/herdr/manage.py install --instance "$instance"
+python3.14 -B integrations/herdr/manage.py verify --instance "$instance"
+python3.14 -B integrations/herdr/manage.py once --instance "$instance"
 ```
 
 Use `--herdr`, `--cmux` and `--discovery-root` to select nonstandard
@@ -41,9 +41,9 @@ workspaces according to the direct watcher's policy.
 ```sh
 instance="$HOME/.ccc-herdr-guard"
 control="$HOME/Library/Application Support/cmux-codex-continue/config.json"
-python3 -B integrations/herdr/manage.py install --instance "$instance" --arm --control "$control"
-python3 -B integrations/herdr/manage.py verify --instance "$instance"
-python3 -B integrations/herdr/manage.py serve --instance "$instance"
+python3.14 -B integrations/herdr/manage.py install --instance "$instance" --arm --control "$control"
+python3.14 -B integrations/herdr/manage.py verify --instance "$instance"
+python3.14 -B integrations/herdr/manage.py serve --instance "$instance"
 ```
 
 `serve` stays in the foreground. End that command with Ctrl-C and deactivate
@@ -52,7 +52,7 @@ while its service holds the lock. Pending attempts, provider budgets and snapsho
 stay on disk. Rollback of a first installation deactivates its selected release.
 
 ```sh
-python3 -B integrations/herdr/manage.py rollback --instance "$instance"
+python3.14 -B integrations/herdr/manage.py rollback --instance "$instance"
 ```
 
 The packaged guard includes native selection, turn inspection, intent
@@ -63,8 +63,8 @@ dependency and confirms pending attempts survive rollback. Live agent delivery
 and reboot recovery require separate acceptance.
 
 ```sh
-python3 -B -m unittest discover -s tests -p test_public_herdr_install.py -v
-python3 -B scripts/check_public_content.py --export
+python3.14 -B -m unittest discover -s tests -p test_public_herdr_install.py -v
+python3.14 -B scripts/check_public_content.py --export
 ```
 
 ## 简体中文

@@ -82,14 +82,14 @@
 
     <!-- 429 Card -->
     <rect x="40" y="200" width="514" height="48" rx="8" fill="#291c18" stroke="#d97706" stroke-width="1.2"/>
-    <text x="54" y="220" fill="#fbbf24" font-weight="600">! 429 Too Many Requests — High demand (Retry-After: 8s)</text>
-    <text x="54" y="238" fill="#d6b48c" font-size="11.5">Native turn_aborted recorded · foreground child_procs = 0</text>
+    <text x="54" y="220" fill="#fbbf24" font-weight="600">! 429 Too Many Requests — Upstream rate limit exceeded</text>
+    <text x="54" y="238" fill="#d6b48c" font-size="11.5">Native failed turn recorded · foreground child_procs = 0</text>
 
     <!-- Step 2 Verification Card -->
     <g class="r2">
       <rect x="40" y="258" width="514" height="52" rx="8" fill="#102b2e" stroke="#66e1be" stroke-width="1.2"/>
       <text x="54" y="278" fill="#66e1be" font-weight="600">✓ CCC Guard Passed All 5 Safety Gates</text>
-      <text x="54" y="297" fill="#a9dcd0" font-size="11.5">Same SID verified · Input box empty · Retry-After 8.0s elapsed</text>
+      <text x="54" y="297" fill="#a9dcd0" font-size="11.5">Same SID verified · Input box empty · Local backoff elapsed</text>
     </g>
 
     <!-- Step 3 Single Resume + Receipt -->
@@ -127,20 +127,20 @@
     <text x="620" y="393" fill="#f0f6fa" font-weight="600">&gt; Hold v0.3.0 tag until I check CHANGELOG section 2<tspan fill="#66e1be" class="cursor">▌</tspan></text>
   </g>
 
-  <!-- Bottom Dock: CCC Supervisor TUI -->
+  <!-- Bottom Dock: CCC Supervisor TUI (Conceptual Illustration) -->
   <rect x="24" y="440" width="1112" height="98" rx="14" fill="#10202b" stroke="#365a6d" stroke-width="1.5"/>
   <path d="M24 472h1112" stroke="#213a48" stroke-width="1"/>
-  <text x="42" y="461" fill="#83e8c9" font-size="12.5" font-weight="700" class="mono">ccc tui — Supervisor Console (v0.3.0)</text>
-  <text x="1118" y="461" fill="#8fb0c2" font-size="11.5" text-anchor="end" class="mono">[a] register pane  [w] auth workspace  [b] empty-50  [N] budget-50</text>
+  <text x="42" y="461" fill="#83e8c9" font-size="12.5" font-weight="700" class="mono">ccc tui — Conceptual Console Overview (v0.3.1)</text>
+  <text x="1118" y="461" fill="#8fb0c2" font-size="11.5" text-anchor="end" class="mono">a 登记  w 工作区  b 空目录50槽  N 节费50槽  A 开启发  S 停发  q 退出</text>
 
   <g class="mono" font-size="12.5">
     <g class="tui-a" opacity="0">
-      <text x="42" y="497" fill="#fcd34d">Pending: w1:p1 backing_off (Retry-After 8s)  |  w1:p2 draft_blocked (user typing)  |  Cycle: 1.7s</text>
-      <text x="42" y="521" fill="#9eb8c7">Panes: 22 verified  |  B50 Batch: 49/50 OK, 1 waiting  |  Model-Not-Served Circuit: 0 tripped</text>
+      <text x="42" y="497" fill="#fcd34d">待处理 1  provider deadline unknown  |  R 刷新  ·  w1:p1 backing_off  ·  w1:p2 composer_busy</text>
+      <text x="42" y="521" fill="#9eb8c7">Enrolled: 22 panes  |  b/N 50-Slot: 49/50 OK, 1 waiting  |  model_not_served blocked: 0</text>
     </g>
     <g class="tui-b" opacity="1">
-      <text x="42" y="497" fill="#66e1be" font-weight="600">Action OK: w1:p1 resumed once (same SID 019a-demo-a100)  |  w1:p2 draft untouched  |  Cycle: 1.7s</text>
-      <text x="42" y="521" fill="#d6e8f2">Panes: 22 verified  |  B50 Batch: 50/50 OK (45 short + 5 cont)  |  Next: no manual action needed</text>
+      <text x="42" y="497" fill="#66e1be" font-weight="600">待处理 0  provider deadline unknown  |  R 刷新  ·  w1:p1 native_received  ·  w1:p2 draft intact</text>
+      <text x="42" y="521" fill="#d6e8f2">Enrolled: 22 panes  |  b/N 50-Slot: 50/50 OK (45 short + 5 cont)  |  0 duplicate sends</text>
     </g>
   </g>
 </svg>

@@ -11,10 +11,10 @@
 ## 0.3.0
 
 - Introduce a shared CCC operator skill (`SKILL.md`), inline synthetic recovery illustration (`assets/hero-demo.svg`), social preview card (`assets/social-preview.png`) and complete English, Simplified Chinese and Traditional Chinese guides.
-- Ship the portable multi-Herdr guard (`integrations/herdr`) with incremental cycle caching, 5-cycle failed-turn attribution, APFS across-reboot inode continuity and open Goal `user_message` recognition.
+- Ship the portable multi-Herdr guard (`integrations/herdr`) with incremental cycle caching, initial cycle-window failed-turn accounting (superseded in `0.3.1` by per-turn input-ledger attribution), APFS across-reboot inode continuity and open Goal `user_message` recognition.
 - Ship the offline Herdr v3 topology and session restoration tool (`integrations/herdr-restore`) with SHA-pinned native epoch witness support and Grok `updates.jsonl` / `.cwd` group verification.
 - Distinguish non-retryable upstream model rejections (`model_not_served` HTTP 404/403) from retryable congestion, recognize `codex -p review` interactive sessions and native resume arguments, and require matching native failure before acting on network reconnect cards.
-- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`, reporting `provider deadline unknown` when upstream rate limits do not expose a native `Retry-After` timestamp.
+- Show pending work, verified enrollment feedback, `80x24` narrow-terminal layout and separate `b` / `N` 50-slot batch controls in `ccc tui`. The TUI shows a provider deadline only when the Herdr runtime watcher records the server’s earliest permitted retry time. The public direct cmux watcher reports `provider deadline unknown`.
 - Extend `scripts/check_public_content.py` (24 self-test cases) to inspect `SKILL.md` and `assets/*.svg` for external references and personal paths.
 
 ## 0.2.29

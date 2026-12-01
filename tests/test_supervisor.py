@@ -5485,6 +5485,8 @@ class BoundedScreen:
 
 
 class ShortWindowAndPromptTests(unittest.TestCase):
+    """Geometry safety through the real draw chain, bounds actually enforced."""
+
     def test_pending_actions_and_batch_keys_in_80_by_24(self):
         import cmux_supervisor_tui as tui
 
@@ -5501,9 +5503,29 @@ class ShortWindowAndPromptTests(unittest.TestCase):
             lines = {y: text for y, _, text in screen.writes}
             self.assertIn(hint, lines[tui.layout(24)["top_rule"]])
             self.assertIn("R 刷新", lines[tui.layout(24)["top_rule"]])
-            self.assertIn("b 空目录50槽", lines[tui.layout(24)["keys2"]])
-            self.assertIn("N 节费50槽", lines[tui.layout(24)["keys2"]])
+            for label in ("b 空目录50槽", "N 节费50槽", "A 开启发", "S 停发", "d 观察", "q 退出"):
+                self.assertIn(label, lines[tui.layout(24)["keys2"]])
             self.assertEqual(screen.violations, [])
+
+    def test_429_deadline_from_recorded_server_floor(self):
+        import cmux_supervisor_tui as tui
+
+        model, rows = self._model_and_rows(Path("/nonexistent-collab"))
+        item = rows[1].candidate
+        item.state, item.error_type = "recoverable_error", "rate_limit"
+        stamp = 1796090400
+        for reason, expected in (
+            ("provider_retry_server_floor", time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(stamp))),
+            ("provider_retry_local_cooldown", "unknown"),
+        ):
+            with self.subTest(reason=reason):
+                runtime = {"provider_retry_status": {"reason_code": reason, "retry_at": stamp}}
+                target = {"surface_id": item.record["surface_id"], "workspace_id": rows[1].workspace_id}
+                item.provider_deadline = tui.continuation_fields(target, runtime)["provider_deadline"]
+                screen = BoundedScreen(24, 80)
+                tui._draw(screen, model, rows, 1, "all", "", "")
+                lines = {y: text for y, _, text in screen.writes}
+                self.assertIn("provider deadline " + expected, lines[tui.layout(24)["top_rule"]])
 
     def test_enrollment_scope_and_verified_identity(self):
         import cmux_supervisor_tui as tui
@@ -5533,8 +5555,6 @@ class ShortWindowAndPromptTests(unittest.TestCase):
                            failure_target="workspace:1/surface:104")
         model._action_thread.join(2)
         self.assertEqual(model.poll_action(), "失败: workspace:1/surface:104 身份待核")
-
-    """Geometry safety through the real draw chain, bounds actually enforced."""
 
     NAMED_WIDTHS = (51, 54, 60, 79, 80, 81, 99, 100, 101, 106, 107, 114, 132, 160)
     HEIGHTS = (1, 5, 8, 9, 10, 12, 13, 14, 15, 16, 24, 40, 119)

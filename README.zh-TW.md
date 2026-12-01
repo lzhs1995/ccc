@@ -19,7 +19,7 @@
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
-<sub>合成離線測試資料示意圖。圖中展示一次中斷從辨識到原工作階段收件的過程。</sub>
+<sub>合成離線流程示意圖。圖中的控制台標籤與 8 秒等待用來說明流程。實際 TUI 遇到 429 且沒有伺服器期限紀錄時，會顯示「provider deadline unknown」。</sub>
 
 </div>
 
@@ -176,7 +176,7 @@ flowchart TD
   SKILL.md                   docs/                     tests/          scripts/
 ```
 
-`ccc tui` 裡小寫 `a` 登記所選終端，`w` 登記其工作區；小寫 `b` 開 50 個空目錄席位，大寫 `N` 開獨立的節費 50 席模式。實際可用的同時執行數取決於供應商和網路。 [欄位說明與快捷鍵](docs/legacy-reference.md) · [網路守衛](docs/network-guard.md)
+`ccc tui` 裡小寫 `a` 登記所選終端，`w` 登記其工作區；小寫 `b` 開 50 個空目錄席位，大寫 `N` 開 50 個節費短請求席位，每次最多要求 128 個輸出 token。新批次不設累計 HTTP 請求數或執行時間上限，收到一筆完整回覆後停止新增檢查。實際可用的同時執行數取決於供應商和網路。 [欄位說明與快捷鍵](docs/legacy-reference.md) · [網路守衛](docs/network-guard.md)
 
 <a id="開發與公開發布"></a>
 

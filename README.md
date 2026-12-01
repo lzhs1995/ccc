@@ -4,7 +4,7 @@
 
 # CCC
 
-**When your coding agent stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
+**When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
 [![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.1)
@@ -19,7 +19,7 @@
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
-<sub>Synthetic offline fixture. The illustration shows the sequence of checks for an interrupted turn.</sub>
+<sub>Synthetic offline workflow illustration. The console labels and local backoff are illustrative. In the live TUI, a 429 with no recorded server deadline shows “provider deadline unknown”.</sub>
 
 </div>
 
@@ -178,7 +178,7 @@ Operator guides & checks
   SKILL.md                   docs/                     tests/          scripts/
 ```
 
-In `ccc tui`, lowercase `a` scopes enrollment to one surface and `w` enrolls its workspace. Lowercase `b` opens 50 empty-directory slots. Uppercase `N` opens the separate budgeted 50-slot mode. Usable concurrency depends on the provider and network. [Columns and shortcuts](docs/legacy-reference.md) · [Network guard](docs/network-guard.md)
+In `ccc tui`, lowercase `a` scopes enrollment to one surface and `w` enrolls its workspace. Lowercase `b` opens 50 empty-directory slots. Uppercase `N` opens 50 slots for short requests. Each request asks for up to 128 output tokens. New batches have no cap on total HTTP requests or runtime and stop scheduling new checks after one complete reply. Usable concurrency depends on the provider and network. [Columns and shortcuts](docs/legacy-reference.md) · [Network guard](docs/network-guard.md)
 
 <a id="development-and-publication"></a>
 
