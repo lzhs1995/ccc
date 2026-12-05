@@ -717,6 +717,206 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             self.assertEqual(obs["phase"], "multi_primary_held")
             self.assertFalse(obs["attention_required"])
 
+    def test_v035_in_session_compact_preserves_prompt_history_and_background_task_boundary(self):
+        sid = str(uuid.uuid4())
+        other_sid = str(uuid.uuid4())
+        now = time.time()
+        orig_text = "Run full verification suite"
+        orig_hash = hashlib.sha256(orig_text.encode("utf-8")).hexdigest()[:24]
+        task_text = "<task-notification><task-id>bg1</task-id><status>completed</status><summary>done</summary></task-notification>"
+        task_hash = hashlib.sha256(task_text.encode("utf-8")).hexdigest()[:24]
+        src_uuid = str(uuid.uuid4())
+        deliv_id = str(uuid.uuid4())
+        orig_uuid = str(uuid.uuid4())
+        compact_uuid = str(uuid.uuid4())
+        attach_uuid = str(uuid.uuid4())
+        tid = "a1b2c3d4e5f60718293a4b5c"
+        cwd_hash = "11223344556677889900aabb"
+        surf = str(uuid.uuid4()).upper()
+        ws = str(uuid.uuid4()).upper()
+        pid = 42918
+
+        events = [
+            {
+                "version": 1, "event_id": "e0" * 16, "event_name": "SessionStart",
+                "source": "startup", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 60,
+            },
+            {
+                "version": 1, "event_id": "e1" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 50, "message_hash": orig_hash, "prompt_kind": "human",
+            },
+            {
+                "version": 1, "event_id": "e2" * 16, "event_name": "SessionStart",
+                "source": "compact", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 30,
+            },
+            {
+                "version": 1, "event_id": "e3" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 10, "message_hash": task_hash, "prompt_kind": "human",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "claude-events.jsonl"
+            jpath.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            os.chmod(jpath, 0o600)
+            journal = life.NativeJournal(jpath, clock=lambda: now)
+            self.assertTrue(journal.refresh())
+            row, err = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, {"pid": pid, "birth": [int(now - 100), 0]})
+            self.assertIsNone(err)
+            self.assertEqual(row["start"]["event"]["event_id"], "e0" * 16)
+            self.assertEqual(len(row["prompt_history"]), 2)
+            self.assertEqual(row["prompt_history"][0]["event"]["event_id"], "e1" * 16)
+            self.assertEqual(row["prompt_history"][1]["event"]["event_id"], "e3" * 16)
+
+            base_records = [
+                {
+                    "type": "user", "isSidechain": False, "sessionId": sid, "uuid": orig_uuid,
+                    "parentUuid": None, "timestamp": _iso(now - 50),
+                    "message": {"role": "user", "content": orig_text},
+                },
+                {
+                    "type": "user", "isSidechain": False, "isCompactSummary": True,
+                    "isVisibleInTranscriptOnly": True, "sessionId": sid, "uuid": compact_uuid,
+                    "parentUuid": orig_uuid, "timestamp": _iso(now - 30),
+                    "message": {"role": "user", "content": "Compacted conversation summary"},
+                },
+                {
+                    "type": "queue-operation", "operation": "enqueue",
+                    "timestamp": _iso(now - 10), "sessionId": sid, "content": task_text,
+                },
+                {
+                    "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+                    "timestamp": _iso(now - 10), "sessionId": sid, "content": task_text,
+                    "commandUuid": src_uuid, "deliveryId": deliv_id,
+                },
+                {
+                    "type": "attachment", "isSidechain": False, "renderedRole": "system",
+                    "sessionId": sid, "uuid": attach_uuid,
+                    "parentUuid": compact_uuid, "timestamp": _iso(now - 10),
+                    "attachment": {
+                        "type": "queued_command", "prompt": task_text,
+                        "source_uuid": src_uuid, "delivery_id": deliv_id,
+                        "commandMode": "task-notification",
+                        "origin": {"kind": "task-notification", "producer": "session-task"},
+                        "runId": "run-bg1",
+                        "timestamp": _iso(now - 10),
+                    },
+                },
+            ]
+            recs = _jsonl_records(base_records)
+            selected, proof, previous, queue_view, note = life.background_notification_boundary(recs, row)
+            self.assertEqual(proof["native_uuid"], orig_uuid)
+            self.assertEqual(previous["event"]["event_id"], "e1" * 16)
+            self.assertEqual(note["native_attachment_uuid"], attach_uuid)
+            self.assertTrue(len(selected) > len(queue_view))
+
+            # Security check: a non-transcript-only user message still supersedes the boundary.
+            forged = list(base_records)
+            forged[1] = dict(forged[1], isVisibleInTranscriptOnly=False)
+            with self.assertRaisesRegex(ValueError, "supersedes the background task boundary"):
+                life.background_notification_boundary(_jsonl_records(forged), row)
+
+            # Security check: cross-session compact SessionStart must reset prompt_history.
+            with jpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "version": 1, "event_id": "e4" * 16, "event_name": "SessionStart",
+                    "source": "compact", "session_id": other_sid, "transcript_id": tid,
+                    "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                    "agent_pid": pid, "created_at": now - 5,
+                }) + "\n")
+            self.assertTrue(journal.refresh())
+            row2, err2 = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, {"pid": pid, "birth": [int(now - 100), 0]})
+            self.assertIsNone(err2)
+            self.assertEqual(row2["start"]["event"]["session_id"], other_sid)
+            self.assertEqual(row2["prompt_history"], [])
+
+    def test_v035_system_scheduled_and_priority_queue_resolution(self):
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        # 1. Priority-ordered consumption + system scheduled/task_notification isMeta user turns
+        rows_priority = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 20), "sessionId": sid, "content": "scheduled tick"},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 19), "sessionId": sid, "content": "urgent task note"},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 18), "sessionId": sid},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 17), "sessionId": sid},
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "task_notification",
+                "message": {"role": "user", "content": "urgent task note"},
+            },
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "scheduled",
+                "message": {"role": "user", "content": "scheduled tick"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_priority, sid)
+
+        # 2. System peer message envelope consumption
+        rows_peer = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 15), "sessionId": sid, "content": "ping from peer"},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 14), "sessionId": sid},
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "peer",
+                "message": {"role": "user", "content": "Another Claude session sent a message:\nping from peer\n(from peer-1)"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_peer, sid)
+
+        # 3. popAll clears recalled queue items; remove(reason=None) suppresses paired queued_command flush
+        rows_popall_remove = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 12), "sessionId": sid, "content": "draft recalled"},
+            {"type": "queue-operation", "operation": "popAll", "timestamp": _iso(now - 11), "sessionId": sid},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 10), "sessionId": sid, "content": "absorbed legacy"},
+            {"type": "queue-operation", "operation": "remove", "timestamp": _iso(now - 9), "sessionId": sid, "content": "absorbed legacy"},
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid,
+                "attachment": {"type": "queued_command", "prompt": "absorbed legacy"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_popall_remove, sid)
+
+        # 4. Fail-closed negative guards
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "still pending"},
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "dequeued only"},
+                {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 4), "sessionId": sid},
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 6), "sessionId": sid, "content": "dup tick"},
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "dup tick"},
+                {
+                    "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                    "promptSource": "system", "turnOrigin": "scheduled",
+                    "message": {"role": "user", "content": "dup tick"},
+                },
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "hook feedback"},
+                {
+                    "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                    "message": {"role": "user", "content": "hook feedback"},
+                },
+            ]), sid)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -136,21 +136,22 @@ def _unresolved_queue(rows, session):
                     else:
                         pending.append(norm)
                         last_enqueued_source = ("queue", norm)
-                elif action == "clear":
+                elif action in ("clear", "popAll"):
                     pending.clear()
                     last_enqueued_source = None
                 elif action in ("remove", "pop", "cancel"):
                     payload = row.get("content")
                     norm = payload if isinstance(payload, str) and payload else None
                     last_enqueued_source = None
-                    if row.get("reason") == "absorbed_mid_turn":
+                    was_pending = norm is not None and norm in pending
+                    if row.get("reason") == "absorbed_mid_turn" or (row.get("reason") is None and was_pending):
                         for id_key in ("deliveryId", "commandUuid"):
                             val = row.get(id_key)
                             if isinstance(val, str) and val:
                                 absorbed_ids.add(val)
                         if norm is not None:
                             absorbed_prompts.append(norm)
-                    if norm is not None and norm in pending:
+                    if was_pending:
                         pending.remove(norm)
                     elif pending:
                         pending.pop(0)
@@ -165,7 +166,13 @@ def _unresolved_queue(rows, session):
             if row.get("sessionId") != session:
                 raise ValueError("native input session changed")
             message = row.get("message")
-            if (any(row.get(key) for key in ("isMeta", "isSynthetic", "isCompactSummary"))
+            system_queue_turn = (
+                row.get("isMeta") is True
+                and row.get("promptSource") == "system"
+                and row.get("turnOrigin") in ("scheduled", "task_notification", "task-notification", "peer")
+            )
+            if (((row.get("isMeta") and not system_queue_turn)
+                 or any(row.get(key) for key in ("isSynthetic", "isCompactSummary")))
                     or not isinstance(message, Mapping) or message.get("role") != "user"):
                 continue
             content = message.get("content")
@@ -175,9 +182,19 @@ def _unresolved_queue(rows, session):
                         and isinstance(block.get("text"), str) for block in content))):
                 continue
             text = dispatch._text(row)
-            if pending and text is not None and pending[0] == text:
-                pending.pop(0)
-                last_enqueued_source = None
+            if pending and text is not None:
+                if text in pending:
+                    pending.remove(text)
+                    last_enqueued_source = None
+                elif row.get("turnOrigin") == "peer":
+                    matched = next(
+                        (item for item in pending if isinstance(item, str) and item
+                         and text.startswith("Another Claude session sent a message:\n" + item + "\n")),
+                        None,
+                    )
+                    if matched is not None:
+                        pending.remove(matched)
+                        last_enqueued_source = None
     if pending:
         raise ValueError("unresolved queued input")
 

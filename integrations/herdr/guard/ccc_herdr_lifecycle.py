@@ -146,11 +146,23 @@ class NativeJournal:
                     # A later real lifecycle supersedes uncertainty from an
                     # older one. Do not forgive an out-of-order start against
                     # the newest timestamp seen, even if the prior row is old.
-                    if event['created_at'] >= high_water:
-                        row.pop('chronology_unknown', None)
-                    row['start'] = proof
-                    row['prompt'] = None
-                    row['prompt_history'] = []
+                    # In-session compaction continues the already-bound session
+                    # without erasing its active prompt or prompt_history.
+                    prior_start = row.get('start', {}).get('event', {})
+                    in_session_compact = (
+                        event.get('source') == 'compact'
+                        and not row.get('chronology_unknown')
+                        and prior_start.get('session_id') == event['session_id']
+                        and prior_start.get('transcript_id') == event.get('transcript_id')
+                        and prior_start.get('created_at', 0) <= event['created_at']
+                        and event['created_at'] >= high_water
+                    )
+                    if not in_session_compact:
+                        if event['created_at'] >= high_water:
+                            row.pop('chronology_unknown', None)
+                        row['start'] = proof
+                        row['prompt'] = None
+                        row['prompt_history'] = []
                 elif event['event_name'] == 'UserPromptSubmit':
                     row['prompt_history'] = [*row.get('prompt_history', []), proof][-16:]
                     row['prompt'] = proof
@@ -416,7 +428,9 @@ def background_notification_boundary(records, row, process=None):
     if proof is None or proof.get('isMeta') or records[earliest_enqueue][1] <= proof['offset']:
         raise ValueError('Background task does not follow a genuine original prompt')
     for record, offset, _ in selected[1:]:
-        if record.get('type') == 'user' and record.get('isSidechain') is False and _human_tool_results(record) is None:
+        if (record.get('type') == 'user' and record.get('isSidechain') is False
+                and _human_tool_results(record) is None
+                and not _compact_summary_user(record, session)):
             text = dispatch._text(record)
             if text is not None:
                 raise ValueError('A later native input supersedes the background task boundary')
@@ -446,6 +460,16 @@ def _human_uuid(value):
         return isinstance(value, str) and str(uuid.UUID(value)) == value
     except (ValueError, AttributeError):
         return False
+
+
+def _compact_summary_user(item, session):
+    return (item.get('type') == 'user' and item.get('isSidechain') is False
+            and item.get('isCompactSummary') is True
+            and item.get('isVisibleInTranscriptOnly') is True
+            and item.get('sessionId') == session
+            and item.get('session_id', session) == session
+            and not item.get('isMeta') and not item.get('isSynthetic')
+            and _human_uuid(item.get('uuid')))
 
 
 def _human_mainline(item, session):

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5
+
+- Preserve active session `start`, `prompt`, and `prompt_history` across in-session Claude Code `SessionStart` (`source == "compact"`) events for the same bound `(session_id, transcript_id)` and exempt verified mainline `isCompactSummary` (`isVisibleInTranscriptOnly: true`) user records from superseding `<task-notification>` boundaries in `ccc_herdr_lifecycle`.
+- Resolve Claude Code `2.1.x` system-sourced queued turns (`isMeta: true`, `promptSource: "system"`, `turnOrigin` in `scheduled` / `task_notification` / `task-notification` / `peer`), priority-ordered queue consumption, `popAll` composer recalls, and legacy `remove` (`reason: null`) mid-turn absorptions in `claude_provider_native_evidence._unresolved_queue` while keeping unconsumed and non-system `isMeta` records fail-closed.
+
 ## 0.3.4
 
 - Detect Codex processes holding multiple concurrent primary CLI thread locks (`source == "cli"`) without a selector, reporting `multiple_primary_cli_threads_open_without_selector` (`phase: "multi_primary_held"`, `attention_required: false`) while preserving fail-closed input safety.
