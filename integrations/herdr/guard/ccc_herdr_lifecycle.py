@@ -20,7 +20,7 @@ from datetime import datetime
 from functools import lru_cache
 
 EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure'})
-MAX_JOURNAL = 64 * 1024 * 1024
+MAX_JOURNAL = 128 * 1024 * 1024
 MAX_APPEND = 8 * 1024 * 1024
 MAX_LINE = 64000
 
@@ -141,13 +141,13 @@ class NativeJournal:
                 proof = {'event': event, 'offset': line_offset, 'bytes': len(raw_line),
                          'sha256': digest(raw_line), 'journal_path': str(self.path),
                          'journal_device': identity[0], 'journal_inode': identity[1]}
-                row['latest'] = proof
                 if event['event_name'] == 'SessionStart':
                     # A later real lifecycle supersedes uncertainty from an
                     # older one. Do not forgive an out-of-order start against
                     # the newest timestamp seen, even if the prior row is old.
                     # In-session compaction continues the already-bound session
-                    # without erasing its active prompt or prompt_history.
+                    # without erasing its active prompt or prompt_history, or
+                    # masking an open UserPromptSubmit turn as session_started.
                     prior_start = row.get('start', {}).get('event', {})
                     in_session_compact = (
                         event.get('source') == 'compact'
@@ -157,15 +157,22 @@ class NativeJournal:
                         and prior_start.get('created_at', 0) <= event['created_at']
                         and event['created_at'] >= high_water
                     )
-                    if not in_session_compact:
+                    if in_session_compact:
+                        row['last_compact'] = proof
+                        if previous.get('event_name') != 'UserPromptSubmit':
+                            row['latest'] = proof
+                    else:
                         if event['created_at'] >= high_water:
                             row.pop('chronology_unknown', None)
+                        row['latest'] = proof
                         row['start'] = proof
                         row['prompt'] = None
                         row['prompt_history'] = []
-                elif event['event_name'] == 'UserPromptSubmit':
-                    row['prompt_history'] = [*row.get('prompt_history', []), proof][-16:]
-                    row['prompt'] = proof
+                else:
+                    row['latest'] = proof
+                    if event['event_name'] == 'UserPromptSubmit':
+                        row['prompt_history'] = [*row.get('prompt_history', []), proof][-16:]
+                        row['prompt'] = proof
                 entries[key] = row
                 if len(entries) > 4096:
                     oldest = min(entries, key=lambda k: entries[k]['latest']['event']['created_at'])
@@ -1166,7 +1173,16 @@ def native_observation(row, process, *, allow_cache=False):
         'handshake_provider_mismatch', 'task_dispatch', 'report_ready_task_id'))
     result['native_collaboration_guard'] = protocol_hold
     if event['event_name'] not in {'Stop', 'StopFailure'}:
-        result['recovery_reason'] = 'native_turn_open' if event['event_name'] == 'UserPromptSubmit' else 'session_started'
+        in_session_compact = (
+            event['event_name'] == 'SessionStart'
+            and event.get('source') == 'compact'
+            and row.get('start', {}).get('event', {}).get('event_id') != event['event_id']
+        )
+        result['recovery_reason'] = (
+            'native_turn_open'
+            if event['event_name'] == 'UserPromptSubmit' or in_session_compact
+            else 'session_started'
+        )
         return result, None
     path = dispatch.native_path(event)
     cache_key = None
@@ -1319,9 +1335,11 @@ def composer_state(text, kind):
 
 
 _CLAUDE_USER_ACTION_REQUIRED_RE = re.compile(
-    r"safeguards flagged this message|double press esc to edit your last message|"
-    r"claude code can't respond to this message|prompt (?:is )?too long|"
-    r"context (?:length|window).{0,24}exceed",
+    r"articles/(?:15363606|16049681)|"
+    r"safeguards\s+(?:flagged\s+this\s+message|stopped\s+the\s+response)|"
+    r"double press esc to edit your last message|"
+    r"(?:claude(?:\s+code)?|opus|sonnet|haiku)[^\r\n]{0,24}can['’]t\s+respond\s+to\s+this\s+message|"
+    r"prompt (?:is )?too long|context (?:length|window).{0,24}exceed",
     re.I,
 )
 

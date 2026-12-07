@@ -917,6 +917,241 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
                 },
             ]), sid)
 
+    def test_v035_claude_open_turn_compact_api_key_disabled_and_herdr_handoff_discovery(self):
+        # 1. MAX_JOURNAL expanded to 128 MiB for >64 MiB claude-events.jsonl retention
+        self.assertEqual(life.MAX_JOURNAL, 128 * 1024 * 1024)
+
+        # 2. In-session compact during open UserPromptSubmit keeps latest on UserPromptSubmit (native_turn_open)
+        sid = str(uuid.uuid4())
+        now = time.time()
+        surf = str(uuid.uuid4()).upper()
+        ws = str(uuid.uuid4()).upper()
+        pid = 51234
+        tid = "c0ffee1234567890abcdef12"
+        cwd_hash = "99887766554433221100ffaa"
+        msg_hash = hashlib.sha256(b"investigate").hexdigest()[:24]
+        events = [
+            {
+                "version": 1, "event_id": "s0" * 16, "event_name": "SessionStart",
+                "source": "startup", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 120,
+            },
+            {
+                "version": 1, "event_id": "u1" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 90, "message_hash": msg_hash, "prompt_kind": "human",
+            },
+            {
+                "version": 1, "event_id": "c1" * 16, "event_name": "SessionStart",
+                "source": "compact", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 30,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "claude-events.jsonl"
+            jpath.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            os.chmod(jpath, 0o600)
+            journal = life.NativeJournal(jpath, clock=lambda: now)
+            self.assertTrue(journal.refresh())
+            proc = {"pid": pid, "birth": [int(now - 200), 0]}
+            row, err = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, proc)
+            self.assertIsNone(err)
+            self.assertEqual(row["latest"]["event"]["event_name"], "UserPromptSubmit")
+            self.assertEqual(row["last_compact"]["event"]["event_id"], "c1" * 16)
+            obs, proof = life.native_observation(row, proc)
+            self.assertTrue(obs["native_reader_available"])
+            self.assertEqual(obs["recovery_reason"], "native_turn_open")
+            self.assertIsNone(proof)
+
+        # 3. 401 API key is disabled classifies as retryable claude_auth (not safeguards user-action block)
+        cls = protocol.classify_stop_failure(
+            "authentication_failed",
+            "Please run /login · API Error: 401 API key is disabled",
+        )
+        self.assertEqual(cls["error_kind"], "claude_auth")
+        self.assertFalse(cls["provider_blocked"])
+        cls_statusless = protocol.classify_stop_failure("", "API key is disabled by upstream group")
+        self.assertEqual(cls_statusless["error_kind"], "claude_auth")
+        self.assertFalse(cls_statusless["provider_blocked"])
+        self.assertIsNone(life.screen_guard("⏺ Please run /login · API Error: 401 API key is disabled\n❯\n"))
+        self.assertEqual(
+            life.screen_guard("Opus 5.5 can’t respond to this message (https://support.claude.com/en/articles/15363606)\n❯\n"),
+            "claude_safeguards_or_context_limit_held",
+        )
+        self.assertEqual(
+            life.screen_guard("API Error: Safeguards stopped the response (articles/16049681)\n❯\n"),
+            "claude_safeguards_or_context_limit_held",
+        )
+
+        # 4. Herdr 0.9.5 --handoff-import server argv validation
+        sock = "/Users/demo/.config/herdr/sessions/c3-ppt-gram/herdr.sock"
+        self.assertTrue(herdr_guard._valid_herdr_server_argv(["/opt/homebrew/bin/herdr", "server"], sock))
+        self.assertTrue(herdr_guard._valid_herdr_server_argv([
+            "/opt/homebrew/Cellar/herdr/0.9.5/bin/herdr", "server",
+            "--handoff-import", "/Users/demo/.config/herdr/sessions/c3-ppt-gram/herdr-handoff-14996.sock",
+            "14996-1796101339628107000",
+        ], sock))
+        self.assertFalse(herdr_guard._valid_herdr_server_argv([
+            "/opt/homebrew/bin/herdr", "server",
+            "--handoff-import", "/tmp/other/herdr-handoff-14996.sock",
+            "14996-1796101339628107000",
+        ], sock))
+        self.assertFalse(herdr_guard._valid_herdr_server_argv(["/opt/homebrew/bin/herdr", "server", "--rogue"], sock))
+
+    def test_v035_codex_stalled_goal_resumed_process_non_user_aborted_and_multiline_draft(self):
+        sid = str(uuid.uuid4())
+        gid = str(uuid.uuid4())
+        now = time.time()
+        endpoint = {
+            "session": "ccc", "socket": "/tmp/herdr.sock",
+            "cmux_workspace_id": str(uuid.uuid4()).upper(),
+            "cmux_surface_id": str(uuid.uuid4()).upper(),
+        }
+
+        # 1. Multiline composer draft protection vs empty composer
+        draft_screen = (
+            "■ Goal stalled (/goal resume)\n"
+            "›\n"
+            "  /\n"
+            "\n"
+            "  GPT-6.2-Astra · 85% left · ~/Developer\n"
+        )
+        ok_draft, reason_draft = herdr_codex.screen_admission(draft_screen)
+        self.assertFalse(ok_draft)
+        self.assertEqual(reason_draft, "user_draft_preserved")
+
+        empty_screen = (
+            "■ Goal stalled (/goal resume)\n"
+            "›\n"
+            "\n"
+            "  GPT-6.2-Astra · 85% left · ~/Developer\n"
+        )
+        ok_empty, reason_empty = herdr_codex.screen_admission(empty_screen)
+        self.assertTrue(ok_empty, msg=reason_empty)
+
+        # 2. Stalled Goal anti-spin backoff schedule
+        delay0, ts0 = herdr_codex.stalled_goal_backoff_seconds(
+            [], session_id=sid, goal_id=gid, base_interval=1.0, now=now,
+        )
+        self.assertEqual((delay0, ts0), (1.0, 0.0))
+        prior_stalls = [
+            {
+                "phase": "native_goal_resumed", "input_operations": 1, "route": "goal_resume",
+                "attempted_at": now - 60.0,
+                "source": {"turn": {"session_id": sid, "error": None}, "goal": {"goal_id": gid}},
+            },
+            {
+                "phase": "native_goal_resumed", "input_operations": 1, "route": "goal_resume",
+                "attempted_at": now - 10.0,
+                "source": {"turn": {"session_id": sid, "error": None}, "goal": {"goal_id": gid}},
+            },
+        ]
+        delay2, ts2 = herdr_codex.stalled_goal_backoff_seconds(
+            prior_stalls, session_id=sid, goal_id=gid, base_interval=1.0, now=now,
+        )
+        self.assertEqual(delay2, 120.0)
+        self.assertEqual(ts2, now - 10.0)
+
+        # 3. >24h turn + resumed codex resume <sid> (at < born) + trailing thread_settings_applied + stalled Goal
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = (Path(tmp) / f"rollout-{sid}.jsonl").resolve()
+            turn_epoch = round(now - 48 * 3600)
+            turn_iso = _iso(turn_epoch)
+            lines = [
+                {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "tid-1"}},
+                {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "tid-1", "error": None}},
+                {
+                    "timestamp": _iso(now - 5), "type": "event_msg",
+                    "payload": {
+                        "type": "thread_settings_applied", "thread_id": sid,
+                        "thread_settings": {"model": "gpt-6.2-astra", "cwd": str(Path(tmp).resolve())},
+                    },
+                },
+            ]
+            tpath.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+            os.chmod(tpath, 0o600)
+            st = tpath.stat()
+            base_turn = {
+                "kind": "task_complete", "session_id": sid, "turn_id": "tid-1",
+                "at": float(turn_epoch), "error": None,
+                "pid": 44203, "birth": [int(now - 10), 0],  # born AFTER turn_epoch!
+                "transcript_path": str(tpath),
+                "signature": [st.st_ino, st.st_size, st.st_mtime_ns],
+                "terminal_tail": None,
+                "native_foreground_status": "ok",
+                "native_selection_schema": 2,
+                "native_selection_source": "schema2_committed_foreground",
+                "native_selection_evidence": {"thread_id": sid},
+            }
+            aug = herdr_codex._augment_terminal_turn(base_turn)
+            self.assertIsInstance(aug.get("terminal_tail"), dict)
+
+            resumed_proc = {
+                "pid": 44203, "birth": [int(now - 10), 0],
+                "argv": ["codex", "resume", sid],
+            }
+            stalled_goal = {
+                "status": "blocked", "session_id": sid, "goal_id": gid,
+                "updated_at_ms": int((turn_epoch - 1) * 1000),
+            }
+            with mock.patch("ccc_codex_goal.blocked_goal", return_value=None), \
+                 mock.patch("ccc_codex_goal.goal_state_for_turn", return_value=stalled_goal):
+                admitted, reason, err_kind = herdr_codex.native_admission(
+                    endpoint, resumed_proc, aug, stalled_goal,
+                )
+            self.assertTrue(admitted, msg=reason)
+            self.assertEqual(reason, "native_codex_stalled_goal_resumable")
+            self.assertIsNone(err_kind)
+
+            # Paused Goal remains protected
+            paused_goal = dict(stalled_goal, status="paused")
+            with mock.patch("ccc_codex_goal.ordinary_turn_after_pause", return_value=False):
+                adm_p, rsn_p, _ = herdr_codex.native_admission(endpoint, resumed_proc, aug, paused_goal)
+            self.assertFalse(adm_p)
+
+            # 4. Non-user turn_aborted admitted vs user Ctrl-C turn_aborted rejected
+            for is_user, marker in (
+                (False, "<turn_aborted>\nThe previous turn was interrupted on purpose.\n</turn_aborted>"),
+                (True, "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>"),
+            ):
+                apath = (Path(tmp) / f"abort-{'user' if is_user else 'sys'}.jsonl").resolve()
+                alines = [
+                    {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "tid-a"}},
+                    {
+                        "timestamp": turn_iso, "type": "response_item",
+                        "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": marker}]},
+                    },
+                    {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "tid-a", "reason": "interrupted"}},
+                ]
+                apath.write_text("".join(json.dumps(x) + "\n" for x in alines), encoding="utf-8")
+                os.chmod(apath, 0o600)
+                ast = apath.stat()
+                aturn = herdr_codex._augment_terminal_turn({
+                    "kind": "turn_aborted", "session_id": sid, "turn_id": "tid-a",
+                    "at": float(turn_epoch), "error": None,
+                    "pid": 44203, "birth": [int(turn_epoch - 100), 0],
+                    "transcript_path": str(apath),
+                    "signature": [ast.st_ino, ast.st_size, ast.st_mtime_ns],
+                    "terminal_tail": None,
+                    "native_foreground_status": "ok",
+                    "native_selection_schema": 2,
+                    "native_selection_source": "schema2_committed_foreground",
+                    "native_selection_evidence": {"thread_id": sid},
+                })
+                proc_normal = {"pid": 44203, "birth": [int(turn_epoch - 100), 0], "argv": ["codex"]}
+                adm_a, rsn_a, kind_a = herdr_codex.native_admission(
+                    endpoint, proc_normal, aturn, {"status": "absent"},
+                )
+                if is_user:
+                    self.assertFalse(adm_a)
+                    self.assertEqual(rsn_a, "user_interrupted")
+                else:
+                    self.assertTrue(adm_a, msg=rsn_a)
+                    self.assertEqual(kind_a, "interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -278,7 +278,10 @@ def _read_evidence(source_event, hook_journal_path, binding, failure):
             display_count += 1
             if display_count > 24:
                 raise ValueError("unverified trailing turn bookkeeping")
-            if ctype not in ("file-history-snapshot", "file-history-delta", "cost-state") and cand.get("sessionId") != identity["session_id"]:
+            if ctype in ("file-history-snapshot", "file-history-delta", "cost-state", "api-request-shape"):
+                if cand.get("sessionId", identity["session_id"]) != identity["session_id"]:
+                    raise ValueError("unverified trailing turn bookkeeping")
+            elif cand.get("sessionId") != identity["session_id"]:
                 raise ValueError("unverified trailing turn bookkeeping")
             error_index -= 1
             continue

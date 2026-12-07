@@ -56,6 +56,18 @@ def policy(config, endpoint):
     return True, None
 
 
+_CODEX_FOOTER_LINE_RE = re.compile(
+    r'\bGPT-[\w.-]+\b|\bo[134](?:-[\w.-]+)?\b|\bcodex-[\w.-]+\b|'
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4,12}|'
+    r'[?] for shortcuts|← for agents|\bPlan mode\b|\bFast mode\b|'
+    r'context (?:left|used)|\b\d+%\s+(?:context\s+)?(?:left|used)\b|\b\d+[KM]\s+window\b|'
+    r'\bGoal (?:stalled|paused|achieved|hit usage limits)\b|\bPursuing goal\b|'
+    r'^Tip:|\b⚠\s*\d+\b|\bf2(?:\s+to\s+view)?\b|'
+    r'^(?:~(?:/|\s|$)|/[A-Za-z0-9._-]+/).*(?:·|\bGPT-|\bleft\b|\bused\b|\bGoal\b|\bf2\b)',
+    re.I,
+)
+
+
 def screen_admission(text):
     lines = text.splitlines()
     prompts = [i for i, line in enumerate(lines) if line.lstrip()[:1] in {'›', '»'}]
@@ -85,6 +97,13 @@ def screen_admission(text):
         r'\1', line) for line in lines[i + 1:]]
     lines[i + 1:] = [re.sub(r'\s*(?:·\s*)?⚠\s+\d+ warnings?\s+·\s+f2 to view\s*$', '', line)
                       if re.search(r'[?] for shortcuts|← for agents|Plan mode', line, re.I) else line for line in lines[i + 1:]]
+    # Multiline composer drafts render a bare prompt ('›' / '»') on row i and
+    # draft continuation rows immediately below before the blank separator row
+    # preceding the statusline (e.g. '›\n  /\n\n  GPT-...'). Preserve any draft.
+    if (prompt in {'›', '»'} and i + 1 < len(lines) and lines[i + 1].strip()
+            and any(not lines[b].strip() and any(lines[c].strip() for c in range(b + 1, len(lines)))
+                    for b in range(i + 2, len(lines)))):
+        return False, 'user_draft_preserved'
     footer = '\n'.join(lines[max(0, i - 18):])
     if re.search(r'\[<\d+;\d+;\d+[mM]', footer):
         return False, 'sgr_input_fragment_preserved'
@@ -99,6 +118,8 @@ def screen_admission(text):
     # "258K\nwindow", or shortened "⚠ 4 · f2" never break footer recognition.
     below = [line.strip() for line in lines[i + 1:] if line.strip()]
     if below:
+        if prompt in {'›', '»'} and not _CODEX_FOOTER_LINE_RE.search(below[0]):
+            return False, 'user_draft_preserved'
         joined = re.sub(r'\s+', ' ', ' '.join(below))
         if re.search(r'(?:[$%#]\s*$|^>>>\s)', joined):
             return False, 'composer_footer_unrecognized'
@@ -185,9 +206,203 @@ def goal_receipt_selection(saved, current):
         and current.get('native_selection_evidence'))
 
 
+def _resumed_session_matches(process, turn):
+    if not isinstance(process, dict) or not isinstance(turn, dict):
+        return False
+    sid = turn.get('session_id')
+    try:
+        if not isinstance(sid, str) or str(uuid.UUID(sid)) != sid:
+            return False
+    except (ValueError, TypeError, AttributeError):
+        return False
+    proc_resume = process.get('native_resume_id')
+    if proc_resume is None and isinstance(process.get('argv'), (list, tuple)):
+        try:
+            from ccc_native_processes import local_resume_id
+            proc_resume = local_resume_id(list(process['argv']))
+        except (ImportError, ValueError, TypeError):
+            proc_resume = None
+    turn_resume = turn.get('native_startup_resume_id')
+    if proc_resume is not None and turn_resume is not None and proc_resume != turn_resume:
+        return False
+    resumed = proc_resume if proc_resume is not None else turn_resume
+    return bool(isinstance(resumed, str) and resumed == sid)
+
+
+def _process_allows_prior_turn(process, turn, *, allow_standalone_resume_flag=False):
+    if not isinstance(process, dict) or not isinstance(turn, dict):
+        return False
+    if _resumed_session_matches(process, turn):
+        return True
+    argv = list(process.get('argv') or []) if isinstance(process.get('argv'), (list, tuple)) else []
+    options = argv[1:argv.index('--')] if '--' in argv else argv[1:]
+    if 'resume' in options:
+        for token in options[options.index('resume') + 1:]:
+            try:
+                if str(uuid.UUID(token)) != turn.get('session_id'):
+                    return False
+            except (ValueError, TypeError, AttributeError):
+                continue
+        if allow_standalone_resume_flag or selected_current_thread(turn):
+            return True
+    return turn.get('native_selection_source') in {
+        'schema2_committed_foreground', 'official_statusline_native_writer'}
+
+
+def _passive_thread_settings(event, sid):
+    if not isinstance(event, dict) or event.get('type') != 'event_msg':
+        return False
+    payload = event.get('payload')
+    flags = ('isMeta', 'isSynthetic', 'synthetic', 'isSidechain', 'isCompactSummary')
+    if (not isinstance(payload, dict)
+            or any(event.get(k) or payload.get(k) for k in flags)
+            or payload.get('type') != 'thread_settings_applied'
+            or payload.get('thread_id') != sid):
+        return False
+    settings = payload.get('thread_settings')
+    return (isinstance(settings, dict)
+            and isinstance(settings.get('model'), str) and bool(settings['model'])
+            and isinstance(settings.get('cwd'), str) and Path(settings['cwd']).is_absolute())
+
+
+def _augment_terminal_turn(turn, *, path=None, session_id=None):
+    """Prove terminal EOF across passive resume thread_settings_applied & non-user turn_aborted."""
+    if not isinstance(turn, dict) or turn.get('kind') not in {'task_complete', 'turn_aborted'}:
+        return turn
+    need_tail = not terminal_proven(turn)
+    need_abort_class = (turn.get('kind') == 'turn_aborted'
+                        and 'user_interrupted' not in turn
+                        and 'non_user_interrupted' not in turn)
+    if not need_tail and not need_abort_class:
+        return turn
+    raw_path = path if path is not None else turn.get('transcript_path')
+    sid = session_id if session_id is not None else turn.get('session_id')
+    tid = turn.get('turn_id')
+    signature = turn.get('signature')
+    if (not raw_path or not isinstance(sid, str) or not sid
+            or not isinstance(tid, str) or not tid
+            or not isinstance(signature, list) or len(signature) != 3
+            or any(type(n) is not int or n <= 0 for n in signature)):
+        return turn
+    try:
+        import ccc_codex_queue as native
+        tpath = Path(raw_path)
+        if not tpath.is_absolute() or tpath.is_symlink() or tpath.resolve(strict=True) != tpath:
+            return turn
+        fd = os.open(tpath, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb', buffering=0) as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_mode & 0o022
+                    or [before.st_ino, before.st_size, before.st_mtime_ns] != signature):
+                return turn
+            eof = signature[1]
+            window = min(eof, 512 * 1024)
+            offset = eof - window
+            raw = os.pread(stream.fileno(), window, offset)
+            if len(raw) != window or not raw.endswith(b'\n'):
+                return turn
+            if offset > 0:
+                skip = raw.find(b'\n') + 1
+                if not skip:
+                    return turn
+                raw, offset = raw[skip:], offset + skip
+            flags = ('isMeta', 'isSynthetic', 'synthetic', 'isSidechain', 'isCompactSummary')
+            pos = eof
+            term_pos = None
+            tail_valid = True
+            saw_user_abort = False
+            saw_non_user_abort = False
+            saw_user_goal_stop = False
+            saw_task_started = False
+            for line in reversed(raw.splitlines(keepends=True)):
+                pos -= len(line)
+                ev = json.loads(line)
+                if not isinstance(ev, dict) or any(ev.get(k) for k in flags):
+                    tail_valid = False
+                    break
+                pl = ev.get('payload')
+                if not isinstance(pl, dict) or any(pl.get(k) for k in flags):
+                    tail_valid = False
+                    break
+                outer, ptype = ev.get('type'), pl.get('type')
+                if term_pos is None:
+                    if outer == 'event_msg' and ptype == turn['kind']:
+                        if (pl.get('turn_id') != tid
+                                or native.epoch(ev.get('timestamp')) != turn.get('at')):
+                            tail_valid = False
+                            break
+                        if turn['kind'] == 'turn_aborted' and pl.get('reason') not in (None, 'interrupted'):
+                            saw_user_abort = True
+                        term_pos = pos
+                        if not need_abort_class:
+                            break
+                        continue
+                    if not (_passive_completion(ev, sid, tid) or _passive_thread_settings(ev, sid)):
+                        tail_valid = False
+                        break
+                    continue
+                # Scanning backwards inside turn_aborted turn up to its task_started.
+                if outer == 'event_msg':
+                    if ptype == 'task_started':
+                        if pl.get('turn_id') == tid:
+                            saw_task_started = True
+                        break
+                    if ptype in {'task_complete', 'turn_aborted'}:
+                        break
+                    if ptype == 'thread_goal_updated':
+                        gstatus = (pl.get('goal') or {}).get('status')
+                        if gstatus in {'paused', 'abandoned'}:
+                            saw_user_goal_stop = True
+                elif outer == 'response_item' and ptype == 'message':
+                    role = pl.get('role')
+                    for item in pl.get('content') or ():
+                        if not isinstance(item, dict):
+                            continue
+                        txt = item.get('text')
+                        if not isinstance(txt, str):
+                            continue
+                        low = txt.lower()
+                        if role == 'developer' and '<turn_aborted>' in low:
+                            if 'the user interrupted the previous turn' in low:
+                                saw_user_abort = True
+                            elif 'the previous turn was interrupted' in low:
+                                saw_non_user_abort = True
+                        if '<codex_internal_context' in low and 'source="user_goal"' in low:
+                            if 'status: "paused"' in low or 'status: "abandoned"' in low:
+                                saw_user_goal_stop = True
+            after = os.fstat(stream.fileno())
+            after_path = tpath.stat()
+            if ([after.st_ino, after.st_size, after.st_mtime_ns] != signature
+                    or [after_path.st_ino, after_path.st_size, after_path.st_mtime_ns] != signature):
+                return turn
+        if not tail_valid or term_pos is None:
+            return turn
+        out = dict(turn)
+        if need_tail:
+            tail_bytes = raw[term_pos - offset:]
+            if len(tail_bytes) != eof - term_pos:
+                return turn
+            out['terminal_tail'] = {
+                'offset': term_pos,
+                'end': eof,
+                'sha256': hashlib.sha256(tail_bytes).hexdigest(),
+            }
+        if need_abort_class:
+            if saw_user_abort or saw_user_goal_stop:
+                out['user_interrupted'] = True
+                out['non_user_interrupted'] = False
+            elif saw_non_user_abort or saw_task_started:
+                out['user_interrupted'] = False
+                out['non_user_interrupted'] = True
+        return out
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return turn
+
+
 def selected_goal_resume(turn, goal):
     """A stopped Goal requires the current client selection, not its startup SID."""
-    return bool(goal.get('status') == 'blocked'
+    return bool(goal.get('status') in {'blocked', 'stalled'}
                 and goal.get('session_id') == turn.get('session_id')
                 and isinstance(goal.get('goal_id'), str) and goal['goal_id']
                 and selected_current_thread(turn))
@@ -206,7 +421,7 @@ def goal_admission(endpoint, turn, goal, *, compact=False, completed_repair=None
             valid = completed_request_for(endpoint, turn, goal, attempts=request_attempts) is not None
         return (True, 'completed_goal_new_user_request') if valid else (
             False, 'completed_goal_requires_original_request_proof')
-    if status == 'blocked':
+    if status in {'blocked', 'stalled'}:
         diagnostics = {}
         bound = original.blocked_goal(target(endpoint), turn['pid'],
                                       current_turn=turn, diagnostics=diagnostics)
@@ -214,6 +429,25 @@ def goal_admission(endpoint, turn, goal, *, compact=False, completed_repair=None
                 and bound.get('turn_id') == turn.get('turn_id')
                 and bound.get('error') == turn.get('error')):
             return True, None
+        # Codex 0.164+ blocked-audit Goals finish cleanly with task_complete(error=None)
+        # and TUI "Goal stalled (/goal resume)", or are resumed in a new codex resume
+        # PID or after a non-user turn_aborted. Re-authenticate against the live DB row.
+        if (not compact
+                and (turn.get('error') is None
+                     or turn.get('kind') == 'turn_aborted'
+                     or diagnostics.get('reason') in {
+                         'native_failed_eof', 'native_turn_predates_process',
+                         'standalone_primary_turn_invalid'})
+                and selected_goal_resume(turn, goal)
+                and terminal_proven(turn)
+                and type(goal.get('updated_at_ms')) is int and goal['updated_at_ms'] > 0
+                and (not isinstance(turn.get('at'), (int, float))
+                     or goal['updated_at_ms'] / 1000 <= turn['at'] + 5.0)):
+            probe = {k: v for k, v in turn.items() if k != 'standalone_primary'}
+            probe['kind'] = 'task_complete'
+            live_goal = original.goal_state_for_turn(target(endpoint), probe)
+            if live_goal == goal:
+                return True, None
         return False, 'blocked_goal_evidence_unavailable'
     if status == 'paused' and not compact and original.ordinary_turn_after_pause(
             target(endpoint), turn, goal):
@@ -226,20 +460,31 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
     import cmux_codex_watch as original
     if (not isinstance(turn, dict) or turn.get('pid') != process['pid']
             or turn.get('birth') != process['birth'] or not turn.get('session_id')
-            or not turn.get('turn_id') or turn.get('kind') != 'task_complete'
-            or not terminal_proven(turn)):
+            or not turn.get('turn_id')
+            or turn.get('kind') not in {'task_complete', 'turn_aborted'}):
+        return False, 'native_failed_turn_unverified', None
+    if turn.get('kind') == 'turn_aborted':
+        if turn.get('user_interrupted') is True:
+            return False, 'user_interrupted', None
+        if turn.get('non_user_interrupted') is not True:
+            return False, 'native_failed_turn_unverified', None
+    if not terminal_proven(turn):
         return False, 'native_failed_turn_unverified', None
     at = turn.get('at')
     born = process['birth'][0] + process['birth'][1] / 1e6
     if (type(at) not in (int, float) or not math.isfinite(at)
-            or not born <= at <= time.time() + 1 or time.time() - at > 24 * 3600):
+            or not 0 < at <= time.time() + 1
+            or (at < born and not (selected_current_thread(turn)
+                                   and _process_allows_prior_turn(process, turn)))):
         return False, 'native_terminal_outside_process_lifecycle', None
     error = turn.get('error')
     message = error.get('message') if isinstance(error, dict) else None
     kind = native_retry_status_kind(error)
     if kind is None and isinstance(message, str):
         kind = original._match_error_block(message)
-    if not compact_continue and error is None and goal.get('status') == 'active':
+    if (not compact_continue and error is None
+            and turn.get('kind') == 'task_complete'
+            and goal.get('status') == 'active'):
         # A successful single turn can finish while the user's native Goal is
         # still active. It is continuation authority only for the authentic
         # currently selected thread, not an old resume SID or optional reader.
@@ -254,14 +499,26 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
                 or not turn['last_agent_message'].strip()):
             return False, 'native_active_goal_continuation_unverified', None
         return True, 'native_codex_active_goal_unfinished', None
-    if compact_continue:
-        if error:
+    if (not compact_continue and error is None
+            and turn.get('kind') == 'task_complete'
+            and goal.get('status') in {'blocked', 'stalled'}):
+        if not selected_goal_resume(turn, goal):
+            return False, 'native_blocked_goal_selection_unverified', None
+        allowed, reason = goal_admission(endpoint, turn, goal, compact=False,
+                                         request_attempts=request_attempts)
+        return (True, 'native_codex_stalled_goal_resumable', None) if allowed else (False, reason, None)
+    if (not compact_continue and error is None
+            and turn.get('kind') == 'turn_aborted'
+            and turn.get('non_user_interrupted') is True):
+        kind = 'interrupted'
+    elif compact_continue:
+        if error or turn.get('kind') != 'task_complete':
             return False, 'original_compact_not_successful', kind
     elif (kind not in original.PROVIDER_RETRYABLE | {'stream'}
           or not original._is_recovery_candidate(original.ScreenState(
               'recoverable_error', error_type=kind, message_kind='codex'))):
         return False, 'native_terminal_not_retryable', kind
-    if (goal.get('status') == 'blocked' and not compact_continue
+    if (goal.get('status') in {'blocked', 'stalled'} and not compact_continue
             and kind != 'invalid_encrypted_content'
             and not selected_goal_resume(turn, goal)):
         return False, 'native_blocked_goal_selection_unverified', kind
@@ -453,9 +710,11 @@ def _read_statusline_current(guard, endpoint, pane, process, state):
             return unknown('selected native lifecycle is incomplete or changing')
         if not rollout_open and snapshot.get('kind') not in {'task_complete','turn_aborted'}:
             return unknown('closed selected rollout has no terminal native boundary')
-        turn=dict(snapshot,pid=process['pid'],birth=process['birth'],process_start=start,
-                  session_id=sid,transcript_path=str(path))
-        goal=(guard.goal.goal_state_for_turn(codex.target(endpoint),turn) if turn['kind']=='task_complete'
+        raw_turn=dict(snapshot,pid=process['pid'],birth=process['birth'],process_start=start,
+                      session_id=sid,transcript_path=str(path))
+        turn=_augment_terminal_turn(raw_turn,path=path,session_id=sid)
+        goal=(guard.goal.goal_state_for_turn(codex.target(endpoint),dict(turn,kind='task_complete'))
+              if turn['kind'] in {'task_complete','turn_aborted'}
               else guard.goal.goal_state_for_open_turn(codex.target(endpoint),turn)
               if turn['kind'] in {'task_started','native_activity','user_message'} else {'status':'unknown'})
         again,text2=codex.statusline_binding_read(guard,endpoint,spec,require_empty=False)
@@ -467,6 +726,7 @@ def _read_statusline_current(guard, endpoint, pane, process, state):
                 or (path not in files2 and snapshot.get('kind') not in {'task_complete','turn_aborted'})
                 or not linked(lock,files[lock]) or not linked(path,file_identity)
                 or queue.task_snapshot(path,sid)!=snapshot
+                or _augment_terminal_turn(raw_turn,path=path,session_id=sid)!=turn
                 or source.read_bytes()!=raw
                 or foreground.read_foreground(process['pid'],request_observation_directory_matches)[0]!=native_status
                 or (stale is not None and foreground.stale_optional_foreground(process['pid'],request_observation_directory_matches)!=stale)):
@@ -563,6 +823,40 @@ def _fast_observation_pin(guard, process, turn):
         return None
 
 
+def _read_resumed_standalone_turn(endpoint, process, sessions_root, *, require_stale_foreground=False):
+    """Recover an idle resumed CLI writer whose pre-resume turn predates PID birth."""
+    try:
+        from ccc_standalone_primary import _inventory
+        from ccc_codex_queue import task_snapshot
+        proof = _inventory(target(endpoint), process['pid'], sessions_root)
+        if require_stale_foreground and proof.get('admission', {}).get('kind') != 'prior_generation':
+            return None
+        client = proof.get('process') or {}
+        sid = proof.get('session_id')
+        if client.get('birth') != process.get('birth') or not isinstance(sid, str):
+            return None
+        probe = {'session_id': sid, 'native_startup_resume_id': process.get('native_resume_id')}
+        if not _process_allows_prior_turn(process, probe, allow_standalone_resume_flag=True):
+            return None
+        path = Path(proof['nodes'][sid]['path'])
+        snapshot = task_snapshot(path, sid)
+        born = client['birth'][0] + client['birth'][1] / 1e6
+        if (not snapshot or snapshot.get('kind') == 'unknown'
+                or not isinstance(snapshot.get('at'), (int, float))
+                or snapshot['at'] >= born):
+            return None
+        raw_turn = {**snapshot, 'pid': process['pid'], 'process_start': client['process_start'],
+                    'birth': client['birth'], 'session_id': sid, 'transcript_path': str(path)}
+        augmented = _augment_terminal_turn(raw_turn, path=path, session_id=sid)
+        if (_inventory(target(endpoint), process['pid'], sessions_root) != proof
+                or task_snapshot(path, sid) != snapshot
+                or _augment_terminal_turn(raw_turn, path=path, session_id=sid) != augmented):
+            return None
+        return augmented
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error):
+        return None
+
+
 def _read_stale_standalone(guard, endpoint, pane, process, state, *, allow_fast=False):
     cache = getattr(guard, '_fast_stale_standalone_cache', None)
     if cache is None:
@@ -575,7 +869,13 @@ def _read_stale_standalone(guard, endpoint, pane, process, state, *, allow_fast=
             return copy.deepcopy(saved_turn)
     reader = _current_reader(guard, endpoint, pane, process, state)
     turn = reader._stale_foreground_standalone_turn(target(endpoint), process['pid'])
+    if turn is None or turn.get('kind') == 'unknown':
+        resumed = _read_resumed_standalone_turn(
+            endpoint, process, reader.sessions_root, require_stale_foreground=True)
+        if resumed is not None:
+            turn = resumed
     if turn is not None and turn.get('kind') != 'unknown':
+        turn = _augment_terminal_turn(turn)
         pin = _fast_observation_pin(guard, process, turn)
         if pin is not None:
             cache[ckey] = (pin, copy.deepcopy(turn))
@@ -597,13 +897,22 @@ def _read_current(guard, endpoint, pane, process, state, *, allow_fast=False):
             return copy.deepcopy(saved_turn), copy.deepcopy(saved_goal)
     reader = _current_reader(guard, endpoint, pane, process, state)
     turn = reader._open_process_turn(target(endpoint), fresh=True)
+    if not isinstance(turn, dict) or turn.get('kind') == 'unknown' or not turn.get('session_id'):
+        resumed = _read_resumed_standalone_turn(
+            endpoint, process, reader.sessions_root, require_stale_foreground=False)
+        if resumed is not None:
+            turn = resumed
     if (not isinstance(turn, dict) or not turn.get('session_id')
             or turn.get('pid') != process['pid'] or turn.get('birth') != process['birth']):
         cache.pop(ckey, None)
         reason = turn.get('reason') if isinstance(turn, dict) else None
         return {'kind': 'unknown', 'reason': reason or 'Original native reader identity unavailable'}, {'status': 'unknown'}
-    goal = (guard.goal.goal_state_for_turn(target(endpoint), turn)
-            if turn.get('kind') == 'task_complete' else
+    pre_augment = turn
+    turn = _augment_terminal_turn(turn)
+    goal_probe = ({k: v for k, v in turn.items() if k != 'standalone_primary'}
+                  if turn != pre_augment or turn.get('kind') == 'turn_aborted' else turn)
+    goal = (guard.goal.goal_state_for_turn(target(endpoint), dict(goal_probe, kind='task_complete'))
+            if turn.get('kind') in {'task_complete', 'turn_aborted'} else
             guard.goal.goal_state_for_open_turn(target(endpoint), turn)
             if turn.get('kind') in {'task_started', 'native_activity', 'user_message'} else {'status': 'unknown'})
     pin = _fast_observation_pin(guard, process, turn)
@@ -1063,7 +1372,7 @@ def panel_control_coverage(row, endpoint, config, *, service_armed):
     if row.get('continuation_eligible') is True and row.get('auto_input_enabled') is True:
         return dict(result, state='eligible', reason=row.get('recovery_reason')
                     or 'original_current_admission_passed', input_eligible=True)
-    if (row.get('native_goal') or {}).get('status') == 'blocked' and not result['current_selection_verified']:
+    if (row.get('native_goal') or {}).get('status') in {'blocked', 'stalled'} and not result['current_selection_verified']:
         return dict(result, state='selection_unavailable',
                     reason='native_blocked_goal_selection_unverified')
     return dict(result, state='waiting', reason=row.get('recovery_reason')
@@ -1099,7 +1408,8 @@ FAILED_TURN_RECEIVED = frozenset({'native_received', 'native_goal_resumed', 'nat
 FAILED_TURN_ADMISSION_IDENTITY = frozenset({'native_blocked_goal_selection_unverified',
     'blocked_goal_evidence_unavailable', 'completed_goal_requires_original_request_proof',
     'native_goal_unknown'})
-FAILED_TURN_BACKING_OFF = frozenset({'original_retry_interval', 'client_working_or_reconnecting',
+FAILED_TURN_BACKING_OFF = frozenset({'original_retry_interval', 'stalled_goal_retry_backoff',
+    'client_working_or_reconnecting',
     'provider_retry_server_floor', 'provider_retry_shared_slot', 'provider_retry_local_cooldown'})
 FAILED_TURN_DRAFT_BLOCKED = frozenset({'user_draft_preserved', 'dialog_or_queued_input',
     'composer_not_verified_empty', 'composer_footer_unrecognized',
@@ -1123,7 +1433,10 @@ def failed_turn_candidate(row, turn, allowed, reason, kind):
     Successful active-Goal turns, open turns and non-retryable terminals are
     outside this denominator. The record is accounting only, never admission.
     """
-    if (row.get('auto_input_enabled') is not True or not turn.get('error')
+    is_failed_or_interrupted = bool(
+        turn.get('error')
+        or (turn.get('kind') == 'turn_aborted' and turn.get('non_user_interrupted') is True))
+    if (row.get('auto_input_enabled') is not True or not is_failed_or_interrupted
             or not turn.get('session_id') or not turn.get('turn_id')
             or not (allowed or reason in FAILED_TURN_ADMISSION_IDENTITY)):
         return None
@@ -1415,7 +1728,7 @@ def receipt(attempt, *, current_proof=None):
                 or not goal_receipt_selection(saved_turn, turn)
                 or goal.get('session_id') != saved_turn['session_id']
                 or goal.get('goal_id') != saved_goal.get('goal_id')
-                or goal.get('status') not in {'active', 'blocked', 'complete'}
+                or goal.get('status') not in {'active', 'blocked', 'stalled', 'complete'}
                 or type(goal.get('updated_at_ms')) is not int
                 or goal['updated_at_ms'] <= saved_goal.get('updated_at_ms', 0)):
             return None
@@ -1617,7 +1930,8 @@ def provider_evidence(guard, endpoint, turn, error_type):
     from ccc_provider_retry import RETRYABLE
     if error_type not in RETRYABLE:
         return None
-    provider = turn.get('model_provider') or guard.goal.provider_for_turn(target(endpoint), turn)
+    provider_probe = {k: v for k, v in turn.items() if k != 'standalone_primary'}
+    provider = turn.get('model_provider') or guard.goal.provider_for_turn(target(endpoint), provider_probe)
     message = str((turn.get('error') or {}).get('message') or '')
     evidence = guard.codex_provider_retry.observe(turn.get('session_id'), provider,
         turn.get('turn_id'), error_type, message, turn.get('at'))
@@ -1637,6 +1951,45 @@ def persist_ledger(path, ledger, row):
                    recovery_reason='original_ledger_persistence_failed; no replay')
         return False
     return True
+
+
+STALLED_GOAL_BACKOFF_SCHEDULE = (30.0, 120.0, 300.0, 600.0)
+STALLED_GOAL_STREAK_RESET_SEC = 1800.0
+
+
+def stalled_goal_backoff_seconds(related, *, session_id, goal_id, base_interval, now=None):
+    """Immediate 1st error-free stalled-Goal resume; bounded backoff on repeated re-stalls."""
+    now_ts = time.time() if now is None else now
+    sent = sorted(
+        (a for a in related
+         if a.get('input_operations', 0) > 0
+         or a.get('phase') in {'submitted', 'native_goal_resumed', 'native_received',
+                               'write_unknown', 'receipt_unknown'}),
+        key=lambda a: float(a.get('attempted_at') or 0.0),
+        reverse=True,
+    )
+    streak = 0
+    prev_ts = now_ts
+    latest_ts = 0.0
+    for a in sent:
+        ts = float(a.get('attempted_at') or 0.0)
+        src_turn = (a.get('source') or {}).get('turn') or {}
+        src_goal = (a.get('source') or {}).get('goal') or {}
+        if (ts <= 0
+                or prev_ts - ts > STALLED_GOAL_STREAK_RESET_SEC
+                or a.get('route') != 'goal_resume'
+                or src_turn.get('session_id') != session_id
+                or src_goal.get('goal_id') != goal_id
+                or src_turn.get('error') is not None):
+            break
+        if streak == 0:
+            latest_ts = ts
+        streak += 1
+        prev_ts = ts
+    if streak == 0:
+        return base_interval, 0.0
+    delay = STALLED_GOAL_BACKOFF_SCHEDULE[min(streak - 1, len(STALLED_GOAL_BACKOFF_SCHEDULE) - 1)]
+    return max(base_interval, delay), latest_ts
 
 
 def mark_pending_attention(attempt):
@@ -1762,7 +2115,8 @@ def step(guard, snapshot, state):
         turn, goal = proof['turn'], proof['goal']
         if (turn.get('kind') == 'task_complete' and not turn.get('error')
                 and turn.get('last_agent_message') and guard.codex_provider_retry.path.exists()):
-            provider = turn.get('model_provider') or guard.goal.provider_for_turn(target(endpoint), turn)
+            provider_probe = {k: v for k, v in turn.items() if k != 'standalone_primary'}
+            provider = turn.get('model_provider') or guard.goal.provider_for_turn(target(endpoint), provider_probe)
             guard.codex_provider_retry.success(turn.get('session_id'), provider, at=turn['at'],
                 completed_turn=turn.get('turn_id'), last_agent_message=turn.get('last_agent_message'), error=None)
         ident = dict(turn, **target(endpoint))
@@ -1784,7 +2138,7 @@ def step(guard, snapshot, state):
             continue
         elif row.get('native_error_type') == 'invalid_encrypted_content':
             route = 'compact'
-        elif goal.get('status') == 'blocked':
+        elif goal.get('status') in {'blocked', 'stalled'}:
             if not selected_goal_resume(turn, goal):
                 row.update(continuation_eligible=False, recovery_reason='native_blocked_goal_selection_unverified')
                 continue
@@ -1824,7 +2178,16 @@ def step(guard, snapshot, state):
             config = verify_original(guard, endpoint, pane, native, row['server'], proof, state,
                                      compact_continue=compact_continue, completed_repair=repair if compact_continue else None)
             interval = max(1.0, float(config.get('send_interval_sec', 1)))
-            if time.time() - max((a.get('attempted_at', 0) for a in related), default=0) < interval:
+            now_ts = time.time()
+            if (route == 'goal_resume' and turn.get('error') is None
+                    and turn.get('kind') == 'task_complete'):
+                stalled_delay, stalled_last = stalled_goal_backoff_seconds(
+                    related, session_id=turn['session_id'], goal_id=goal.get('goal_id'),
+                    base_interval=interval, now=now_ts)
+                if stalled_last and now_ts - stalled_last < stalled_delay:
+                    row.update(recovery_reason='stalled_goal_retry_backoff')
+                    continue
+            if now_ts - max((a.get('attempted_at', 0) for a in related), default=0) < interval:
                 row.update(recovery_reason='original_retry_interval')
                 continue
             message = ('/compact' if route == 'compact' else
@@ -2305,17 +2668,26 @@ def statusline_maintenance(guard, snapshot, state, input_ledger):
 # Original V171 bounded request provenance; no new controller or reader.
 
 def completed_request_environment(payload, tid):
-    """Exact official harness environment context is advisory, never a task."""
+    """Exact official harness environment or AGENTS.md context is advisory, never a task."""
     metadata = payload.get('internal_chat_message_metadata_passthrough')
     content = payload.get('content')
     if (not isinstance(metadata, dict) or metadata.get('turn_id') != tid
-            or metadata.get('content_item_kinds') != ['environments.environment_context']
-            or metadata.get('content_item_metadata') != [{'provenance': {'type': 'harness', 'hook': False}}]
             or not isinstance(content, list) or len(content) != 1
             or not isinstance(content[0], dict) or content[0].get('type') != 'input_text'):
         return False
     text = content[0].get('text')
-    if not isinstance(text, str) or not text.startswith('<environment_context>') or not text.endswith('</environment_context>'):
+    if not isinstance(text, str):
+        return False
+    if (metadata.get('content_item_kinds') == ['agents_md.instructions']
+            and metadata.get('content_item_metadata') in (
+                [{'provenance': {'type': 'agents_md'}}],
+                [{'provenance': {'type': 'agents_md', 'hook': False}}])):
+        return (text.startswith('# AGENTS.md instructions for ')
+                and '<INSTRUCTIONS>' in text
+                and text.rstrip().endswith('</INSTRUCTIONS>'))
+    if (metadata.get('content_item_kinds') != ['environments.environment_context']
+            or metadata.get('content_item_metadata') != [{'provenance': {'type': 'harness', 'hook': False}}]
+            or not text.startswith('<environment_context>') or not text.endswith('</environment_context>')):
         return False
     import xml.etree.ElementTree as ET
     try:
@@ -2366,12 +2738,16 @@ def _completed_request_source(identity, source, path, goal, *, expected_continua
         if not all(isinstance(value, dict) for value in (identity, source, goal)):
             return None
         sid, tid = str(uuid.UUID(identity['session_id'])), str(uuid.UUID(source['turn_id']))
+        failed_complete_ok = (source.get('kind') == 'task_complete'
+                              and isinstance(source.get('error'), dict)
+                              and completed_request_error(source['error'].get('message')))
+        aborted_ok = (source.get('kind') == 'turn_aborted'
+                      and not source.get('user_interrupted')
+                      and source.get('error') is None)
         if (any(not identity.get(k) for k in IDENTITY_FIELDS)
                 or any(identity.get(k) != source.get(k)
                        for k in ('session_id', 'pid', 'process_start', 'turn_id', 'at'))
-                or source.get('kind') != 'task_complete'
-                or not isinstance(source.get('error'), dict)
-                or not completed_request_error(source['error'].get('message'))
+                or not (failed_complete_ok or aborted_ok)
                 or goal.get('status') != 'complete' or goal.get('session_id') != sid
                 or not isinstance(goal.get('goal_id'), str) or not goal['goal_id']
                 or type(goal.get('updated_at_ms')) is not int or goal['updated_at_ms'] <= 0):
@@ -2445,17 +2821,31 @@ def _completed_request_source(identity, source, path, goal, *, expected_continua
                 payload, outer = event['payload'], event.get('type')
                 kind = payload.get('type')
                 if completed is not None:
-                    if not _passive_completion(event, sid, tid):
+                    if not (_passive_completion(event, sid, tid) or _passive_thread_settings(event, sid)):
                         return None
                     continue
-                if outer == 'event_msg' and kind in {'turn_aborted', 'task_started'}:
+                if outer == 'event_msg' and kind == 'task_started':
                     return None
-                if outer == 'event_msg' and kind == 'task_complete':
-                    if (payload.get('turn_id') != tid or payload.get('error') != source['error']
+                if outer == 'event_msg' and kind == 'turn_aborted':
+                    if (not aborted_ok or payload.get('turn_id') != tid
+                            or payload.get('reason') not in (None, 'interrupted')
                             or native.epoch(event.get('timestamp')) != source['at']
                             or position != tail['offset']):
                         return None
                     completed = position
+                elif outer == 'event_msg' and kind == 'task_complete':
+                    if (not failed_complete_ok or payload.get('turn_id') != tid
+                            or payload.get('error') != source['error']
+                            or native.epoch(event.get('timestamp')) != source['at']
+                            or position != tail['offset']):
+                        return None
+                    completed = position
+                elif outer == 'response_item' and kind == 'message' and payload.get('role') == 'developer':
+                    for item in payload.get('content') or ():
+                        if isinstance(item, dict) and isinstance(item.get('text'), str):
+                            low = item['text'].lower()
+                            if '<turn_aborted>' in low and 'the user interrupted the previous turn' in low:
+                                return None
                 elif outer == 'event_msg' and kind == 'user_message':
                     advisory.append(payload.get('message'))
                 elif outer == 'response_item' and kind == 'message' and payload.get('role') == 'user':
@@ -2519,12 +2909,17 @@ def capture_completed_request(identity, source, path, goal, *, expected_continua
     try:
         if not all(isinstance(value, dict) for value in (identity, source, goal)):
             return None
-        snapshot = native.task_snapshot(path, identity['session_id'])
+        snapshot = _augment_terminal_turn(
+            native.task_snapshot(path, identity['session_id']),
+            path=path, session_id=identity['session_id'])
         keys = ('kind', 'turn_id', 'at', 'error', 'signature', 'terminal_tail')
         if not snapshot or any(snapshot.get(k) != source.get(k) for k in keys):
             return None
         value = _completed_request_source(identity, source, path, goal, expected_continuation=expected_continuation)
-        return value if value and native.task_snapshot(path, identity['session_id']) == snapshot else None
+        again = _augment_terminal_turn(
+            native.task_snapshot(path, identity['session_id']),
+            path=path, session_id=identity['session_id'])
+        return value if value and again == snapshot else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -2554,7 +2949,9 @@ def completed_request_matches(record, turn, goal, *, request_attempts=None):
             return False
         if not reprove_completed_request(proof, request_attempts):
             return False
-        snapshot = native.task_snapshot(record['path'], turn['session_id'])
+        snapshot = _augment_terminal_turn(
+            native.task_snapshot(record['path'], turn['session_id']),
+            path=record['path'], session_id=turn['session_id'])
         keys = ('kind', 'turn_id', 'at', 'error', 'signature', 'terminal_tail')
         if not snapshot or any(snapshot.get(k) != turn.get(k) for k in keys):
             return False
@@ -2585,7 +2982,8 @@ def completed_request_matches(record, turn, goal, *, request_attempts=None):
                     return False
                 outer, kind = event.get('type'), payload.get('type')
                 if completed is not None:
-                    if not _passive_completion(event, turn['session_id'], turn['turn_id']):
+                    if not (_passive_completion(event, turn['session_id'], turn['turn_id'])
+                            or _passive_thread_settings(event, turn['session_id'])):
                         return False
                     continue
                 if outer == 'event_msg' and kind == 'turn_aborted':
@@ -2633,7 +3031,9 @@ def completed_request_matches(record, turn, goal, *, request_attempts=None):
                     or native._task_stamp(os.fstat(stream.fileno())) != stamp
                     or native._task_stamp(path.stat()) != stamp):
                 return False
-        return native.task_snapshot(path, turn['session_id']) == snapshot
+        return _augment_terminal_turn(
+            native.task_snapshot(path, turn['session_id']),
+            path=path, session_id=turn['session_id']) == snapshot
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return False
 

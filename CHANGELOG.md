@@ -2,8 +2,11 @@
 
 ## 0.3.5
 
-- Preserve active session `start`, `prompt`, and `prompt_history` across in-session Claude Code `SessionStart` (`source == "compact"`) events for the same bound `(session_id, transcript_id)` and exempt verified mainline `isCompactSummary` (`isVisibleInTranscriptOnly: true`) user records from superseding `<task-notification>` boundaries in `ccc_herdr_lifecycle`.
-- Resolve Claude Code `2.1.x` system-sourced queued turns (`isMeta: true`, `promptSource: "system"`, `turnOrigin` in `scheduled` / `task_notification` / `task-notification` / `peer`), priority-ordered queue consumption, `popAll` composer recalls, and legacy `remove` (`reason: null`) mid-turn absorptions in `claude_provider_native_evidence._unresolved_queue` while keeping unconsumed and non-system `isMeta` records fail-closed.
+- Resume error-free stalled Codex `0.164+` Goals (`Goal stalled (/goal resume)`, `status in {"blocked", "stalled"}` with `task_complete(error=None)`) via `/goal resume` (`route="goal_resume"`) with bounded anti-spin backoff (`30s`–`600s` across repeated re-stalls within `30m`), while keeping `Goal paused` fail-closed.
+- Remove the false `24h` turn-age cutoff in `ccc_herdr_codex`, authenticate `codex resume <sid>` prior-turn ownership (`at < born`) and trailing `thread_settings_applied` events, recover non-user `turn_aborted` (`■ Conversation interrupted`) turns while rejecting user Ctrl-C interrupts, and preserve multiline bare-prompt (`›\n  ...`) composer drafts.
+- Preserve active session `start`, `prompt`, `prompt_history`, and open-turn `UserPromptSubmit` state (`native_turn_open`) across in-session Claude Code `SessionStart` (`source == "compact"`) events, raise `MAX_JOURNAL` to `128 MiB`, and exempt verified mainline `isCompactSummary` (`isVisibleInTranscriptOnly: true`) user records from superseding `<task-notification>` boundaries in `ccc_herdr_lifecycle`.
+- Classify `401 API key is disabled` relay errors as retryable `claude_auth` with friction backoff while expanding Anthropic Safeguards (`articles/15363606`, `articles/16049681`, `safeguards stopped the response`, curly-apostrophe refusals) circuit-breaker detection, and authenticate Herdr `0.9.5+` `--handoff-import` server processes and Homebrew Cellar binaries during dynamic session discovery.
+- Resolve Claude Code `2.1.x` system-sourced queued turns (`isMeta: true`, `promptSource: "system"`, `turnOrigin` in `scheduled` / `task_notification` / `task-notification` / `peer`), priority-ordered queue consumption, `popAll` composer recalls, legacy `remove` (`reason: null`) mid-turn absorptions, and optional `sessionId` on `api-request-shape` display records in `claude_provider_native_evidence`.
 
 ## 0.3.4
 

@@ -178,7 +178,7 @@ def classify_stop_failure(error: Any, error_details: Any = "") -> dict[str, Any]
         kind, reason = "claude_model_unavailable", "model_unavailable"
     elif re.search(
         r"authentication[_ ](?:failed|error)|oauth_org_not_allowed|cloud_credential_error|"
-        r"please run /login|invalid[_ ](?:api[_ ]?)?key|(?:api[_ ]?key|credentials?).{0,32}(?:expired|revoked|invalid)|"
+        r"please run /login|invalid[_ ](?:api[_ ]?)?key|(?:api[_ ]?key|credentials?).{0,32}(?:expired|revoked|invalid|disabled)|"
         r"permission[_ ]error|unauthorized|forbidden|所属分组.{0,12}(?:已删除|不存在|禁用)|"
         r"无效.{0,8}(?:密钥|令牌)|(?:密钥|令牌).{0,8}(?:失效|过期|禁用)|无权访问|认证失败", folded,
     ) or codes.intersection({"401", "403"}):
