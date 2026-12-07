@@ -1282,12 +1282,19 @@ def native_observation(row, process, *, allow_cache=False):
     if bool(event.get('completed')) != completed:
         raise ValueError('Original completion result and actual native reply disagree')
     result['native_completion_reported'] = completed
-    user_action_hold = bool(failed and _CLAUDE_USER_ACTION_REQUIRED_RE.search(text))
+    block_reason = protocol.non_retryable_claude_block_reason(text)
+    if failed and not block_reason and failure and failure.get('error_reason') in {'safeguard_15363606', 'api_key_disabled'}:
+        block_reason = failure['error_reason']
+    explicit_done = completed or bool(not failed and protocol.explicit_completion_marker_present(text))
+    user_action_hold = bool(failed and not block_reason and _CLAUDE_USER_ACTION_REQUIRED_RE.search(protocol._unfenced_unquoted_text(text)))
     result['continuation_eligible'] = (
-        not completed and not protocol_hold and not event.get('stop_hook_active') and not user_action_hold
+        not explicit_done and not protocol_hold and not event.get('stop_hook_active')
+        and not block_reason and not user_action_hold
     )
     result['recovery_reason'] = (
-        'completed' if completed else 'collaboration_protocol_held' if protocol_hold
+        block_reason if block_reason
+        else 'completed' if explicit_done
+        else 'collaboration_protocol_held' if protocol_hold
         else 'stop_hook_active' if event.get('stop_hook_active')
         else 'claude_safeguards_or_context_limit_held' if user_action_hold
         else 'incomplete_native_turn'
@@ -1335,24 +1342,49 @@ def composer_state(text, kind):
 
 
 _CLAUDE_USER_ACTION_REQUIRED_RE = re.compile(
-    r"articles/(?:15363606|16049681)|"
-    r"safeguards\s+(?:flagged\s+this\s+message|stopped\s+the\s+response)|"
-    r"double press esc to edit your last message|"
-    r"(?:claude(?:\s+code)?|opus|sonnet|haiku)[^\r\n]{0,24}can['’]t\s+respond\s+to\s+this\s+message|"
-    r"prompt (?:is )?too long|context (?:length|window).{0,24}exceed",
+    r"safeguards flagged this message|double press esc to edit your last message|"
+    r"claude code can't respond to this message|prompt (?:is )?too long|"
+    r"context (?:length|window).{0,24}exceed",
     re.I,
 )
+
+
+def _current_turn_visible_body(lines, prompts):
+    """Extract only the current turn output above the live composer box."""
+    if not prompts:
+        raw_slice = lines[-40:]
+    elif len(prompts) >= 2:
+        raw_slice = lines[prompts[-2] + 1 : prompts[-1]]
+    else:
+        raw_slice = lines[: prompts[-1]]
+    trimmed = list(raw_slice)
+    while trimmed:
+        s = trimmed[-1].strip()
+        if not s or re.fullmatch(r'[─━\- ]+(?:[^\r\n❯\x00-\x1f]{1,160}\s+[─━\-]{1,8})?', s):
+            trimmed.pop()
+            continue
+        if re.match(r'^[✻※✶✳✢✽*]\s+.+\bfor\s+\d', s):
+            trimmed.pop()
+            continue
+        break
+    cleaned = [line[1:].lstrip() if line.startswith('⏺') else line for line in trimmed]
+    return '\n'.join(cleaned)
 
 
 def screen_guard(text):
     """Current bottom-of-reply guards; historical banners do not authorize input."""
     import re
+    import claude_ccc_protocol as protocol
     lines = text.splitlines()
     prompts = [i for i, s in enumerate(lines) if s.lstrip().startswith('❯')]
     footer = '\n'.join(lines[max(0, prompts[-1] - 16):]) if prompts else '\n'.join(lines[-25:])
+    turn_body = _current_turn_visible_body(lines, prompts)
     if re.search(r'Interrupted\s*·|What should Claude do instead', footer):
         return 'user_interrupted'
-    if _CLAUDE_USER_ACTION_REQUIRED_RE.search(footer):
+    block_reason = protocol.non_retryable_claude_block_reason(turn_body if prompts else footer)
+    if block_reason is not None:
+        return block_reason
+    if _CLAUDE_USER_ACTION_REQUIRED_RE.search(protocol._unfenced_unquoted_text(turn_body if prompts else footer)):
         return 'claude_safeguards_or_context_limit_held'
     if re.search(r'Esc to cancel|Do you trust|Permission required|Enter to confirm|Select.{0,25}model', footer, re.I):
         return 'dialog'
@@ -1362,6 +1394,8 @@ def screen_guard(text):
         footer, re.I,
     ):
         return 'client_working_or_reconnecting'
+    if composer_state(text, 'claude') == 'empty' and protocol.explicit_completion_marker_present(turn_body):
+        return 'completed'
     return None
 
 

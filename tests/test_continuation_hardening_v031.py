@@ -684,14 +684,18 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             "❯\n"
             "─────────────────────────────────────────\n"
         )
-        self.assertEqual(life.screen_guard(safeguards_screen), "claude_safeguards_or_context_limit_held")
+        self.assertEqual(life.screen_guard(safeguards_screen), "safeguard_15363606")
         allowed, reason = life.admission(
             {"continuation_eligible": True, "recovery_reason": "incomplete_native_turn"},
             safeguards_screen,
             enabled=True,
         )
         self.assertFalse(allowed)
-        self.assertEqual(reason, "claude_safeguards_or_context_limit_held")
+        self.assertEqual(reason, "safeguard_15363606")
+        self.assertEqual(
+            life.screen_guard("API Error: Prompt is too long (context window exceeded)\n❯\n"),
+            "claude_safeguards_or_context_limit_held",
+        )
 
         # 2. Compaction catch-up budget capped at 16 MiB / 0.35s
         self.assertEqual(herdr_codex.COMPACT_CYCLE_BYTES, 16 * 1024 * 1024)
@@ -966,25 +970,34 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             self.assertEqual(obs["recovery_reason"], "native_turn_open")
             self.assertIsNone(proof)
 
-        # 3. 401 API key is disabled classifies as retryable claude_auth (not safeguards user-action block)
+        # 3. Safeguard 15363606/16049681, 401 API key is disabled, and explicit completion markers
         cls = protocol.classify_stop_failure(
             "authentication_failed",
             "Please run /login · API Error: 401 API key is disabled",
         )
         self.assertEqual(cls["error_kind"], "claude_auth")
-        self.assertFalse(cls["provider_blocked"])
-        cls_statusless = protocol.classify_stop_failure("", "API key is disabled by upstream group")
-        self.assertEqual(cls_statusless["error_kind"], "claude_auth")
-        self.assertFalse(cls_statusless["provider_blocked"])
-        self.assertIsNone(life.screen_guard("⏺ Please run /login · API Error: 401 API key is disabled\n❯\n"))
+        self.assertEqual(cls["error_reason"], "api_key_disabled")
+        self.assertTrue(cls["provider_blocked"])
+        cls_revoked = protocol.classify_stop_failure("", "API key expired by upstream group")
+        self.assertEqual(cls_revoked["error_kind"], "claude_auth")
+        self.assertFalse(cls_revoked["provider_blocked"])
         self.assertEqual(
-            life.screen_guard("Opus 5.5 can’t respond to this message (https://support.claude.com/en/articles/15363606)\n❯\n"),
-            "claude_safeguards_or_context_limit_held",
+            life.screen_guard("⏺ Please run /login · API Error: 401 API key is disabled\n❯\n"),
+            "api_key_disabled",
+        )
+        self.assertEqual(
+            life.screen_guard("Claude Code can’t respond to this message with Opus 5 (https://support.claude.com/en/articles/15363606)\n❯\n"),
+            "safeguard_15363606",
         )
         self.assertEqual(
             life.screen_guard("API Error: Safeguards stopped the response (articles/16049681)\n❯\n"),
-            "claude_safeguards_or_context_limit_held",
+            "safeguard_15363606",
         )
+        # Explicit completion markers ([DONE:...] and ✅ [任务完成]) outside code fences complete idle prompts
+        done_screen = "❯ 核查\n\n⏺ [DONE:task-v035] 校验通过\n\n✻ Worked for 4s\n─────\n❯\n─────\n"
+        self.assertTrue(protocol.explicit_completion_marker_present("⏺ ✅ [任务完成] 校验完成"))
+        self.assertFalse(protocol.explicit_completion_marker_present("```text\n✅ [任务完成]\n[DONE:x]\n```"))
+        self.assertEqual(life.screen_guard(done_screen), "completed")
 
         # 4. Herdr 0.9.5 --handoff-import server argv validation
         sock = "/Users/demo/.config/herdr/sessions/c3-ppt-gram/herdr.sock"

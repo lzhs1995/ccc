@@ -32,6 +32,27 @@ COMPLETION_SENTENCE_RE = re.compile(
     r"完成\s*,\s*建议检查\s*usage\s*:\s*/context"
     r"[\s。.!！'\"’”）)】」』]*\Z", re.IGNORECASE,
 )
+SAFEGUARD_15363606_RE = re.compile(
+    r"articles/(?:15363606|16049681)"
+    r"|(?:opus\s+5(?:\.5)?|sonnet|haiku|claude)['’]s\s+safeguards"
+    r"|safeguards\s+(?:flagged\s+this\s+message|stopped\s+the\s+response)"
+    r"|can['’]t\s+respond\s+to\s+this\s+message\s+with\s+opus",
+    re.IGNORECASE,
+)
+API_KEY_DISABLED_RE = re.compile(
+    r"api[_ ]?key\s+is\s+disabled",
+    re.IGNORECASE,
+)
+EXPLICIT_COMPLETION_MARKER_RE = re.compile(
+    r"(?:✅\s*\[任务完成\]|(?:^|\n)[ \t]{0,3}\[DONE:[A-Za-z0-9._:-]+)",
+    re.IGNORECASE,
+)
+COMPLETION_WITH_RULE1_FOOTER_RE = re.compile(
+    r"(?:\A|(?<=[\n。.!！?？;；]))[ \t]{0,3}"
+    r"完成\s*[,，]\s*建议检查\s*usage\s*:\s*/context"
+    r"(?:[\s。.!！'\"’”）)】」』]+|\s+请您思考是否需要在全局/项目文件夹做\s+Context\s+Engineering[\s\S]{0,600})*\Z",
+    re.IGNORECASE,
+)
 
 
 def _compact(value: str) -> str:
@@ -61,6 +82,47 @@ def completion_reported(value: str) -> bool:
             elif token[0] == fence[0] and len(token) >= len(fence) and not line[marker.end():].strip():
                 fence = None
     return fence is None
+
+
+def _unfenced_unquoted_text(value: str) -> str:
+    raw = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))", "", unicodedata.normalize("NFKC", value or ""))
+    kept: list[str] = []
+    fence = None
+    for line in raw.splitlines():
+        stripped = line.lstrip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if marker:
+            token = marker.group(1)
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence) and not stripped[len(token):].strip():
+                fence = None
+            continue
+        if fence is None and not stripped.startswith(">") and not line.startswith(("    ", "\t")):
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def non_retryable_claude_block_reason(value: str) -> str | None:
+    """Return exact terminal skip reason for Safeguard 15363606/16049681 or disabled API key."""
+    cleaned = _unfenced_unquoted_text(value)
+    folded = re.sub(r"\s+", " ", cleaned)
+    if SAFEGUARD_15363606_RE.search(folded):
+        return "safeguard_15363606"
+    if API_KEY_DISABLED_RE.search(folded):
+        return "api_key_disabled"
+    return None
+
+
+def explicit_completion_marker_present(value: str) -> bool:
+    """Detect explicit task completion markers outside code fences and blockquotes."""
+    if completion_reported(value):
+        return True
+    cleaned = _unfenced_unquoted_text(value)
+    return bool(
+        EXPLICIT_COMPLETION_MARKER_RE.search(cleaned)
+        or COMPLETION_WITH_RULE1_FOOTER_RE.search(cleaned)
+    )
 
 
 def report_ready_task(value: str) -> str | None:
@@ -164,8 +226,12 @@ def classify_stop_failure(error: Any, error_details: Any = "") -> dict[str, Any]
     folded = re.sub(r"\s+", " ", evidence).lower()
     codes = {match[1] for match in _ERROR_STATUS_RE.finditer(evidence)}
     codes.update(match[1] for match in _REJECTED_STATUS_RE.finditer(folded))
-    kind, reason = "claude_api", "provider_error"
-    if re.search(
+    kind, reason, blocked = "claude_api", "provider_error", False
+    if SAFEGUARD_15363606_RE.search(folded):
+        kind, reason, blocked = "claude_request_invalid", "safeguard_15363606", True
+    elif API_KEY_DISABLED_RE.search(folded):
+        kind, reason, blocked = "claude_auth", "api_key_disabled", True
+    elif re.search(
         r"insufficient.{0,32}(?:credit|balance|quota)|credit balance.{0,32}(?:low|exhaust|insufficient)|"
         r"(?:billing|payment)[_ ](?:error|required)|account[_ ]on[_ ]hold|"
         r"no active subscription|subscription.{0,24}(?:expired|inactive|not found|required)|"
@@ -209,7 +275,7 @@ def classify_stop_failure(error: Any, error_details: Any = "") -> dict[str, Any]
         kind, reason = "claude_stream", "transport_interrupted"
     return {
         "error_kind": kind, "stop_failure_error": normalized_enum,
-        "error_reason": reason, "provider_blocked": False,
+        "error_reason": reason, "provider_blocked": blocked,
         "error_evidence_hash": _digest(raw_error + "\n" + details),
     }
 
