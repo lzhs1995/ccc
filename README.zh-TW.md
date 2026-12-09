@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[看效果](#example) · [開始使用](#start) · [支援範圍](#boundaries) · [檢查我的環境](#check)
+[看效果](#example) · [開始使用](#start) · [支援範圍](#boundaries) · [檢查我的環境](#check) · [功能](#features) · [架構](#architecture) · [相關專案](#related-projects)
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
@@ -50,6 +50,20 @@
   A  <DEMO-A>  原生紀錄出現下一輪 → 本章檢查輸出結果
   B  <DEMO-B>  原草稿仍在輸入框裡
 ```
+
+<a id="features"></a>
+
+## 功能
+
+![四項離線續跑測試，均使用合成測試資料](assets/features-overview.png)
+
+<sub>畫面取自已發布的示範影片（提交 a369955）。這四項測試在 main（979ad79）上未改動，且全部通過。終端由假用戶端代替，沒有呼叫模型。</sub>
+
+1. **每次可復原的失敗只續跑一次。** 遇到 429、SSE 閒置逾時或其他可重試錯誤後，CCC 向原 Codex 或 Claude Code 會話送出一次有界續跑，並讀取該會話確認回執。第 1 格：確認逾時後 agent 開始工作，這次嘗試被確認，沒有第二次送出。
+2. **結果不明的送出不再重送。** 投遞狀態未知的嘗試留在帳本裡，重新啟動後仍保留。第 2 格：舊錯誤的回顯不會觸發任何輸入。
+3. **不打擾草稿和正在工作的 agent。** CCC 在輸入前一刻檢查目前輪次和輸入框。第 3 格：agent 正在工作或輸入框裡有草稿時，什麼都不送。
+4. **暫停優先。** 每次輸入前先寫入預留；寫入期間設定的暫停會取消這次送出。第 4 格：零輸入，已取消。
+5. **Herdr 面板、離線復原與選用服務。** 獨立守衛負責 Herdr 內的 agent 面板，復原工具依保存的 v3 快照制定計畫；網路守衛和批次檢查在設定前保持關閉。
 
 <a id="先檢查再操作"></a>
 <a id="給各種-coding-agent"></a>
@@ -178,6 +192,24 @@ flowchart TD
 
 `ccc tui` 裡小寫 `a` 登記所選終端，`w` 登記其工作區；小寫 `b` 開 50 個空目錄席位，大寫 `N` 開 50 個節費短請求席位，每次最多要求 128 個輸出 token。新批次不設累計 HTTP 請求數或執行時間上限，收到一筆完整回覆後停止新增檢查。實際可用的同時執行數取決於供應商和網路。 [欄位說明與快捷鍵](docs/legacy-reference.md) · [網路守衛](docs/network-guard.md)
 
+<a id="architecture"></a>
+
+## 架構
+
+![CCC 架構：操作命令、watcher、選用服務、Herdr 守衛與離線復原，以及儲存庫外的程式](assets/architecture.png)
+
+<sub>帶編號的方框都是本儲存庫 main 979ad79 中的腳本，右側方框是獨立程式。實線箭頭表示執行或送出，虛線箭頭表示讀取。</sub>
+
+**操作命令與狀態（1–2）。** `ccc` 子命令和 `ccc tui` 修改設定，TUI 只透過核心 CLI 修改。`bin/cmux-stack status` 以唯讀方式彙整 watcher、cmux janitor 和 `ccp_new.py` 設定檔的狀態。
+
+**Watcher（3–7）。** launchd 執行一個 LaunchAgent，即 `cmux_codex_watch.py watch`。它依有界節奏讀取每個終端的畫面、行程和輸入框，執行五道檢查，最多嘗試一次：經 cmux 貼上一次、按一次 Enter。回執來自 agent 的原生會話。Claude Code 透過非阻塞 hook 回報事件。
+
+**選用服務（8–9）。** 網路守衛探測並切換一個已設定的 Mihomo 選擇器，寫出 `status.json` 供 watcher 和 TUI 讀取。TUI 的 `b` 與 `N` 批次在一個固定工作區裡使用 50 個 Codex 分頁，每次檢查在送往供應商前先預留。兩者在設定前都保持關閉。
+
+**Herdr 守衛與離線復原（10–11）。** 對 Herdr 內的 agent 面板，守衛在一次 API 提交前一刻重新核對伺服器、面板、行程和原生輪次。復原工具依一個 v3 快照產生計畫，只復原已就緒的席位。
+
+**儲存庫之外。** launchd、cmux、Codex、Claude Code、Mihomo、模型供應商和 Herdr 都需另行安裝、單獨執行。
+
 <a id="開發與公開發布"></a>
 
 <a id="check"></a>
@@ -193,5 +225,28 @@ python3 -B cmux_codex_watch.py status
 python3 -B cmux_codex_watch.py list
 python3 -B bin/cmux-stack status --json
 ```
+
+<a id="related-projects"></a>
+
+## 相關專案
+
+![相關專案：同作者被打包進來的程式碼，以及另行安裝的相依專案 Herdr、cmux 和 Mihomo](assets/related-projects.png)
+
+<sub>2026-12-09 對照各專案的 GitHub 儲存庫與原始碼核對。</sub>
+
+CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的程式碼。CCC 呼叫它們的命令列或 socket 介面，三者都需另行安裝。Codex 與 Claude Code 是獨立產品。
+
+| 專案 | 關係 | CCC 用到的部分 | 差異 | 授權 | 核對日期 |
+| --- | --- | --- | --- | --- | --- |
+| [herdrdev/herdr](https://github.com/herdrdev/herdr) | Herdr 守衛的執行相依；未複製程式碼 | socket 方法 `session.snapshot`、`pane.read`、`pane.process_info`、`pane.send_input` 和 `agent.prompt` | Herdr 是終端多工器；CCC 判斷能否向某個面板安全提交一次續跑。 | Apache-2.0 | 2026-12-09 |
+| [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | 執行相依；未複製程式碼 | CLI 命令 `read-screen`、`send` 和 `send-key` | cmux 是終端應用程式；CCC 觀察它的終端，最多送出一次有界輸入。 | 應用程式與 CLI 為 GPL-3.0-or-later；部分 server 目錄為 BUSL-1.1 | 2026-12-09 |
+| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | 網路守衛的選用相依；未複製程式碼 | 對一個已設定選擇器呼叫控制器的 `PUT /proxies/<group>` | Mihomo 是代理核心；CCC 只探測並切換你指定的選擇器。 | MIT | 2026-12-09 |
+
+同作者的程式碼在兩處被打包進來，詳見 [NOTICE](NOTICE)：
+
+- `integrations/herdr/runtime/mac/source/` 複製自 [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration) 0.4.58（MIT）。106 個檔案中 102 個未改、3 個有改動、1 個為新增。
+- `integrations/herdr/guard/ccc_original_writer_check.py` 與 [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit) 的 `scripts/resume_check.py` 完全相同；該儲存庫沒有授權檔案。
+
+同作者的 [cross-device-remote](https://github.com/lzhs1995/cross-device-remote) 與 [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public) 與 CCC 沒有共用程式碼。
 
 回報問題時請使用去識別化的範例。 [更新紀錄](CHANGELOG.md) · [已發布版本](https://github.com/lzhs1995/ccc/releases) · [貢獻與測試](CONTRIBUTING.md) · [安全說明](SECURITY.md) · [專案視覺素材](docs/branding.md) · [MIT](LICENSE)

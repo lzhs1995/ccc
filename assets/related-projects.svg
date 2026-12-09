@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="720" viewBox="0 0 1400 720">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#374151"/></marker><marker id="ah-dark" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#1f2937"/></marker><marker id="ah-grey" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#6b7280"/></marker><marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#15803d"/></marker><marker id="ah-blue" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/></marker><marker id="ah-purple" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/></marker></defs>
+<rect width="1400" height="720" fill="#ffffff"/>
+<text x="30" y="36" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="17" font-weight="bold" fill="#111827" text-anchor="start">How CCC relates to Herdr, cmux, Mihomo and the author's other projects (checked 2026-12-09)</text>
+<rect x="30" y="60" width="1340" height="250" rx="14" fill="#fffbf5" stroke="#c2410c" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="50" y="86" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#9a3412" text-anchor="start">Same author</text>
+<rect x="30" y="350" width="1340" height="290" rx="14" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="7 5"/>
+<text x="50" y="626" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="14" font-weight="bold" fill="#475569" text-anchor="start">Other projects: programs CCC calls; none is bundled, each is installed separately</text>
+<rect x="50" y="104" width="390" height="142" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="66" y="132" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">lzhs1995/multi-agent-collaboration</text>
+<text x="66" y="154" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0</text>
+<text x="66" y="178" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">CCC keeps a frozen copy of its scripts in</text>
+<text x="66" y="197" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">integrations/herdr/runtime/mac/source</text>
+<text x="66" y="216" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">(106 files, VERSION 0.4.58)</text>
+<rect x="530" y="98" width="380" height="154" rx="10" fill="#fff7ed" stroke="#c2410c" stroke-width="3"/>
+<text x="546" y="126" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">This project: lzhs1995/ccc</text>
+<text x="546" y="148" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 0 · not a fork · VERSION 0.3.5</text>
+<text x="546" y="172" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">watcher, TUI and core CLI</text>
+<text x="546" y="191" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">Herdr guard and offline restore</text>
+<text x="546" y="210" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">optional network guard and batch checks</text>
+<rect x="1000" y="104" width="350" height="142" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="1016" y="132" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">lzhs1995/runtime-recovery-kit</text>
+<text x="1016" y="154" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">no license file · ★ 0</text>
+<text x="1016" y="178" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">its scripts/resume_check.py is copied</text>
+<text x="1016" y="197" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">byte for byte as integrations/herdr/</text>
+<text x="1016" y="216" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">guard/ccc_original_writer_check.py</text>
+<text x="50" y="274" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">Also by the same author, without shared code:</text>
+<text x="50" y="294" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#374151" text-anchor="start">cross-device-remote, agent-ops-skills-public.</text>
+<rect x="50" y="400" width="420" height="170" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="66" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">herdrdev/herdr</text>
+<text x="66" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">Apache-2.0 · ★ 54,903 · last commit 2026-12-05</text>
+<text x="66" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">terminal workspaces with tabs and panes;</text>
+<text x="66" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the Herdr guard calls pane.read,</text>
+<text x="66" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">pane.process_info, agent.prompt and</text>
+<text x="66" y="531" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">pane.send_input</text>
+<rect x="490" y="400" width="420" height="170" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="506" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">manaflow-ai/cmux</text>
+<text x="506" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">GPL-3.0-or-later (app, CLI) · ★ 29,119 · 2026-12-09</text>
+<text x="506" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">macOS terminal app with a socket CLI;</text>
+<text x="506" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the watcher calls read-screen, send</text>
+<text x="506" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">and send-key</text>
+<rect x="930" y="400" width="420" height="170" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
+<text x="946" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">MetaCubeX/mihomo</text>
+<text x="946" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 36,465 · optional</text>
+<text x="946" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">proxy core with an HTTP controller;</text>
+<text x="946" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the network guard switches one</text>
+<text x="946" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">configured selector with PUT /proxies</text>
+<path d="M 440 175 L 530 175" fill="none" stroke="#1f2937" stroke-width="2.6" marker-end="url(#ah-dark)"/>
+<text x="485" y="200" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">frozen</text>
+<text x="485" y="217" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">copy</text>
+<path d="M 1000 175 L 910 175" fill="none" stroke="#1f2937" stroke-width="2.6" marker-end="url(#ah-dark)"/>
+<text x="955" y="200" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">one copied</text>
+<text x="955" y="217" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#1f2937" text-anchor="middle">script</text>
+<path d="M 620 252 L 620 320 L 260 320 L 260 400" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="272" y="384" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#15803d" text-anchor="start">Herdr guard</text>
+<path d="M 720 252 L 720 400" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="732" y="384" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#15803d" text-anchor="start">watcher</text>
+<path d="M 860 252 L 860 320 L 1140 320 L 1140 400" fill="none" stroke="#15803d" stroke-width="2.2" stroke-dasharray="7 5" marker-end="url(#ah-green)"/>
+<text x="1152" y="384" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" fill="#15803d" text-anchor="start">network guard</text>
+<path d="M 30 686 L 70 686" fill="none" stroke="#1f2937" stroke-width="2.6" marker-end="url(#ah-dark)"/>
+<text x="80" y="691" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">same-author code copied into CCC</text>
+<path d="M 327.140625 686 L 367.140625 686" fill="none" stroke="#15803d" stroke-width="2.2" marker-end="url(#ah-green)"/>
+<text x="377.140625" y="691" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">runtime dependency (installed separately)</text>
+<path d="M 658.6875 686 L 698.6875 686" fill="none" stroke="#15803d" stroke-width="2.2" stroke-dasharray="7 5" marker-end="url(#ah-green)"/>
+<text x="708.6875" y="691" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#1f2937" text-anchor="start">optional dependency, off until configured</text>
+</svg>

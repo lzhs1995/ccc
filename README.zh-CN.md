@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[看效果](#example) · [开始使用](#start) · [能力边界](#boundaries) · [检查我的环境](#check)
+[看效果](#example) · [开始使用](#start) · [能力边界](#boundaries) · [检查我的环境](#check) · [功能](#features) · [架构](#architecture) · [相关项目](#related-projects)
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
@@ -50,6 +50,20 @@
   A  <DEMO-A>  原生记录出现下一轮 → 本章检查输出结果
   B  <DEMO-B>  原草稿仍在输入框里
 ```
+
+<a id="features"></a>
+
+## 功能
+
+![四项离线续跑测试，均使用合成夹具](assets/features-overview.png)
+
+<sub>画面取自已发布的演示视频（提交 a369955）。这四项测试在 main（979ad79）上未改动，且全部通过。终端由假客户端代替，没有调用模型。</sub>
+
+1. **每次可恢复的失败只续跑一次。** 遇到 429、SSE 空闲超时或其他可重试错误后，CCC 向原 Codex 或 Claude Code 会话发送一次有界续跑，并读取该会话确认回执。第 1 格：确认超时后 agent 开始工作，这次尝试被确认，没有第二次发送。
+2. **结果不明的发送不再重发。** 投递状态未知的尝试留在台账里，重启后仍保留。第 2 格：旧错误的回显不会触发任何输入。
+3. **不打扰草稿和正在工作的 agent。** CCC 在输入前一刻检查当前轮次和输入框。第 3 格：agent 正在工作或输入框里有草稿时，什么都不发。
+4. **暂停优先。** 每次输入前先落盘预留；落盘期间设置的暂停会取消这次发送。第 4 格：零输入，已取消。
+5. **Herdr 面板、离线恢复与可选服务。** 独立守卫负责 Herdr 内的 agent 面板，恢复工具按保存的 v3 快照制定计划；网络守卫和批量检查在配置前保持关闭。
 
 <a id="快速开始"></a>
 <a id="给编码-agent-的入口"></a>
@@ -176,6 +190,24 @@ flowchart TD
 
 `ccc tui` 里小写 `a` 登记所选终端，`w` 登记其工作区；小写 `b` 开 50 个空目录槽位，大写 `N` 开 50 个节费短请求槽位，每次最多申请 128 个输出 token。新批次不设累计 HTTP 请求数或运行时长上限，收到一条完整回复后停止新增检查。实际可用并发取决于供应商和网络。 [列含义与快捷键](docs/legacy-reference.md) · [网络守卫](docs/network-guard.md)
 
+<a id="architecture"></a>
+
+## 架构
+
+![CCC 架构：操作命令、watcher、可选服务、Herdr 守卫与离线恢复，以及仓库外的程序](assets/architecture.png)
+
+<sub>带编号的方框都是本仓库 main 979ad79 中的脚本，右侧方框是独立程序。实线箭头表示运行或发送，虚线箭头表示读取。</sub>
+
+**操作命令与状态（1–2）。** `ccc` 子命令和 `ccc tui` 修改配置，TUI 只通过核心 CLI 修改。`bin/cmux-stack status` 以只读方式汇总 watcher、cmux janitor 和 `ccp_new.py` 配置档的状态。
+
+**Watcher（3–7）。** launchd 运行一个 LaunchAgent，即 `cmux_codex_watch.py watch`。它按有界节奏读取每个终端的屏幕、进程和输入框，执行五道检查，最多尝试一次：经 cmux 粘贴一次、回车一次。回执来自 agent 的原生会话。Claude Code 通过非阻塞 hook 上报事件。
+
+**可选服务（8–9）。** 网络守卫探测并切换一个已配置的 Mihomo 选择器，写出 `status.json` 供 watcher 和 TUI 读取。TUI 的 `b` 与 `N` 批次在一个固定工作区里使用 50 个 Codex 标签页，每次检查在发往供应商前先预留。两者在配置前都保持关闭。
+
+**Herdr 守卫与离线恢复（10–11）。** 对 Herdr 内的 agent 面板，守卫在一次 API 提交前一刻重新核对服务器、面板、进程和原生轮次。恢复工具按一个 v3 快照生成计划，只恢复已就绪的席位。
+
+**仓库之外。** launchd、cmux、Codex、Claude Code、Mihomo、模型供应商和 Herdr 都需另行安装、单独运行。
+
 <a id="check"></a>
 
 ## 复制五行，检查本机状态
@@ -189,6 +221,29 @@ python3 -B cmux_codex_watch.py status
 python3 -B cmux_codex_watch.py list
 python3 -B bin/cmux-stack status --json
 ```
+
+<a id="related-projects"></a>
+
+## 相关项目
+
+![相关项目：同作者被打包进来的代码，以及另行安装的依赖 Herdr、cmux 和 Mihomo](assets/related-projects.png)
+
+<sub>2026-12-09 对照各项目的 GitHub 仓库与源码核对。</sub>
+
+CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的代码。CCC 调用它们的命令行或 socket 接口，三者都需另行安装。Codex 与 Claude Code 是独立产品。
+
+| 项目 | 关系 | CCC 用到的部分 | 区别 | 许可证 | 核对日期 |
+| --- | --- | --- | --- | --- | --- |
+| [herdrdev/herdr](https://github.com/herdrdev/herdr) | Herdr 守卫的运行依赖；未复制代码 | socket 方法 `session.snapshot`、`pane.read`、`pane.process_info`、`pane.send_input` 和 `agent.prompt` | Herdr 是终端复用器；CCC 判断能否向某个面板安全提交一次续跑。 | Apache-2.0 | 2026-12-09 |
+| [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | 运行依赖；未复制代码 | CLI 命令 `read-screen`、`send` 和 `send-key` | cmux 是终端应用；CCC 观察它的终端，最多发送一次有界输入。 | 应用与 CLI 为 GPL-3.0-or-later；部分 server 目录为 BUSL-1.1 | 2026-12-09 |
+| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | 网络守卫的可选依赖；未复制代码 | 对一个已配置选择器调用控制器的 `PUT /proxies/<group>` | Mihomo 是代理内核；CCC 只探测并切换你指定的选择器。 | MIT | 2026-12-09 |
+
+同作者的代码在两处被打包进来，详见 [NOTICE](NOTICE)：
+
+- `integrations/herdr/runtime/mac/source/` 复制自 [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration) 0.4.58（MIT）。106 个文件中 102 个未改、3 个有改动、1 个为新增。
+- `integrations/herdr/guard/ccc_original_writer_check.py` 与 [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit) 的 `scripts/resume_check.py` 完全相同；该仓库没有许可证文件。
+
+同作者的 [cross-device-remote](https://github.com/lzhs1995/cross-device-remote) 与 [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public) 与 CCC 没有共用代码。
 
 <a id="许可协议"></a>
 

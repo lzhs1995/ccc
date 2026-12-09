@@ -1,0 +1,43 @@
+CCC
+Copyright (c) 2026 lzhs1995
+Licensed under the MIT License (see LICENSE).
+
+Bundled code by the same author
+-------------------------------
+
+integrations/herdr/runtime/mac/source/
+  A copy of multi-agent-collaboration 0.4.58 (commit 366ac76),
+  https://github.com/lzhs1995/multi-agent-collaboration, MIT License.
+  The directory keeps its own LICENSE file. Of its 106 files, 102 are
+  byte-identical to 0.4.58, 3 are edited (check_cmux_submit_confirmation_guard.py,
+  cmux_foreground_thread.py, cmux_native_delivery.py) and 1 is new
+  (ccc_foreground_lease.py).
+
+integrations/herdr/guard/ccc_original_writer_check.py
+  Byte-identical to scripts/resume_check.py in runtime-recovery-kit
+  (added in commit 4877055), https://github.com/lzhs1995/runtime-recovery-kit.
+  That repository has no license file.
+
+Separately installed programs (no code included)
+------------------------------------------------
+
+Herdr (https://github.com/herdrdev/herdr), Apache-2.0.
+cmux (https://github.com/manaflow-ai/cmux), app and CLI GPL-3.0-or-later;
+  some server directories BUSL-1.1.
+Mihomo (https://github.com/MetaCubeX/mihomo), MIT.
+CCC calls their command-line or socket interfaces only. Codex and Claude Code
+are separate products and are not included.
+
+Images
+------
+
+assets/logo.*, assets/banner.*, assets/hero-demo.svg, assets/social-preview.png
+  Original project artwork; see docs/branding.md.
+
+assets/features-overview.png
+  Frames from the project's own walkthrough video (YouTube PD9xPhSQZvQ),
+  recorded at commit a369955 on synthetic test fixtures.
+
+assets/architecture.svg, assets/related-projects.svg
+  Original diagrams. The SVG files are the source; the PNG files are rendered
+  from them with rsvg-convert. GitHub repository data was read on 2026-12-09.
