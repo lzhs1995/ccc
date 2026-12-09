@@ -20,7 +20,7 @@ from datetime import datetime
 from functools import lru_cache
 
 EVENTS = frozenset({'SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure'})
-MAX_JOURNAL = 64 * 1024 * 1024
+MAX_JOURNAL = 128 * 1024 * 1024
 MAX_APPEND = 8 * 1024 * 1024
 MAX_LINE = 64000
 
@@ -141,19 +141,38 @@ class NativeJournal:
                 proof = {'event': event, 'offset': line_offset, 'bytes': len(raw_line),
                          'sha256': digest(raw_line), 'journal_path': str(self.path),
                          'journal_device': identity[0], 'journal_inode': identity[1]}
-                row['latest'] = proof
                 if event['event_name'] == 'SessionStart':
                     # A later real lifecycle supersedes uncertainty from an
                     # older one. Do not forgive an out-of-order start against
                     # the newest timestamp seen, even if the prior row is old.
-                    if event['created_at'] >= high_water:
-                        row.pop('chronology_unknown', None)
-                    row['start'] = proof
-                    row['prompt'] = None
-                    row['prompt_history'] = []
-                elif event['event_name'] == 'UserPromptSubmit':
-                    row['prompt_history'] = [*row.get('prompt_history', []), proof][-16:]
-                    row['prompt'] = proof
+                    # In-session compaction continues the already-bound session
+                    # without erasing its active prompt or prompt_history, or
+                    # masking an open UserPromptSubmit turn as session_started.
+                    prior_start = row.get('start', {}).get('event', {})
+                    in_session_compact = (
+                        event.get('source') == 'compact'
+                        and not row.get('chronology_unknown')
+                        and prior_start.get('session_id') == event['session_id']
+                        and prior_start.get('transcript_id') == event.get('transcript_id')
+                        and prior_start.get('created_at', 0) <= event['created_at']
+                        and event['created_at'] >= high_water
+                    )
+                    if in_session_compact:
+                        row['last_compact'] = proof
+                        if previous.get('event_name') != 'UserPromptSubmit':
+                            row['latest'] = proof
+                    else:
+                        if event['created_at'] >= high_water:
+                            row.pop('chronology_unknown', None)
+                        row['latest'] = proof
+                        row['start'] = proof
+                        row['prompt'] = None
+                        row['prompt_history'] = []
+                else:
+                    row['latest'] = proof
+                    if event['event_name'] == 'UserPromptSubmit':
+                        row['prompt_history'] = [*row.get('prompt_history', []), proof][-16:]
+                        row['prompt'] = proof
                 entries[key] = row
                 if len(entries) > 4096:
                     oldest = min(entries, key=lambda k: entries[k]['latest']['event']['created_at'])
@@ -241,6 +260,27 @@ def queued_prompt_boundary(records, index, prompt, session):
             'dequeue': dequeues[0]}
 
 
+_SLASH_COMMAND_WRAPPER = re.compile(
+    r'<command-message>([^<\n]{1,128})</command-message>\n'
+    r'<command-name>(/[^<\s]{1,128})</command-name>\n<command-args>(.*)</command-args>', re.S)
+
+
+def _slash_command_digest(item, text):
+    """Claude records a typed "/name args" only as its command wrapper.
+
+    The UserPromptSubmit Hook hashes the typed text, so the wrapper is mapped
+    back to it. Only a plain mainline human record in the reviewed layout
+    qualifies; the command expansion that follows it stays isMeta.
+    """
+    import claude_dispatch_recovery as dispatch
+    match = (_SLASH_COMMAND_WRAPPER.fullmatch(text)
+             if isinstance(item['message'].get('content'), str) else None)
+    if (match is None or match[1] != match[2][1:] or item.get('isMeta')
+            or item.get('origin') != {'kind': 'human'}):
+        return None
+    return dispatch.digest(match[2] + (' ' + match[3] if match[3] else ''))
+
+
 def current_turn_records(records, prompt, session):
     """A real Hook-bound prompt supersedes queues from earlier native turns.
 
@@ -260,9 +300,14 @@ def current_turn_records(records, prompt, session):
                 or message.get('role') != 'user'):
             continue
         text = dispatch._text(item)
-        if text is None or dispatch.digest(text) != prompt['message_hash']:
+        if text is None:
             continue
         direct = abs(provider._epoch(item.get('timestamp')) - prompt['created_at']) <= 2
+        if dispatch.digest(text) != prompt['message_hash']:
+            # A slash command binds only directly; its queue entry holds the
+            # typed text, not the recorded wrapper.
+            if not direct or _slash_command_digest(item, text) != prompt['message_hash']:
+                continue
         queued = None if direct else queued_prompt_boundary(records, index, prompt, session)
         if direct or queued is not None:
             proof = {'native_uuid':item.get('uuid'),'offset':offset,
@@ -416,7 +461,9 @@ def background_notification_boundary(records, row, process=None):
     if proof is None or proof.get('isMeta') or records[earliest_enqueue][1] <= proof['offset']:
         raise ValueError('Background task does not follow a genuine original prompt')
     for record, offset, _ in selected[1:]:
-        if record.get('type') == 'user' and record.get('isSidechain') is False and _human_tool_results(record) is None:
+        if (record.get('type') == 'user' and record.get('isSidechain') is False
+                and _human_tool_results(record) is None
+                and not _compact_summary_user(record, session)):
             text = dispatch._text(record)
             if text is not None:
                 raise ValueError('A later native input supersedes the background task boundary')
@@ -448,6 +495,16 @@ def _human_uuid(value):
         return False
 
 
+def _compact_summary_user(item, session):
+    return (item.get('type') == 'user' and item.get('isSidechain') is False
+            and item.get('isCompactSummary') is True
+            and item.get('isVisibleInTranscriptOnly') is True
+            and item.get('sessionId') == session
+            and item.get('session_id', session) == session
+            and not item.get('isMeta') and not item.get('isSynthetic')
+            and _human_uuid(item.get('uuid')))
+
+
 def _human_mainline(item, session):
     return (item.get('isSidechain') is False and item.get('sessionId') == session
             and item.get('session_id', session) == session
@@ -470,6 +527,83 @@ def _human_tool_results(item):
         return None
     ids = [b['tool_use_id'] for b in content]
     return set(ids) if len(set(ids)) == len(ids) else None
+
+
+_HOOK_RESULT_KEYS = frozenset({'type', 'hookName', 'toolUseID', 'hookEvent', 'content', 'stdout',
+                               'stderr', 'exitCode', 'command', 'durationMs'})
+_POST_TOOL_EVENTS = frozenset({'PostToolUse', 'PostToolUseFailure'})
+_ABSORBED_CHAIN_ATTACHMENTS = frozenset({'hook_success', 'prompt_snapshot', 'queued_command',
+                                         'hook_additional_context'})
+
+
+def _post_tool_hook_valid(value, tool_names):
+    """One successful original PostToolUse(Failure) Hook result for a known tool use."""
+    return (isinstance(value, dict) and set(value) == _HOOK_RESULT_KEYS
+            and value.get('type') == 'hook_success' and value.get('hookEvent') in _POST_TOOL_EVENTS
+            and value.get('toolUseID') in tool_names
+            and value.get('hookName') == value['hookEvent'] + ':' + str(tool_names[value['toolUseID']])
+            and type(value.get('exitCode')) is int and value['exitCode'] == 0
+            and value.get('content') == '' and value.get('stderr') == ''
+            and isinstance(value.get('stdout'), str) and isinstance(value.get('command'), str)
+            and type(value.get('durationMs')) is int and value['durationMs'] >= 0)
+
+
+def _absorbed_parent_chain(records, index, skip, session):
+    """Walk back from an absorbed human attachment to its original tool result.
+
+    Claude 2.1.3xx appends the result's PostToolUse Hook records, a prompt
+    snapshot or an earlier absorbed human prompt before the attachment, and
+    writes the next request telemetry in between. Only those attachments are
+    parent-chain members; telemetry, queue and display records are not.
+    """
+    position, chain = index - 1, []
+    while position > 0:
+        item = records[position][0]
+        kind = item.get('type')
+        if (position in skip or kind in DISPLAY_METADATA or kind == 'queue-operation'
+                or _human_request_telemetry(item, session)):
+            position -= 1
+            continue
+        value = item.get('attachment')
+        if (kind != 'attachment' or not isinstance(value, dict) or len(chain) >= 16
+                or value.get('type') not in _ABSORBED_CHAIN_ATTACHMENTS):
+            break
+        chain.insert(0, position)
+        position -= 1
+    return position, chain
+
+
+def _absorbed_parent_chain_valid(records, chain, parent, tool_names, session, window, current):
+    """Each chain member is bound, in order, to the tool result it follows."""
+    import claude_provider_native_evidence as provider
+    previous, previous_kind = parent['uuid'], 'tool_result'
+    for position in chain:
+        item = records[position][0]
+        value = item['attachment']
+        kind = value['type']
+        if not _human_mainline(item, session) or item.get('parentUuid') != previous:
+            raise ValueError('Absorbed human parent chain has an unknown branch')
+        if kind == 'hook_success':
+            valid = (_post_tool_hook_valid(value, tool_names)
+                     and window[0] <= provider._epoch(item.get('timestamp')) <= window[1] + 1)
+        elif kind == 'prompt_snapshot':
+            valid = isinstance(value.get('systemPrompt'), list)
+        elif kind == 'queued_command':
+            # An earlier human prompt absorbed at the same tool boundary; its
+            # own queue records stay in the generic unresolved-queue check.
+            valid = (set(value) == set(current) and value.get('commandMode') == 'prompt'
+                     and value.get('origin') == {'kind': 'human'} and value.get('humanTurn') is True
+                     and item.get('renderedRole') == 'system'
+                     and all(_human_uuid(value.get(k)) and value.get(k) != current[k]
+                             for k in ('source_uuid', 'delivery_id')))
+        else:
+            valid = (previous_kind == 'queued_command'
+                     and set(value) == {'type', 'content', 'hookName', 'toolUseID', 'hookEvent'}
+                     and value.get('hookName') == 'UserPromptSubmit'
+                     and value.get('hookEvent') == 'UserPromptSubmit')
+        if not valid:
+            raise ValueError('Absorbed human parent chain record changed')
+        previous, previous_kind = item['uuid'], kind
 
 
 def absorbed_human_prompt_boundary(records, row, process):
@@ -549,14 +683,14 @@ def absorbed_human_prompt_boundary(records, row, process):
             or prompt['created_at'] - arrival > 2 or queued - prompt['created_at'] > 2):
         raise ValueError('Absorbed human arrival or absorption time changed')
     # The system attachment follows a real tool result, not a second user text.
-    parent_index = index - 1
-    while parent_index > 0 and (parent_index in (enqueue_index, remove_index)
-                                or records[parent_index][0].get('type') in DISPLAY_METADATA):
-        parent_index -= 1
+    # Claude 2.1.3xx may first chain that result's PostToolUse Hooks, a prompt
+    # snapshot or an earlier absorbed human prompt; see _absorbed_parent_chain.
+    parent_index, chain = _absorbed_parent_chain(records, index, {enqueue_index, remove_index}, session)
     parent = records[parent_index][0]
     tool_ids = _human_tool_results(parent)
+    chain_leaf = records[chain[-1]][0].get('uuid') if chain else parent.get('uuid')
     if (not _human_mainline(parent, session) or tool_ids is None
-            or item.get('parentUuid') != parent['uuid']
+            or item.get('parentUuid') != chain_leaf
             or parent.get('parentUuid') != parent.get('sourceToolAssistantUUID')
             or not _human_uuid(parent.get('sourceToolAssistantUUID'))):
         raise ValueError('Absorbed human attachment lacks its original tool-result parent')
@@ -577,7 +711,8 @@ def absorbed_human_prompt_boundary(records, row, process):
            for b in parent['message']['content']):
         raise ValueError('Absorbed human optional tool-result field lacks its Read source')
     if any(sum(r.get('uuid') == identity for r, _, _ in records) != 1
-           for identity in (item['uuid'], parent['uuid'], ancestor['uuid'])):
+           for identity in (item['uuid'], parent['uuid'], ancestor['uuid'],
+                            *(records[i][0]['uuid'] for i in chain))):
         raise ValueError('Absorbed human parent identity is ambiguous')
     parent_at, ancestor_at = provider._epoch(parent['timestamp']), provider._epoch(ancestor['timestamp'])
     if not start['created_at'] <= ancestor_at <= parent_at <= absorbed or absorbed - parent_at > 2:
@@ -586,6 +721,8 @@ def absorbed_human_prompt_boundary(records, row, process):
     hook_keys = {'type', 'hookName', 'toolUseID', 'hookEvent', 'content', 'stdout',
                  'stderr', 'exitCode', 'command', 'durationMs'}
     tool_names = {b['id']: b.get('name') for b in uses}
+    _absorbed_parent_chain_valid(records, chain, parent, tool_names, session,
+                                 (ancestor_at, absorbed), attachment)
     for position in range(ancestor_index + 1, parent_index):
         interleaved = records[position][0]
         if position in (enqueue_index, remove_index) or interleaved.get('type') in DISPLAY_METADATA:
@@ -604,7 +741,15 @@ def absorbed_human_prompt_boundary(records, row, process):
         previous = interleaved['uuid']
     selected = records[min(enqueue_index, ancestor_index):]
     seen = set()
+    paused = {r.get('uuid') for r, _, _ in selected if _goal_paused_notice(r)}
     for record, _, _ in selected:
+        if _goal_condition_reminder(record, session) and record.get('parentUuid') in paused:
+            # Restated /goal condition after a native pause notice, not input;
+            # terminal_record binds it to the StopFailure bookkeeping.
+            if record['uuid'] in seen:
+                raise ValueError('Absorbed human mainline identity is ambiguous')
+            seen.add(record['uuid'])
+            continue
         if record.get('type') in {'assistant', 'user', 'attachment'} and not _human_mainline(record, session):
             raise ValueError('Absorbed human mainline identity is unavailable')
         if record.get('uuid'):
@@ -717,7 +862,7 @@ def _human_known_context(item, prompt):
                 or not isinstance(changes[0], dict) or set(changes[0]) != {'field', 'from'}
                 or changes[0]['field'] != 'workingDirectory' or not isinstance(changes[0]['from'], str)
                 or not Path(changes[0]['from']).is_absolute()
-                or (len(changes) == 2 and (changes[1] != {'field': 'isWorktree'} or not snapshot['isWorktree']))):
+                or (len(changes) == 2 and changes[1] != {'field': 'isWorktree'})):
             raise ValueError('Human-boundary environment change is outside the reviewed schema')
         prefix = ('<system-reminder>\n# Environment update\n - Primary working directory: '
                   + snapshot['workingDirectory'] + ' (was ' + changes[0]['from'] + ')\n')
@@ -727,9 +872,12 @@ def _human_known_context(item, prompt):
                 or not rendered[0]['content'].startswith(prefix)):
             raise ValueError('Human-boundary environment rendering changed')
         rest = rendered[0]['content'][len(prefix):]
+        # Entering a worktree adds reviewed instructions; leaving one adds one line.
+        left_worktree = ' - The primary working directory is no longer a git worktree.\n</system-reminder>'
         if ((len(changes) == 1 and rest != '</system-reminder>')
-                or (len(changes) == 2 and digest(rest.encode()) !=
+                or (len(changes) == 2 and snapshot['isWorktree'] and digest(rest.encode()) !=
                     '81042bdc41af76e16e1ee3957c87b3150d44921688b9c316987d5e29ed36a8cf')
+                or (len(changes) == 2 and not snapshot['isWorktree'] and rest != left_worktree)
                 or item.get('renderedRole') != 'system'):
             raise ValueError('Human-boundary environment instructions changed')
         return True
@@ -748,10 +896,13 @@ def _human_response_group(item):
         return None, None
     index, request = item.get('apiBlockIndex'), item.get('requestRef')
     identifier, model = body.get('id'), body.get('model')
+    requested = item.get('requestedModel')
+    # A requested context-window variant such as "claude-opus-5-5[1M]" is
+    # served and recorded as the base model id.
     if (type(index) is not int or index < 0 or not _human_uuid(request)
             or not isinstance(identifier, str) or not identifier
-            or not isinstance(model, str) or not model
-            or item.get('requestedModel') != model):
+            or not isinstance(model, str) or not model or not isinstance(requested, str)
+            or re.fullmatch(re.escape(model) + r'(?:\[[0-9]{1,4}[KM]\])?', requested) is None):
         return None, None
     return (request, identifier, model), index
 
@@ -775,7 +926,7 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
     previous_uuid, previous, last_at = proof['native_uuid'], None, proof['arrival_at']
     seen_leaves = {r.get('uuid') for r, o, _ in records if o <= proof['offset'] and isinstance(r.get('uuid'), str)} | {proof['native_uuid']}
     prompt = proof['original_prompt']['event']
-    tool_sources = {}
+    tool_sources, completed_tools = {}, {}
     response_group, response_index, response_blocks = None, None, 0
     classified, telemetry = [], []
     blob_hashes, referenced_hashes = set(), set()
@@ -806,6 +957,12 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
         deferred_hook = False
         value = item.get('attachment')
         if (item.get('type') == 'attachment' and isinstance(value, dict)
+                and value.get('type') == 'hook_success' and value.get('hookEvent') in _POST_TOOL_EVENTS
+                and value.get('toolUseID') in completed_tools):
+            # Claude 2.1.3xx stamps a PostToolUse Hook before appending the
+            # tool result it follows; bound it by its original tool use.
+            deferred_hook = completed_tools[value['toolUseID']][1] <= stamp
+        elif (item.get('type') == 'attachment' and isinstance(value, dict)
                 and value.get('type') == 'hook_success'
                 and response_group is not None and response_blocks > 1):
             sources = [s for s in tool_sources.values()
@@ -875,6 +1032,8 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             if any('is_error' in b and type(b['is_error']) is not bool
                    for b in item['message']['content']):
                 raise ValueError('Human-boundary optional tool-result field lacks its Read source')
+            source_at = provider._epoch(tool_source.get('timestamp'))
+            completed_tools.update({b['id']: (b.get('name'), source_at) for b in uses})
             del tool_sources[tool_source['uuid']]
         elif item.get('type') == 'attachment':
             if item.get('parentUuid') != previous_uuid:
@@ -882,7 +1041,10 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             value = item.get('attachment', {})
             if not isinstance(value, dict):
                 raise ValueError('Human-boundary attachment is not an object')
-            if value.get('type') == 'hook_success':
+            if value.get('type') == 'hook_success' and value.get('hookEvent') in _POST_TOOL_EVENTS:
+                if not _post_tool_hook_valid(value, {k: v[0] for k, v in completed_tools.items()}):
+                    raise ValueError('Human-boundary PostToolUse hook source or schema changed')
+            elif value.get('type') == 'hook_success':
                 sources = [s for s in tool_sources.values()
                            if any(b.get('type') == 'tool_use' and b.get('id') == value.get('toolUseID')
                                   for b in s['message']['content'])]
@@ -1010,6 +1172,31 @@ def display_metadata(records, session, leaf):
         raise ValueError('Trailing display metadata lacks one original leaf anchor')
 
 
+_GOAL_CONDITION_PREFIX = 'A session-scoped Stop hook is now active with condition: '
+
+
+def _goal_paused_notice(item):
+    """Claude's own notice that an API error paused the active /goal."""
+    content = item.get('content')
+    return (item.get('type') == 'system' and item.get('subtype') == 'informational'
+            and item.get('level') == 'notice' and item.get('isMeta') is False
+            and isinstance(content, str) and content.startswith('Goal paused · ')
+            and len(content) <= 512)
+
+
+def _goal_condition_reminder(item, session):
+    """The native meta reminder that restates an active /goal condition."""
+    message = item.get('message')
+    content = message.get('content') if isinstance(message, dict) else None
+    return (item.get('type') == 'user' and item.get('isMeta') is True
+            and item.get('isSidechain') is False and item.get('sessionId') == session
+            and item.get('session_id', session) == session
+            and not item.get('isSynthetic') and not item.get('isCompactSummary')
+            and isinstance(content, str) and message.get('role') == 'user'
+            and content.startswith(_GOAL_CONDITION_PREFIX) and len(content) <= 65536
+            and _human_uuid(item.get('uuid')))
+
+
 def terminal_record(records, event):
     """Recognize completed Stop/StopFailure bookkeeping and interleaved display metadata."""
     import claude_provider_native_evidence as provider
@@ -1054,6 +1241,16 @@ def terminal_record(records, event):
         duration = records[index][0]
         trailing.insert(0, records[index])
         index -= 1
+        drain_display()
+    goal_reminder = None
+    if (event['event_name'] == 'StopFailure' and index >= 1
+            and _goal_condition_reminder(records[index][0], event['session_id'])
+            and _goal_paused_notice(records[index - 1][0])):
+        # Claude 2.1.3xx pauses an active /goal on an API error and re-adds the
+        # goal's original condition reminder; both wait for the next message.
+        goal_reminder = records[index][0]
+        trailing[:0] = [records[index - 1], records[index]]
+        index -= 2
         drain_display()
     summary = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'stop_hook_summary':
@@ -1107,12 +1304,15 @@ def terminal_record(records, event):
     chain_leaves = {previous} if previous else set()
     for item, _, _ in trailing:
         later = provider._epoch(item.get('timestamp'))
+        # The goal reminder keeps the goal's creation time, so it bounds no clock.
+        reminder = item is goal_reminder
         if (item.get('parentUuid') != previous or item.get('sessionId') != event['session_id']
                 or item.get('isSidechain') is not False or not item.get('uuid')
                 or item.get('isSynthetic') or item.get('isCompactSummary')
-                or not stamp <= later <= time.time() + 1):
+                or not (later <= stamp if reminder else stamp <= later <= time.time() + 1)):
             raise ValueError('Trailing bookkeeping is not bound to this native terminal message')
-        previous, stamp = item['uuid'], later
+        previous = item['uuid']
+        stamp = stamp if reminder else later
         chain_leaves.add(previous)
     if metadata:
         display_metadata(metadata, event['session_id'], chain_leaves)
@@ -1120,6 +1320,19 @@ def terminal_record(records, event):
 
 
 _NATIVE_OBSERVATION_CACHE = {}
+
+
+def _prompt_precedes_compact(row, prompt):
+    """In-session compaction keeps the prompt, but its record may have left the tail.
+
+    The original Hook compact SessionStart is later than the prompt, so the
+    pre-compaction reader would have judged this Stop without a prompt binding.
+    """
+    compact = (row.get('last_compact') or {}).get('event', {})
+    return bool(prompt and compact.get('session_id') == row['latest']['event']['session_id']
+                and isinstance(compact.get('created_at'), (int, float))
+                and isinstance(prompt.get('created_at'), (int, float))
+                and compact['created_at'] > prompt['created_at'])
 
 
 def native_observation(row, process, *, allow_cache=False):
@@ -1142,7 +1355,16 @@ def native_observation(row, process, *, allow_cache=False):
         'handshake_provider_mismatch', 'task_dispatch', 'report_ready_task_id'))
     result['native_collaboration_guard'] = protocol_hold
     if event['event_name'] not in {'Stop', 'StopFailure'}:
-        result['recovery_reason'] = 'native_turn_open' if event['event_name'] == 'UserPromptSubmit' else 'session_started'
+        in_session_compact = (
+            event['event_name'] == 'SessionStart'
+            and event.get('source') == 'compact'
+            and row.get('start', {}).get('event', {}).get('event_id') != event['event_id']
+        )
+        result['recovery_reason'] = (
+            'native_turn_open'
+            if event['event_name'] == 'UserPromptSubmit' or in_session_compact
+            else 'session_started'
+        )
         return result, None
     path = dispatch.native_path(event)
     cache_key = None
@@ -1166,14 +1388,21 @@ def native_observation(row, process, *, allow_cache=False):
     except ValueError as error:
         if str(error) != 'Original prompt is not uniquely bound to this native turn':
             raise
-        human = absorbed_human_prompt_boundary(records, row, process)
+        try:
+            human = absorbed_human_prompt_boundary(records, row, process)
+            background = None if human is not None else background_notification_boundary(records, row, process)
+            if human is None and background is None:
+                raise error
+        except ValueError:
+            if not _prompt_precedes_compact(row, prompt):
+                raise
+            # Judge as before compaction kept the prompt; its protocol hold stays.
+            human = background = None
+            queue_view, prompt_proof, background_proof = records, None, None
         if human is not None:
             records, prompt_proof, queue_view = human
             background_proof = None
-        else:
-            background = background_notification_boundary(records, row, process)
-            if background is None:
-                raise
+        elif background is not None:
             records, prompt_proof, original_prompt, queue_view, background_proof = background
             prompt = original_prompt['event']
             protocol_hold = protocol_hold or any(prompt.get(k) for k in (
@@ -1242,12 +1471,19 @@ def native_observation(row, process, *, allow_cache=False):
     if bool(event.get('completed')) != completed:
         raise ValueError('Original completion result and actual native reply disagree')
     result['native_completion_reported'] = completed
-    user_action_hold = bool(failed and _CLAUDE_USER_ACTION_REQUIRED_RE.search(text))
+    block_reason = protocol.non_retryable_claude_block_reason(text)
+    if failed and not block_reason and failure and failure.get('error_reason') in {'safeguard_15363606', 'api_key_disabled'}:
+        block_reason = failure['error_reason']
+    explicit_done = completed or bool(not failed and protocol.explicit_completion_marker_present(text))
+    user_action_hold = bool(failed and not block_reason and _CLAUDE_USER_ACTION_REQUIRED_RE.search(protocol._unfenced_unquoted_text(text)))
     result['continuation_eligible'] = (
-        not completed and not protocol_hold and not event.get('stop_hook_active') and not user_action_hold
+        not explicit_done and not protocol_hold and not event.get('stop_hook_active')
+        and not block_reason and not user_action_hold
     )
     result['recovery_reason'] = (
-        'completed' if completed else 'collaboration_protocol_held' if protocol_hold
+        block_reason if block_reason
+        else 'completed' if explicit_done
+        else 'collaboration_protocol_held' if protocol_hold
         else 'stop_hook_active' if event.get('stop_hook_active')
         else 'claude_safeguards_or_context_limit_held' if user_action_hold
         else 'incomplete_native_turn'
@@ -1302,15 +1538,42 @@ _CLAUDE_USER_ACTION_REQUIRED_RE = re.compile(
 )
 
 
+def _current_turn_visible_body(lines, prompts):
+    """Extract only the current turn output above the live composer box."""
+    if not prompts:
+        raw_slice = lines[-40:]
+    elif len(prompts) >= 2:
+        raw_slice = lines[prompts[-2] + 1 : prompts[-1]]
+    else:
+        raw_slice = lines[: prompts[-1]]
+    trimmed = list(raw_slice)
+    while trimmed:
+        s = trimmed[-1].strip()
+        if not s or re.fullmatch(r'[─━\- ]+(?:[^\r\n❯\x00-\x1f]{1,160}\s+[─━\-]{1,8})?', s):
+            trimmed.pop()
+            continue
+        if re.match(r'^[✻※✶✳✢✽*]\s+.+\bfor\s+\d', s):
+            trimmed.pop()
+            continue
+        break
+    cleaned = [line[1:].lstrip() if line.startswith('⏺') else line for line in trimmed]
+    return '\n'.join(cleaned)
+
+
 def screen_guard(text):
     """Current bottom-of-reply guards; historical banners do not authorize input."""
     import re
+    import claude_ccc_protocol as protocol
     lines = text.splitlines()
     prompts = [i for i, s in enumerate(lines) if s.lstrip().startswith('❯')]
     footer = '\n'.join(lines[max(0, prompts[-1] - 16):]) if prompts else '\n'.join(lines[-25:])
+    turn_body = _current_turn_visible_body(lines, prompts)
     if re.search(r'Interrupted\s*·|What should Claude do instead', footer):
         return 'user_interrupted'
-    if _CLAUDE_USER_ACTION_REQUIRED_RE.search(footer):
+    block_reason = protocol.non_retryable_claude_block_reason(turn_body if prompts else footer)
+    if block_reason is not None:
+        return block_reason
+    if _CLAUDE_USER_ACTION_REQUIRED_RE.search(protocol._unfenced_unquoted_text(turn_body if prompts else footer)):
         return 'claude_safeguards_or_context_limit_held'
     if re.search(r'Esc to cancel|Do you trust|Permission required|Enter to confirm|Select.{0,25}model', footer, re.I):
         return 'dialog'
@@ -1320,6 +1583,8 @@ def screen_guard(text):
         footer, re.I,
     ):
         return 'client_working_or_reconnecting'
+    if composer_state(text, 'claude') == 'empty' and protocol.explicit_completion_marker_present(turn_body):
+        return 'completed'
     return None
 
 

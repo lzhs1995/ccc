@@ -684,14 +684,18 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             "❯\n"
             "─────────────────────────────────────────\n"
         )
-        self.assertEqual(life.screen_guard(safeguards_screen), "claude_safeguards_or_context_limit_held")
+        self.assertEqual(life.screen_guard(safeguards_screen), "safeguard_15363606")
         allowed, reason = life.admission(
             {"continuation_eligible": True, "recovery_reason": "incomplete_native_turn"},
             safeguards_screen,
             enabled=True,
         )
         self.assertFalse(allowed)
-        self.assertEqual(reason, "claude_safeguards_or_context_limit_held")
+        self.assertEqual(reason, "safeguard_15363606")
+        self.assertEqual(
+            life.screen_guard("API Error: Prompt is too long (context window exceeded)\n❯\n"),
+            "claude_safeguards_or_context_limit_held",
+        )
 
         # 2. Compaction catch-up budget capped at 16 MiB / 0.35s
         self.assertEqual(herdr_codex.COMPACT_CYCLE_BYTES, 16 * 1024 * 1024)
@@ -716,6 +720,631 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
             obs = herdr_codex.reader_observation(guard, row, state)
             self.assertEqual(obs["phase"], "multi_primary_held")
             self.assertFalse(obs["attention_required"])
+
+    def test_v035_in_session_compact_preserves_prompt_history_and_background_task_boundary(self):
+        sid = str(uuid.uuid4())
+        other_sid = str(uuid.uuid4())
+        now = time.time()
+        orig_text = "Run full verification suite"
+        orig_hash = hashlib.sha256(orig_text.encode("utf-8")).hexdigest()[:24]
+        task_text = "<task-notification><task-id>bg1</task-id><status>completed</status><summary>done</summary></task-notification>"
+        task_hash = hashlib.sha256(task_text.encode("utf-8")).hexdigest()[:24]
+        src_uuid = str(uuid.uuid4())
+        deliv_id = str(uuid.uuid4())
+        orig_uuid = str(uuid.uuid4())
+        compact_uuid = str(uuid.uuid4())
+        attach_uuid = str(uuid.uuid4())
+        tid = "a1b2c3d4e5f60718293a4b5c"
+        cwd_hash = "11223344556677889900aabb"
+        surf = str(uuid.uuid4()).upper()
+        ws = str(uuid.uuid4()).upper()
+        pid = 42918
+
+        events = [
+            {
+                "version": 1, "event_id": "e0" * 16, "event_name": "SessionStart",
+                "source": "startup", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 60,
+            },
+            {
+                "version": 1, "event_id": "e1" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 50, "message_hash": orig_hash, "prompt_kind": "human",
+            },
+            {
+                "version": 1, "event_id": "e2" * 16, "event_name": "SessionStart",
+                "source": "compact", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 30,
+            },
+            {
+                "version": 1, "event_id": "e3" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 10, "message_hash": task_hash, "prompt_kind": "human",
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "claude-events.jsonl"
+            jpath.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            os.chmod(jpath, 0o600)
+            journal = life.NativeJournal(jpath, clock=lambda: now)
+            self.assertTrue(journal.refresh())
+            row, err = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, {"pid": pid, "birth": [int(now - 100), 0]})
+            self.assertIsNone(err)
+            self.assertEqual(row["start"]["event"]["event_id"], "e0" * 16)
+            self.assertEqual(len(row["prompt_history"]), 2)
+            self.assertEqual(row["prompt_history"][0]["event"]["event_id"], "e1" * 16)
+            self.assertEqual(row["prompt_history"][1]["event"]["event_id"], "e3" * 16)
+
+            base_records = [
+                {
+                    "type": "user", "isSidechain": False, "sessionId": sid, "uuid": orig_uuid,
+                    "parentUuid": None, "timestamp": _iso(now - 50),
+                    "message": {"role": "user", "content": orig_text},
+                },
+                {
+                    "type": "user", "isSidechain": False, "isCompactSummary": True,
+                    "isVisibleInTranscriptOnly": True, "sessionId": sid, "uuid": compact_uuid,
+                    "parentUuid": orig_uuid, "timestamp": _iso(now - 30),
+                    "message": {"role": "user", "content": "Compacted conversation summary"},
+                },
+                {
+                    "type": "queue-operation", "operation": "enqueue",
+                    "timestamp": _iso(now - 10), "sessionId": sid, "content": task_text,
+                },
+                {
+                    "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn",
+                    "timestamp": _iso(now - 10), "sessionId": sid, "content": task_text,
+                    "commandUuid": src_uuid, "deliveryId": deliv_id,
+                },
+                {
+                    "type": "attachment", "isSidechain": False, "renderedRole": "system",
+                    "sessionId": sid, "uuid": attach_uuid,
+                    "parentUuid": compact_uuid, "timestamp": _iso(now - 10),
+                    "attachment": {
+                        "type": "queued_command", "prompt": task_text,
+                        "source_uuid": src_uuid, "delivery_id": deliv_id,
+                        "commandMode": "task-notification",
+                        "origin": {"kind": "task-notification", "producer": "session-task"},
+                        "runId": "run-bg1",
+                        "timestamp": _iso(now - 10),
+                    },
+                },
+            ]
+            recs = _jsonl_records(base_records)
+            selected, proof, previous, queue_view, note = life.background_notification_boundary(recs, row)
+            self.assertEqual(proof["native_uuid"], orig_uuid)
+            self.assertEqual(previous["event"]["event_id"], "e1" * 16)
+            self.assertEqual(note["native_attachment_uuid"], attach_uuid)
+            self.assertTrue(len(selected) > len(queue_view))
+
+            # Security check: a non-transcript-only user message still supersedes the boundary.
+            forged = list(base_records)
+            forged[1] = dict(forged[1], isVisibleInTranscriptOnly=False)
+            with self.assertRaisesRegex(ValueError, "supersedes the background task boundary"):
+                life.background_notification_boundary(_jsonl_records(forged), row)
+
+            # Security check: cross-session compact SessionStart must reset prompt_history.
+            with jpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "version": 1, "event_id": "e4" * 16, "event_name": "SessionStart",
+                    "source": "compact", "session_id": other_sid, "transcript_id": tid,
+                    "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                    "agent_pid": pid, "created_at": now - 5,
+                }) + "\n")
+            self.assertTrue(journal.refresh())
+            row2, err2 = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, {"pid": pid, "birth": [int(now - 100), 0]})
+            self.assertIsNone(err2)
+            self.assertEqual(row2["start"]["event"]["session_id"], other_sid)
+            self.assertEqual(row2["prompt_history"], [])
+
+    def test_v035_system_scheduled_and_priority_queue_resolution(self):
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        # 1. Priority-ordered consumption + system scheduled/task_notification isMeta user turns
+        rows_priority = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 20), "sessionId": sid, "content": "scheduled tick"},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 19), "sessionId": sid, "content": "urgent task note"},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 18), "sessionId": sid},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 17), "sessionId": sid},
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "task_notification",
+                "message": {"role": "user", "content": "urgent task note"},
+            },
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "scheduled",
+                "message": {"role": "user", "content": "scheduled tick"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_priority, sid)
+
+        # 2. System peer message envelope consumption
+        rows_peer = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 15), "sessionId": sid, "content": "ping from peer"},
+            {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 14), "sessionId": sid},
+            {
+                "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                "promptSource": "system", "turnOrigin": "peer",
+                "message": {"role": "user", "content": "Another Claude session sent a message:\nping from peer\n(from peer-1)"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_peer, sid)
+
+        # 3. popAll clears recalled queue items; remove(reason=None) suppresses paired queued_command flush
+        rows_popall_remove = _jsonl_records([
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 12), "sessionId": sid, "content": "draft recalled"},
+            {"type": "queue-operation", "operation": "popAll", "timestamp": _iso(now - 11), "sessionId": sid},
+            {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 10), "sessionId": sid, "content": "absorbed legacy"},
+            {"type": "queue-operation", "operation": "remove", "timestamp": _iso(now - 9), "sessionId": sid, "content": "absorbed legacy"},
+            {
+                "type": "attachment", "isSidechain": False, "sessionId": sid,
+                "attachment": {"type": "queued_command", "prompt": "absorbed legacy"},
+            },
+        ])
+        provider_evidence._unresolved_queue(rows_popall_remove, sid)
+
+        # 4. Fail-closed negative guards
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "still pending"},
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "dequeued only"},
+                {"type": "queue-operation", "operation": "dequeue", "timestamp": _iso(now - 4), "sessionId": sid},
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 6), "sessionId": sid, "content": "dup tick"},
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "dup tick"},
+                {
+                    "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                    "promptSource": "system", "turnOrigin": "scheduled",
+                    "message": {"role": "user", "content": "dup tick"},
+                },
+            ]), sid)
+
+        with self.assertRaisesRegex(ValueError, "unresolved queued input"):
+            provider_evidence._unresolved_queue(_jsonl_records([
+                {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(now - 5), "sessionId": sid, "content": "hook feedback"},
+                {
+                    "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+                    "message": {"role": "user", "content": "hook feedback"},
+                },
+            ]), sid)
+
+    def test_v035_claude_open_turn_compact_api_key_disabled_and_herdr_handoff_discovery(self):
+        # 1. MAX_JOURNAL expanded to 128 MiB for >64 MiB claude-events.jsonl retention
+        self.assertEqual(life.MAX_JOURNAL, 128 * 1024 * 1024)
+
+        # 2. In-session compact during open UserPromptSubmit keeps latest on UserPromptSubmit (native_turn_open)
+        sid = str(uuid.uuid4())
+        now = time.time()
+        surf = str(uuid.uuid4()).upper()
+        ws = str(uuid.uuid4()).upper()
+        pid = 51234
+        tid = "c0ffee1234567890abcdef12"
+        cwd_hash = "99887766554433221100ffaa"
+        msg_hash = hashlib.sha256(b"investigate").hexdigest()[:24]
+        events = [
+            {
+                "version": 1, "event_id": "s0" * 16, "event_name": "SessionStart",
+                "source": "startup", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 120,
+            },
+            {
+                "version": 1, "event_id": "u1" * 16, "event_name": "UserPromptSubmit",
+                "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid,
+                "created_at": now - 90, "message_hash": msg_hash, "prompt_kind": "human",
+            },
+            {
+                "version": 1, "event_id": "c1" * 16, "event_name": "SessionStart",
+                "source": "compact", "session_id": sid, "transcript_id": tid,
+                "cwd_hash": cwd_hash, "surface_id": surf, "workspace_id": ws,
+                "agent_pid": pid, "created_at": now - 30,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "claude-events.jsonl"
+            jpath.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            os.chmod(jpath, 0o600)
+            journal = life.NativeJournal(jpath, clock=lambda: now)
+            self.assertTrue(journal.refresh())
+            proc = {"pid": pid, "birth": [int(now - 200), 0]}
+            row, err = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, proc)
+            self.assertIsNone(err)
+            self.assertEqual(row["latest"]["event"]["event_name"], "UserPromptSubmit")
+            self.assertEqual(row["last_compact"]["event"]["event_id"], "c1" * 16)
+            obs, proof = life.native_observation(row, proc)
+            self.assertTrue(obs["native_reader_available"])
+            self.assertEqual(obs["recovery_reason"], "native_turn_open")
+            self.assertIsNone(proof)
+
+        # 3. Safeguard 15363606/16049681, 401 API key is disabled, and explicit completion markers
+        cls = protocol.classify_stop_failure(
+            "authentication_failed",
+            "Please run /login · API Error: 401 API key is disabled",
+        )
+        self.assertEqual(cls["error_kind"], "claude_auth")
+        self.assertEqual(cls["error_reason"], "api_key_disabled")
+        self.assertTrue(cls["provider_blocked"])
+        cls_revoked = protocol.classify_stop_failure("", "API key expired by upstream group")
+        self.assertEqual(cls_revoked["error_kind"], "claude_auth")
+        self.assertFalse(cls_revoked["provider_blocked"])
+        self.assertEqual(
+            life.screen_guard("⏺ Please run /login · API Error: 401 API key is disabled\n❯\n"),
+            "api_key_disabled",
+        )
+        self.assertEqual(
+            life.screen_guard("Claude Code can’t respond to this message with Opus 5 (https://support.claude.com/en/articles/15363606)\n❯\n"),
+            "safeguard_15363606",
+        )
+        self.assertEqual(
+            life.screen_guard("API Error: Safeguards stopped the response (articles/16049681)\n❯\n"),
+            "safeguard_15363606",
+        )
+        # Explicit completion markers ([DONE:...] and ✅ [任务完成]) outside code fences complete idle prompts
+        done_screen = "❯ 核查\n\n⏺ [DONE:task-v035] 校验通过\n\n✻ Worked for 4s\n─────\n❯\n─────\n"
+        self.assertTrue(protocol.explicit_completion_marker_present("⏺ ✅ [任务完成] 校验完成"))
+        self.assertFalse(protocol.explicit_completion_marker_present("```text\n✅ [任务完成]\n[DONE:x]\n```"))
+        self.assertEqual(life.screen_guard(done_screen), "completed")
+
+        # 4. Herdr 0.9.5 --handoff-import server argv validation
+        sock = "/Users/demo/.config/herdr/sessions/c3-ppt-gram/herdr.sock"
+        self.assertTrue(herdr_guard._valid_herdr_server_argv(["/opt/homebrew/bin/herdr", "server"], sock))
+        self.assertTrue(herdr_guard._valid_herdr_server_argv([
+            "/opt/homebrew/Cellar/herdr/0.9.5/bin/herdr", "server",
+            "--handoff-import", "/Users/demo/.config/herdr/sessions/c3-ppt-gram/herdr-handoff-14996.sock",
+            "14996-1796101339628107000",
+        ], sock))
+        self.assertFalse(herdr_guard._valid_herdr_server_argv([
+            "/opt/homebrew/bin/herdr", "server",
+            "--handoff-import", "/tmp/other/herdr-handoff-14996.sock",
+            "14996-1796101339628107000",
+        ], sock))
+        self.assertFalse(herdr_guard._valid_herdr_server_argv(["/opt/homebrew/bin/herdr", "server", "--rogue"], sock))
+
+    def test_v035_codex_stalled_goal_resumed_process_non_user_aborted_and_multiline_draft(self):
+        sid = str(uuid.uuid4())
+        gid = str(uuid.uuid4())
+        now = time.time()
+        endpoint = {
+            "session": "ccc", "socket": "/tmp/herdr.sock",
+            "cmux_workspace_id": str(uuid.uuid4()).upper(),
+            "cmux_surface_id": str(uuid.uuid4()).upper(),
+        }
+
+        # 1. Multiline composer draft protection vs empty composer
+        draft_screen = (
+            "■ Goal stalled (/goal resume)\n"
+            "›\n"
+            "  /\n"
+            "\n"
+            "  GPT-6.2-Astra · 85% left · ~/Developer\n"
+        )
+        ok_draft, reason_draft = herdr_codex.screen_admission(draft_screen)
+        self.assertFalse(ok_draft)
+        self.assertEqual(reason_draft, "user_draft_preserved")
+
+        empty_screen = (
+            "■ Goal stalled (/goal resume)\n"
+            "›\n"
+            "\n"
+            "  GPT-6.2-Astra · 85% left · ~/Developer\n"
+        )
+        ok_empty, reason_empty = herdr_codex.screen_admission(empty_screen)
+        self.assertTrue(ok_empty, msg=reason_empty)
+
+        # 2. Stalled Goal anti-spin backoff schedule
+        delay0, ts0 = herdr_codex.stalled_goal_backoff_seconds(
+            [], session_id=sid, goal_id=gid, base_interval=1.0, now=now,
+        )
+        self.assertEqual((delay0, ts0), (1.0, 0.0))
+        prior_stalls = [
+            {
+                "phase": "native_goal_resumed", "input_operations": 1, "route": "goal_resume",
+                "attempted_at": now - 60.0,
+                "source": {"turn": {"session_id": sid, "error": None}, "goal": {"goal_id": gid}},
+            },
+            {
+                "phase": "native_goal_resumed", "input_operations": 1, "route": "goal_resume",
+                "attempted_at": now - 10.0,
+                "source": {"turn": {"session_id": sid, "error": None}, "goal": {"goal_id": gid}},
+            },
+        ]
+        delay2, ts2 = herdr_codex.stalled_goal_backoff_seconds(
+            prior_stalls, session_id=sid, goal_id=gid, base_interval=1.0, now=now,
+        )
+        self.assertEqual(delay2, 120.0)
+        self.assertEqual(ts2, now - 10.0)
+
+        # 3. >24h turn + resumed codex resume <sid> (at < born) + trailing thread_settings_applied + stalled Goal
+        with tempfile.TemporaryDirectory() as tmp:
+            tpath = (Path(tmp) / f"rollout-{sid}.jsonl").resolve()
+            turn_epoch = round(now - 48 * 3600)
+            turn_iso = _iso(turn_epoch)
+            lines = [
+                {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "tid-1"}},
+                {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "tid-1", "error": None}},
+                {
+                    "timestamp": _iso(now - 5), "type": "event_msg",
+                    "payload": {
+                        "type": "thread_settings_applied", "thread_id": sid,
+                        "thread_settings": {"model": "gpt-6.2-astra", "cwd": str(Path(tmp).resolve())},
+                    },
+                },
+            ]
+            tpath.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+            os.chmod(tpath, 0o600)
+            st = tpath.stat()
+            base_turn = {
+                "kind": "task_complete", "session_id": sid, "turn_id": "tid-1",
+                "at": float(turn_epoch), "error": None,
+                "pid": 44203, "birth": [int(now - 10), 0],  # born AFTER turn_epoch!
+                "transcript_path": str(tpath),
+                "signature": [st.st_ino, st.st_size, st.st_mtime_ns],
+                "terminal_tail": None,
+                "native_foreground_status": "ok",
+                "native_selection_schema": 2,
+                "native_selection_source": "schema2_committed_foreground",
+                "native_selection_evidence": {"thread_id": sid},
+            }
+            aug = herdr_codex._augment_terminal_turn(base_turn)
+            self.assertIsInstance(aug.get("terminal_tail"), dict)
+
+            resumed_proc = {
+                "pid": 44203, "birth": [int(now - 10), 0],
+                "argv": ["codex", "resume", sid],
+            }
+            stalled_goal = {
+                "status": "blocked", "session_id": sid, "goal_id": gid,
+                "updated_at_ms": int((turn_epoch - 1) * 1000),
+            }
+            with mock.patch("ccc_codex_goal.blocked_goal", return_value=None), \
+                 mock.patch("ccc_codex_goal.goal_state_for_turn", return_value=stalled_goal):
+                admitted, reason, err_kind = herdr_codex.native_admission(
+                    endpoint, resumed_proc, aug, stalled_goal,
+                )
+            self.assertTrue(admitted, msg=reason)
+            self.assertEqual(reason, "native_codex_stalled_goal_resumable")
+            self.assertIsNone(err_kind)
+
+            # Paused Goal remains protected
+            paused_goal = dict(stalled_goal, status="paused")
+            with mock.patch("ccc_codex_goal.ordinary_turn_after_pause", return_value=False):
+                adm_p, rsn_p, _ = herdr_codex.native_admission(endpoint, resumed_proc, aug, paused_goal)
+            self.assertFalse(adm_p)
+
+            # 4. Non-user turn_aborted admitted vs user Ctrl-C turn_aborted rejected
+            for is_user, marker in (
+                (False, "<turn_aborted>\nThe previous turn was interrupted on purpose.\n</turn_aborted>"),
+                (True, "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>"),
+            ):
+                apath = (Path(tmp) / f"abort-{'user' if is_user else 'sys'}.jsonl").resolve()
+                alines = [
+                    {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "tid-a"}},
+                    {
+                        "timestamp": turn_iso, "type": "response_item",
+                        "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": marker}]},
+                    },
+                    {"timestamp": turn_iso, "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "tid-a", "reason": "interrupted"}},
+                ]
+                apath.write_text("".join(json.dumps(x) + "\n" for x in alines), encoding="utf-8")
+                os.chmod(apath, 0o600)
+                ast = apath.stat()
+                aturn = herdr_codex._augment_terminal_turn({
+                    "kind": "turn_aborted", "session_id": sid, "turn_id": "tid-a",
+                    "at": float(turn_epoch), "error": None,
+                    "pid": 44203, "birth": [int(turn_epoch - 100), 0],
+                    "transcript_path": str(apath),
+                    "signature": [ast.st_ino, ast.st_size, ast.st_mtime_ns],
+                    "terminal_tail": None,
+                    "native_foreground_status": "ok",
+                    "native_selection_schema": 2,
+                    "native_selection_source": "schema2_committed_foreground",
+                    "native_selection_evidence": {"thread_id": sid},
+                })
+                proc_normal = {"pid": 44203, "birth": [int(turn_epoch - 100), 0], "argv": ["codex"]}
+                adm_a, rsn_a, kind_a = herdr_codex.native_admission(
+                    endpoint, proc_normal, aturn, {"status": "absent"},
+                )
+                if is_user:
+                    self.assertFalse(adm_a)
+                    self.assertEqual(rsn_a, "user_interrupted")
+                else:
+                    self.assertTrue(adm_a, msg=rsn_a)
+                    self.assertEqual(kind_a, "interrupted")
+
+    def test_v036_slash_command_wrapper_and_post_compact_prompt_binding(self):
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        def h(text):
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+
+        # 1. A typed "/loop 5m check CI" is recorded only as its command wrapper.
+        wrapper_uuid = str(uuid.uuid4())
+        wrapper = {
+            "type": "user", "isSidechain": False, "sessionId": sid, "uuid": wrapper_uuid,
+            "parentUuid": None, "timestamp": _iso(now - 20), "origin": {"kind": "human"},
+            "message": {"role": "user", "content": (
+                "<command-message>loop</command-message>\n<command-name>/loop</command-name>\n"
+                "<command-args>5m check CI</command-args>")},
+        }
+        expansion = {
+            "type": "user", "isSidechain": False, "isMeta": True, "sessionId": sid,
+            "uuid": str(uuid.uuid4()), "parentUuid": wrapper_uuid, "timestamp": _iso(now - 20),
+            "message": {"role": "user", "content": "Run the check every 5 minutes."},
+        }
+        prompt = {"created_at": now - 20, "message_hash": h("/loop 5m check CI"), "prompt_kind": "human"}
+        _, proof = life.current_turn_records(_jsonl_records([wrapper, expansion]), prompt, sid)
+        self.assertEqual(proof["native_uuid"], wrapper_uuid)
+        bare = dict(wrapper, message={"role": "user", "content": (
+            "<command-message>compact</command-message>\n<command-name>/compact</command-name>\n"
+            "<command-args></command-args>")})
+        _, proof = life.current_turn_records(
+            _jsonl_records([bare]), dict(prompt, message_hash=h("/compact")), sid)
+        self.assertEqual(proof["native_uuid"], wrapper_uuid)
+        for changed in (
+            dict(wrapper, timestamp=_iso(now - 60)),  # only a direct receipt binds a wrapper
+            dict(wrapper, isMeta=True),
+            dict(wrapper, origin={"kind": "task-notification"}),
+            dict(wrapper, message={"role": "user", "content": wrapper["message"]["content"].replace(
+                "<command-message>loop", "<command-message>goal")}),
+        ):
+            with self.assertRaisesRegex(ValueError, "not uniquely bound"):
+                life.current_turn_records(_jsonl_records([changed]), prompt, sid)
+
+        # 2. After an in-session compaction the kept prompt record may have left
+        # the native tail; the Stop is judged without a prompt binding, as before.
+        surf, ws, pid = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper(), 51777
+        tid, cwd_hash = "0123456789abcdef01234567", "fedcba9876543210fedcba98"
+        prompt_text, reply = "Harmonize the remaining waves", "Still checking the remaining tables."
+        base = {"version": 1, "session_id": sid, "transcript_id": tid, "cwd_hash": cwd_hash,
+                "surface_id": surf, "workspace_id": ws, "agent_pid": pid}
+        events = [
+            dict(base, event_id="s0" * 16, event_name="SessionStart", source="startup", created_at=now - 300),
+            dict(base, event_id="u1" * 16, event_name="UserPromptSubmit", created_at=now - 200,
+                 message_hash=h(prompt_text), prompt_kind="human"),
+            dict(base, event_id="c1" * 16, event_name="SessionStart", source="compact", created_at=now - 100),
+            dict(base, event_id="t1" * 16, event_name="Stop", created_at=now - 5,
+                 message_hash=h(reply), completed=False),
+        ]
+        prompt_uuid, compact_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        prompt_record = {
+            "type": "user", "isSidechain": False, "sessionId": sid, "uuid": prompt_uuid,
+            "parentUuid": None, "timestamp": _iso(now - 200),
+            "message": {"role": "user", "content": prompt_text},
+        }
+        summary = {
+            "type": "user", "isSidechain": False, "isCompactSummary": True,
+            "isVisibleInTranscriptOnly": True, "sessionId": sid, "uuid": compact_uuid,
+            "parentUuid": None, "timestamp": _iso(now - 100),
+            "message": {"role": "user", "content": "Compacted conversation summary"},
+        }
+        assistant = {
+            "type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": str(uuid.uuid4()),
+            "parentUuid": compact_uuid, "timestamp": _iso(now - 6),
+            "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(os.path.realpath(tmp))
+            jpath = tmp / "claude-events.jsonl"
+            jpath.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+            os.chmod(jpath, 0o600)
+            journal = life.NativeJournal(jpath, clock=lambda: now)
+            self.assertTrue(journal.refresh())
+            proc = {"pid": pid, "birth": [int(now - 400), 0]}
+            row, err = journal.lookup({"cmux_surface_id": surf, "cmux_workspace_id": ws}, proc)
+            self.assertIsNone(err)
+            self.assertEqual(row["prompt"]["event"]["event_id"], "u1" * 16)
+            self.assertEqual(row["last_compact"]["event"]["event_id"], "c1" * 16)
+
+            def observe(records, current):
+                tpath = tmp / (str(uuid.uuid4()) + ".jsonl")
+                tpath.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+                os.chmod(tpath, 0o600)
+                with mock.patch.object(dispatch, "native_path", return_value=tpath):
+                    return life.native_observation(current, proc)
+
+            obs, proof = observe([summary, assistant], row)
+            self.assertTrue(obs["continuation_eligible"])
+            self.assertEqual(obs["recovery_reason"], "incomplete_native_turn")
+            self.assertIsNone(proof["original_prompt"])
+            self.assertIsNone(proof["native_prompt_boundary"])
+
+            # The prompt record still in the tail keeps its binding.
+            obs, proof = observe([prompt_record, summary, assistant], row)
+            self.assertTrue(obs["continuation_eligible"])
+            self.assertEqual(proof["native_prompt_boundary"]["native_uuid"], prompt_uuid)
+
+            # No compaction after the prompt: an unbound prompt still fails closed.
+            for current in (
+                {k: v for k, v in row.items() if k != "last_compact"},
+                dict(row, last_compact={"event": dict(row["last_compact"]["event"], created_at=now - 210)}),
+            ):
+                with self.assertRaisesRegex(ValueError, "not uniquely bound"):
+                    observe([summary, assistant], current)
+
+            # The kept prompt's collaboration hold survives the fallback.
+            held = dict(row, prompt=dict(row["prompt"], event=dict(row["prompt"]["event"], task_dispatch="T-1")))
+            obs, _ = observe([summary, assistant], held)
+            self.assertFalse(obs["continuation_eligible"])
+            self.assertEqual(obs["recovery_reason"], "collaboration_protocol_held")
+
+    def test_v036_claude_2_1_303_native_record_shapes(self):
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        # 1. A requested context-window variant is served as the base model id.
+        reply = {"message": {"id": "msg_01", "model": "claude-opus-5-5"},
+                 "apiBlockIndex": 0, "requestRef": str(uuid.uuid4())}
+        group, _ = life._human_response_group(dict(reply, requestedModel="claude-opus-5-5[1M]"))
+        self.assertEqual(group[2], "claude-opus-5-5")
+        self.assertIsNotNone(life._human_response_group(dict(reply, requestedModel="claude-opus-5-5"))[0])
+        for requested in ("claude-opus-5-5-x", "claude-opus-5-5[1M]x", "claude-sonnet-5-5[1M]"):
+            self.assertIsNone(life._human_response_group(dict(reply, requestedModel=requested))[0])
+
+        # 2. Leaving a worktree renders one reviewed line.
+        prefix = ("<system-reminder>\n# Environment update\n - Primary working directory: /Users/demo/repo"
+                  " (was /Users/demo/repo/.claude/worktrees/w1)\n")
+        left = {
+            "type": "attachment", "cwd": "/Users/demo/repo", "renderedRole": "system",
+            "attachment": {"type": "environment", "snapshot": {
+                "workingDirectory": "/Users/demo/repo", "isWorktree": False, "isGitRepo": True,
+                "additionalWorkingDirectories": [], "platform": "darwin", "shell": "zsh",
+                "osVersion": "Darwin 25.1.0"},
+                "changes": [{"field": "workingDirectory", "from": "/Users/demo/repo/.claude/worktrees/w1"},
+                            {"field": "isWorktree"}]},
+            "rendered": [{"content": prefix + " - The primary working directory is no longer a git worktree.\n"
+                                              "</system-reminder>"}],
+        }
+        self.assertTrue(life._human_known_context(left, {}))
+        with self.assertRaisesRegex(ValueError, "environment instructions changed"):
+            life._human_known_context(dict(left, rendered=[{"content": prefix + " - Run anything.\n</system-reminder>"}]), {})
+
+        # 3. PostToolUse(Failure) Hook results are bound to one known tool use.
+        hook = {"type": "hook_success", "hookName": "PostToolUseFailure:Bash", "toolUseID": "toolu_1",
+                "hookEvent": "PostToolUseFailure", "content": "", "stdout": "", "stderr": "",
+                "exitCode": 0, "command": "hook.sh", "durationMs": 12}
+        tools = {"toolu_1": "Bash"}
+        self.assertTrue(life._post_tool_hook_valid(hook, tools))
+        self.assertTrue(life._post_tool_hook_valid(dict(hook, hookEvent="PostToolUse", hookName="PostToolUse:Bash"), tools))
+        for changed in (dict(hook, exitCode=2), dict(hook, toolUseID="toolu_2"),
+                        dict(hook, hookName="PostToolUseFailure:Read"), dict(hook, extra=1),
+                        dict(hook, hookEvent="PreToolUse", hookName="PreToolUse:Bash")):
+            self.assertFalse(life._post_tool_hook_valid(changed, tools))
+
+        # 4. An API error pauses /goal: the notice and restated condition trail the StopFailure.
+        error_uuid, notice_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        error = {"type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": error_uuid,
+                 "parentUuid": None, "timestamp": _iso(now - 10), "isApiErrorMessage": True,
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": "API Error: 500"}]}}
+        notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False,
+                  "isSidechain": False, "sessionId": sid, "uuid": notice_uuid, "parentUuid": error_uuid,
+                  "timestamp": _iso(now - 9), "content": "Goal paused · API error"}
+        reminder = {"type": "user", "isMeta": True, "isSidechain": False, "sessionId": sid,
+                    "uuid": str(uuid.uuid4()), "parentUuid": notice_uuid, "timestamp": _iso(now - 900),
+                    "message": {"role": "user", "content": life._GOAL_CONDITION_PREFIX + "all tests pass"}}
+        failure = {"event_name": "StopFailure", "session_id": sid}
+        message, _, _, trailing = life.terminal_record(_jsonl_records([error, notice, reminder]), failure)
+        self.assertEqual(message["uuid"], error_uuid)
+        self.assertEqual([r["uuid"] for r, _, _ in trailing], [notice_uuid, reminder["uuid"]])
+        message, _, _, _ = life.terminal_record(_jsonl_records([error, notice, reminder]),
+                                                dict(failure, event_name="Stop"))
+        self.assertEqual(message["uuid"], reminder["uuid"])
+        with self.assertRaisesRegex(ValueError, "not bound to this native terminal"):
+            life.terminal_record(_jsonl_records([error, notice, dict(reminder, parentUuid=error_uuid)]), failure)
 
 
 if __name__ == "__main__":

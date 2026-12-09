@@ -82,7 +82,39 @@ def _allowed_herdr_binaries(observer):
             allowed.add(brew_link.resolve(strict=True))
     except OSError:
         pass
+    cellar = Path('/opt/homebrew/Cellar/herdr')
+    try:
+        if cellar.is_dir():
+            cinfo = cellar.lstat()
+            if (cellar == cellar.resolve(strict=True)
+                    and cinfo.st_uid in {0, os.getuid()} and not (cinfo.st_mode & 0o022)):
+                for candidate in cellar.glob('*/bin/herdr'):
+                    st = candidate.lstat()
+                    if (stat.S_ISREG(st.st_mode) and candidate == candidate.resolve(strict=True)
+                            and st.st_uid in {0, os.getuid()} and not (st.st_mode & 0o022)):
+                        allowed.add(candidate)
+    except OSError:
+        pass
     return allowed
+
+
+def _valid_herdr_server_argv(argv, socket_path):
+    if (not isinstance(argv, list) or len(argv) < 2
+            or Path(argv[0]).name != 'herdr' or argv[1] != 'server'):
+        return False
+    rest = argv[2:]
+    if not rest:
+        return True
+    if len(rest) == 3 and rest[0] == '--handoff-import':
+        if not isinstance(rest[1], str) or not isinstance(rest[2], str):
+            return False
+        handoff_sock = Path(rest[1])
+        expected_dir = Path(socket_path).parent
+        return (handoff_sock.is_absolute()
+                and handoff_sock.parent == expected_dir
+                and bool(re.fullmatch(r'herdr-handoff-\d+\.sock', handoff_sock.name))
+                and bool(re.fullmatch(r'\d+-\d+', rest[2])))
+    return False
 
 
 def discovery_endpoint(observer, session, source, *, read_only=False):
@@ -103,8 +135,7 @@ def discovery_endpoint(observer, session, source, *, read_only=False):
         pid = int.from_bytes(connection.getsockopt(0, 2, 4), sys.byteorder, signed=True)
         process = observer.process(pid)
         if (pid <= 0 or process.get('pid') != pid
-                or process.get('argv', [])[1:] != ['server']
-                or not process.get('argv') or Path(process['argv'][0]).name != 'herdr'
+                or not _valid_herdr_server_argv(process.get('argv'), source)
                 or Path(process['executable']).resolve(strict=True) not in _allowed_herdr_binaries(observer)
                 or observer.scope.birth(pid) != process['birth']):
             raise ValueError('Discovery peer is not the pinned native Herdr server')
@@ -1238,7 +1269,30 @@ def build_guard_class(original):
             return super().cmux_membership(endpoint)
 
         def server(self, endpoint, membership):
-            result = super().server(endpoint, membership)
+            source = Path(endpoint['socket'])
+            before = source.lstat()
+            if not stat.S_ISSOCK(before.st_mode) or before.st_uid != os.getuid():
+                raise RuntimeError('Original private server socket unavailable')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(2)
+                connection.connect(str(source))
+                pid = int.from_bytes(connection.getsockopt(0, 2, 4), sys.byteorder, signed=True)
+            srv = self.process(pid)
+            env = srv['environment']
+            member = membership.get(endpoint['cmux_surface_id'], {})
+            if (not _valid_herdr_server_argv(srv.get('argv'), source)
+                    or Path(srv['executable']).resolve(strict=True) not in _allowed_herdr_binaries(self)
+                    or env.get('CMUX_SURFACE_ID') != endpoint['cmux_surface_id']
+                    or env.get('CMUX_WORKSPACE_ID') != endpoint['cmux_workspace_id']
+                    or env.get('HERDR_SESSION', 'default') != endpoint['session']
+                    or member.get('workspace_id') != endpoint['cmux_workspace_id']
+                    or member.get('type') != 'terminal'):
+                raise RuntimeError('Server or current cmux membership disagrees')
+            after = source.lstat()
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                raise RuntimeError('Original private server socket changed')
+            result = {'pid': pid, 'birth': srv['birth'], 'socket_device': before.st_dev,
+                      'socket_inode': before.st_ino}
             self.servers[endpoint['session']] = result
             return result
 
