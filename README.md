@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[See an example](#example) · [Get started](#start) · [Support & limits](#boundaries) · [Check my setup](#check)
+[See an example](#example) · [Get started](#start) · [Support & limits](#boundaries) · [Check my setup](#check) · [Features](#features) · [Architecture](#architecture) · [Related projects](#related-projects)
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
@@ -52,6 +52,20 @@ With CCC on the authorized pane
   A  <DEMO-A>  native transcript records the next turn → chapter check produces output
   B  <DEMO-B>  original draft still in the editor
 ```
+
+<a id="features"></a>
+
+## Features
+
+![Four offline continuation tests on synthetic fixtures](assets/features-overview.png)
+
+<sub>Frames from the published walkthrough (commit a369955). The four tests are unchanged on main (979ad79), where they pass. A fake client stands in for the terminal and no model runs.</sub>
+
+1. **One continuation per recoverable failure.** After a 429, an SSE idle timeout or another retryable error, CCC sends one bounded continuation into the original Codex or Claude Code session and reads that session for the receipt. Panel 1: the acknowledgement times out, the agent starts working, and the attempt is confirmed without a second send.
+2. **An uncertain send is never repeated.** An attempt with unknown delivery stays in its ledger across restarts. Panel 2: an echo of an older error sends nothing.
+3. **Drafts and working agents are left alone.** CCC checks the turn and the composer just before input. Panel 3: while the agent works or a draft sits in the composer, nothing is sent.
+4. **A pause wins.** A durable reservation precedes each input, and a pause set during that write cancels the send. Panel 4: zero input, cancelled.
+5. **Herdr panes, offline restore and optional services.** A separate guard covers agent panes inside Herdr, the restore tool plans from a saved v3 snapshot, and the network guard and batch checks stay off until configured.
 
 <a id="start-by-inspecting"></a>
 <a id="for-coding-agents"></a>
@@ -180,6 +194,24 @@ Operator guides & checks
 
 In `ccc tui`, lowercase `a` scopes enrollment to one surface and `w` enrolls its workspace. Lowercase `b` opens 50 empty-directory slots. Uppercase `N` opens 50 slots for short requests. Each request asks for up to 128 output tokens. New batches have no cap on total HTTP requests or runtime and stop scheduling new checks after one complete reply. Usable concurrency depends on the provider and network. [Columns and shortcuts](docs/legacy-reference.md) · [Network guard](docs/network-guard.md)
 
+<a id="architecture"></a>
+
+## Architecture
+
+![CCC architecture: commands, the watcher, optional services, the Herdr guard and offline restore, and the programs outside the repository](assets/architecture.png)
+
+<sub>Each numbered box is a script in this repository at main 979ad79; the boxes on the right are separate programs. Solid arrows run or send, dashed arrows read.</sub>
+
+**Commands and status (1–2).** `ccc` subcommands and `ccc tui` change the configuration, and the TUI does so only through the core CLI. `bin/cmux-stack status` gives one read-only view of the watcher, the cmux janitor and the `ccp_new.py` profiles.
+
+**Watcher (3–7).** launchd runs one LaunchAgent, `cmux_codex_watch.py watch`. It reads each surface's screen, process and composer on a bounded schedule, applies the five checks and makes at most one attempt: one paste and one Enter through cmux. The receipt comes from the agent's native session. Claude Code reports its events through a non-blocking hook.
+
+**Optional services (8–9).** The network guard probes and switches one configured Mihomo selector and writes a `status.json` that the watcher and the TUI read. The TUI's `b` and `N` batches use 50 Codex tabs in one pinned workspace, and each check is reserved before it reaches the provider. Both stay off until configured.
+
+**Herdr guard and offline restore (10–11).** For agent panes inside Herdr, the guard re-checks the server, pane, process and native turn just before one API submission. The restore tool stages a plan from one v3 snapshot and resumes only ready seats.
+
+**Outside the repository.** launchd, cmux, Codex, Claude Code, Mihomo, the model provider and Herdr are installed and run separately.
+
 <a id="development-and-publication"></a>
 
 <a id="check"></a>
@@ -195,5 +227,28 @@ python3 -B cmux_codex_watch.py status
 python3 -B cmux_codex_watch.py list
 python3 -B bin/cmux-stack status --json
 ```
+
+<a id="related-projects"></a>
+
+## Related projects
+
+![Related projects: the same author's bundled code, and Herdr, cmux and Mihomo as separately installed dependencies](assets/related-projects.png)
+
+<sub>Checked 2026-12-09 against each project's GitHub repository and source.</sub>
+
+CCC is not a GitHub fork and contains no Herdr, cmux or Mihomo code. It calls their command-line or socket interfaces, and you install them separately. Codex and Claude Code are separate products.
+
+| Project | Relation | What CCC uses | How they differ | License | Checked |
+| --- | --- | --- | --- | --- | --- |
+| [herdrdev/herdr](https://github.com/herdrdev/herdr) | Runtime dependency of the Herdr guard; no code copied | Socket methods `session.snapshot`, `pane.read`, `pane.process_info`, `pane.send_input` and `agent.prompt` | Herdr is the terminal multiplexer. CCC decides whether one continuation is safe to submit to a pane. | Apache-2.0 | 2026-12-09 |
+| [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | Runtime dependency; no code copied | CLI commands `read-screen`, `send` and `send-key` | cmux is the terminal app. CCC watches its surfaces and sends at most one bounded input. | App and CLI GPL-3.0-or-later; some server directories BUSL-1.1 | 2026-12-09 |
+| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | Optional dependency of the network guard; no code copied | Controller call `PUT /proxies/<group>` on one configured selector | Mihomo is the proxy core. CCC only probes and switches the selector you name. | MIT | 2026-12-09 |
+
+Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
+
+- `integrations/herdr/runtime/mac/source/` is a copy of [multi-agent-collaboration](https://github.com/lzhs1995/multi-agent-collaboration) 0.4.58 (MIT). 102 of its 106 files are unchanged, 3 are edited and 1 is new.
+- `integrations/herdr/guard/ccc_original_writer_check.py` is identical to `scripts/resume_check.py` in [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit), which has no license file.
+
+[cross-device-remote](https://github.com/lzhs1995/cross-device-remote) and [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public), also by the same author, share no code with CCC.
 
 Use sanitized examples when reporting a problem. [Changelog](CHANGELOG.md) · [Published releases](https://github.com/lzhs1995/ccc/releases) · [Contributing and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Project artwork](docs/branding.md) · [MIT](LICENSE)
