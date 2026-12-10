@@ -552,14 +552,26 @@ CLAUDE_HIGH_FRICTION_ERROR_KINDS = frozenset({
 })
 CLAUDE_TRANSIENT_BACKOFF_SCHEDULE = (15.0, 30.0, 60.0, 120.0, 300.0)
 CLAUDE_FRICTION_BACKOFF_SCHEDULE = (60.0, 180.0, 600.0, 900.0)
+# A continuation that ran this long before the next failure made real progress.
+CLAUDE_FRICTION_PROGRESS_SECONDS = 90.0
 
 
-def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message='', base_interval=1.0):
+def _attempt_source_event_at(attempt):
+    """Creation time of the original Hook event this continuation answered."""
+    proof = attempt.get('native_proof')
+    record = proof.get('event') if isinstance(proof, dict) else None
+    event = record.get('event') if isinstance(record, dict) else None
+    value = event.get('created_at') if isinstance(event, dict) else None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message='', base_interval=1.0, failed_at=None):
     """Compute bounded per-panel retry delay without creating permanent deadlocks."""
     from ccc_provider_retry import retry_after
     base_floor = max(1.0, float(base_interval or 1.0))
     server_floor = retry_after(error_message or '', 0.0)
     streak = 0
+    ordered = []
     if isinstance(prior_attempts, list):
         ordered = sorted(
             (a for a in prior_attempts if isinstance(a, dict) and a.get('phase') in {'native_received', 'submitted'}),
@@ -573,7 +585,21 @@ def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message=''
             streak += 1
             prev_at = at
     if error_kind in CLAUDE_HIGH_FRICTION_ERROR_KINDS:
-        delay = CLAUDE_FRICTION_BACKOFF_SCHEDULE[min(streak, len(CLAUDE_FRICTION_BACKOFF_SCHEDULE) - 1)]
+        friction = streak
+        if isinstance(failed_at, (int, float)) and failed_at > 0:
+            # A pooled gateway 401/402/403 after real progress is usually one bad
+            # key, not a dead account: escalate only for continuations that failed
+            # again without progress.
+            friction, next_event = 0, float(failed_at)
+            for item in reversed(ordered[len(ordered) - streak:]):
+                if next_event is None:
+                    friction = streak  # unknown history keeps the original ladder
+                    break
+                if next_event - float(item.get('attempted_at') or 0.0) >= CLAUDE_FRICTION_PROGRESS_SECONDS:
+                    break
+                friction += 1
+                next_event = _attempt_source_event_at(item)
+        delay = CLAUDE_FRICTION_BACKOFF_SCHEDULE[min(friction, len(CLAUDE_FRICTION_BACKOFF_SCHEDULE) - 1)]
     elif streak == 0:
         delay = base_floor
     else:
@@ -1587,6 +1613,7 @@ def step(guard,snapshot,state):
         err_msg = str(row.get('native_error_message') or '')
         required_delay = claude_retry_backoff_seconds(
             same_gen_recent, error_kind=err_kind, error_message=err_msg, base_interval=base_interval,
+            failed_at=row.get('native_at'),
         )
         last=max((float(a.get('attempted_at') or 0.0) for a in related if not retryable_zero_input(a)),default=0.0)
         anchor = max(last, float(row.get('native_at') or 0.0)) if required_delay > base_interval and last == 0.0 else max(
