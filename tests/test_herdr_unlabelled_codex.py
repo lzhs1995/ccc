@@ -52,6 +52,154 @@ class ForegroundTests(TestCase):
             with self.subTest(pane=pane), self.assertRaises(RuntimeError):
                 self.select(pane=pane)
 
+    def moved(self, pane=None, *, env=None, snapshot=None, proc=None, binary=True):
+        pane = pane or dict(self.pane, agent='codex', tab_id='w1:t2')
+        snap = snapshot or dict(version='0.9.5', protocol=22, panes=[pane],
+                                tabs=[dict(workspace_id='w1', tab_id='w1:t2')])
+        client = dict(proc or self.current, environment=env or self.env)
+        view = dict(pane_id='w1:p1', foreground_process_group_id=501,
+                    foreground_processes=[dict(pid=501)])
+        guard = object.__new__(transport.build_guard_class(object))
+        guard.guard_config = {'codex_binary': str(self.binary) if binary else None}
+        guard.cli = lambda *args: {'process_info': view}
+        guard.scope = object()
+        guard.process = lambda pid: dict(client)
+        guard.native_info = lambda pid: SimpleNamespace(ppid=20)
+        with (patch.object(transport, 'request', return_value={'result': {'snapshot': snap}}),
+              patch.object(transport, 'native_terminal_name', return_value='ttys009'),
+              patch.object(transport, '_extract_resume_id', return_value=None)):
+            return guard.foreground(self.endpoint, pane, {'pid': 20})
+
+    def test_tab_move_preserves_foreground_and_attempt_generation(self):
+        for label in (None, 'codex'):
+            pane = dict(self.pane, agent=label, tab_id='w1:t2')
+            current = self.moved(pane)
+            self.assertEqual(current['environment']['HERDR_TAB_ID'], 'w1:t1')
+            self.assertEqual(current['codex_tab_move']['current'], 'w1:t2')
+            server = {'pid': 20}
+            before = transport.generation(self.endpoint, self.pane, self.current, server)
+            after = transport.generation(self.endpoint, pane, current, server)
+            self.assertEqual(before, after)
+            for phase in ('submitted', 'write_unknown', 'receipt_unknown'):
+                attempt = dict(phase=phase, binding=before, input_operations=1)
+                self.assertTrue(transport.same_generation(attempt, after))
+                self.assertFalse(transport.retryable_zero_input(attempt))
+
+    def test_tab_move_rejects_unrelated_changes(self):
+        for key in self.env:
+            with self.subTest(key=key), self.assertRaises((ValueError, RuntimeError)):
+                self.moved(env=dict(self.env, **{key: 'other'}))
+        for tab in ('w2:t1', 'w1:t', 'w1:t1:more'):
+            with self.subTest(tab=tab), self.assertRaises((ValueError, RuntimeError)):
+                self.moved(env=dict(self.env, HERDR_TAB_ID=tab))
+        for change in (dict(executable='/tmp/not-the-client'), dict(pgid=502), dict(agent_kind='claude')):
+            with self.subTest(change=change), self.assertRaises((ValueError, RuntimeError)):
+                self.moved(proc=dict(self.current, **change))
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.moved(binary=False)
+        with self.assertRaises((ValueError, RuntimeError)):
+            self.moved(env=dict(self.env, HERDR_ENV='0'))
+
+    def test_tab_move_rejects_ambiguous_snapshot(self):
+        pane = dict(self.pane, agent='codex', tab_id='w1:t2')
+        snap = dict(version='0.9.5', protocol=22, panes=[pane],
+                    tabs=[dict(workspace_id='w1', tab_id='w1:t2')])
+        for change in (dict(protocol=23), dict(tabs=[]), dict(panes=[pane, pane]),
+                       dict(panes=[pane, dict(pane, pane_id='w1:p2')]),
+                       dict(panes=[dict(pane, terminal_id='another')]),
+                       dict(panes=[dict(pane, tab_id='w1:t3')]),
+                       dict(panes=[dict(pane, agent='claude')])):
+            with self.subTest(change=change), self.assertRaises((ValueError, RuntimeError)):
+                self.moved(snapshot=dict(snap, **change))
+
+    def test_tab_move_requires_selected_native_sid(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        session = dict(agent='codex', kind='id', source='herdr:codex', value=sid)
+        pane = dict(self.pane, agent='codex', tab_id='w1:t2', agent_session=session)
+        current = self.moved(pane, binary=False)
+        turn = dict(session_id=sid, pid=501, birth=[100, 4], transcript_path='/tmp/example',
+                    native_selection_source='independent_optional_legacy_reader')
+        codex._verify_moved_thread(current, turn)
+        for change in (dict(session_id='22222222-2222-4222-8222-222222222222'),
+                       dict(native_selection_source=None), dict(pid=502), dict(birth=[100, 5])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                codex._verify_moved_thread(current, dict(turn, **change))
+        with self.assertRaises(ValueError):
+            codex._verify_moved_thread(dict(current, native_resume_id='different'), turn)
+
+    def test_labelled_final_check_refuses_tab_changed_after_screen_read(self):
+        self.pane = dict(self.pane, agent='codex')
+        with self.assertRaises(ValueError):
+            self.verify([self.pane, dict(self.pane, tab_id='w1:t2')], [self.current] * 2)
+
+    def test_moved_null_snapshot_is_local_failure(self):
+        for envelope in (None, {'result': None}, {'result': {'snapshot': None}}):
+            with self.subTest(envelope=envelope), patch.object(transport, 'request', return_value=envelope):
+                with self.assertRaises(ValueError):
+                    transport._moved_codex(SimpleNamespace(guard_config={'codex_binary': str(self.binary)}, scope=None),
+                        self.endpoint, dict(self.pane, agent='codex', tab_id='w1:t2'), {}, [self.current], 501)
+
+    def test_moved_pending_attempt_survives_unavailable_reader(self):
+        for phase in ('submitted', 'write_unknown', 'receipt_unknown'):
+            for route in ('continue', 'goal_resume'):
+                with self.subTest(phase=phase, route=route), tempfile.TemporaryDirectory() as tmp:
+                    self.check_pending_move(Path(tmp), phase, route)
+
+    def check_pending_move(self, state, phase, route):
+        with patch.object(sys, 'path', [str(HERDR/'observer'), *sys.path]):
+            import ccc_herdr_observer as observer
+        server = {'pid': 20}
+        pane = dict(self.pane, agent='codex', tab_id='w1:t2')
+        proc = self.moved(pane)
+        bound = transport.generation(self.endpoint, self.pane, self.current, server)
+        cls = codex.build_guard_class(observer.Observer)
+        guard = object.__new__(cls)
+        guard.config = {'endpoints': [self.endpoint]}
+        guard.guard_config = {'armed': True}
+        guard.sources = 1
+        guard.server = lambda *args: server
+        guard.cmux_membership = lambda *args: {}
+        guard.cli = lambda _, args: ({'snapshot': dict(version='0.9.5', protocol=22, panes=[pane])}
+                                       if args[0] == 'api' else {'text': ''})
+        cache_key = (self.endpoint['socket'], pane['pane_id'])
+        guard.codex_sources = {cache_key: {'turn': {'session_id': 'stale'}}}
+        key = observer.target_key(*cache_key)
+        path = state/'herdr-codex-input-ledger.json'
+        attempt = dict(phase=phase, binding=bound, key=key, input_operations=1, attempted_at=1,
+                       route=route, source={'turn': dict(pid=501, birth=[100, 4], session_id='before'), 'goal': {}})
+        path.write_text(json.dumps({'attempts': {'original': attempt}}))
+        recovery = SimpleNamespace(ACTIVE={}, same_session=None)
+        with (patch.dict(sys.modules, {'ccc_encrypted_recovery': recovery}),
+              patch.object(guard, 'foreground', return_value=proc) as foreground,
+              patch.object(codex, '_read_selected', return_value=({'kind': 'unknown'}, {'status': 'unknown'})),
+              patch.object(codex, 'statusline_maintenance'), patch.object(codex, 'compact_store', return_value={}),
+              patch.object(codex, 'receipt', wraps=codex.receipt) as receive,
+              patch.object(transport, 'submit_with_fallback') as send):
+            if route == 'continue':
+                receive.return_value = None
+            snapshot = observer.Observer.capture(guard, state)
+            row, = snapshot['agents']
+            self.assertTrue(row['process_bound'])
+            self.assertFalse(row['native_reader_available'])
+            self.assertFalse(row['continuation_eligible'])
+            self.assertEqual(foreground.call_count, 2)
+            self.assertNotIn(cache_key, guard.codex_sources)
+            codex.step(guard, snapshot, state)
+            receive.assert_called_once()
+            if route == 'goal_resume':
+                self.assertIsNone(receive.call_args.kwargs['current_proof'])
+            self.assertTrue(row['attention_required'])
+            self.assertEqual(row['submit_phase'], 'pending')
+            self.assertEqual(json.loads(path.read_bytes())['attempts']['original']['phase'], phase)
+            guard.codex_sources[cache_key] = {'turn': {'session_id': 'before'}, 'goal': {}}
+            receive.return_value = {'sha256': 'verified'}
+            codex.step(guard, snapshot, state)
+            saved, = json.loads(path.read_bytes())['attempts'].values()
+            self.assertEqual(saved['phase'], 'native_goal_resumed' if route == 'goal_resume' else 'native_received')
+            self.assertNotIn('attention_required', saved)
+            self.assertEqual(saved['input_operations'], 1)
+            send.assert_not_called()
+
     def test_discovery_keeps_identity_and_refusals_local_to_pane(self):
         guards = transport.build_guard_class(object)
         instance = object.__new__(guards)

@@ -10871,6 +10871,14 @@ def cli(argv: Sequence[str] | None = None) -> int:
         new_target = _explicit_target_from_record(record, args.name)
 
         def add_target(latest: dict[str, Any]) -> dict[str, Any]:
+            if allow_non_codex:
+                # Confirmation waives process detection only. Resolve the original
+                # UUID again under the config lock, even if its ref was reused.
+                matches = [row for row in main_surface_records(client.tree())
+                           if row["surface_id"] == record["surface_id"]]
+                placement = ("window_id", "workspace_id", "pane_id", "type")
+                if len(matches) != 1 or any(matches[0][key] != record[key] for key in placement):
+                    raise RuntimeError("surface placement changed before registration")
             if any(item.get("surface_id") == record["surface_id"] for item in latest["targets"]):
                 raise RuntimeError(f"surface already registered: {record['surface_id']}")
             latest["targets"].append(new_target)

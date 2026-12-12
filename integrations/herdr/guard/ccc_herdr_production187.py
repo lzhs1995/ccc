@@ -333,6 +333,27 @@ def load_dependencies(root, config, manifest):
     return paired, runtime, payload, members, original, transport, codex, origins
 
 
+class _CycleTimer:
+    """One monotonic sample per boundary. Only fixed stage names and durations leave the timer."""
+
+    def __init__(self):
+        self.start = self.boundary = time.monotonic()
+        self.stage = 'preflight'
+        self.seconds = {}
+
+    def enter(self, stage):
+        now = time.monotonic()
+        self.seconds[self.stage] = round(max(0.0, now - self.boundary), 6)
+        self.stage, self.boundary = stage, now
+
+    def finish(self, failed_stage):
+        self.enter(None)
+        elapsed = max(0.0, self.boundary - self.start)
+        return elapsed, {'stage_seconds': self.seconds,
+                         'slowest_stage': max(self.seconds, key=self.seconds.get),
+                         'failed_stage': failed_stage}
+
+
 def serve(root, config_path, manifest_pin, activation_path, activation_pin, once=False):
     manifest, config = verify_release(root, config_path, manifest_pin)
     paired, runtime, payload, members, original, transport, codex, origins = load_dependencies(root, config, manifest)
@@ -379,31 +400,47 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
         from ccc_recovery_progress_runtime import ProgressMonitor
         progress_monitor = ProgressMonitor(state, scope.birth)
         attribution_window = collections.deque(maxlen=5)
+        timing_window = collections.deque(maxlen=attribution_window.maxlen)
         while True:
-            cycle_started = time.monotonic()
+            timer = _CycleTimer()
+            failed_stage = None
             try:
                 owner.recheck()
                 verify_release(root, config_path, manifest_pin)
                 paired.verify_pair(config['observer'])
                 paired.loaded_origins(members)
+                timer.enter('capture')
                 snapshot = guard.capture(state)
+                timer.enter('owner_before_claude')
                 owner.recheck()
+                timer.enter('claude')
                 claude_attempts = transport.step(guard, snapshot, state)
+                timer.enter('owner_before_codex')
                 owner.recheck()
+                timer.enter('codex')
                 codex.step(guard, snapshot, state)
+                timer.enter('owner_before_exit_context')
                 owner.recheck()
+                timer.enter('exit_context')
                 snapshot['original_exit_context_capture'] = exit_context_monitor.tick(
                     guard, codex, snapshot, state, owner_recheck=owner.recheck)
+                timer.enter('owner_before_hosted_exit')
                 owner.recheck()
+                timer.enter('hosted_exit')
                 snapshot['original_hosted_exit_recovery'] = hosted_service.tick(snapshot)
+                timer.enter('owner_before_progress')
                 owner.recheck()
+                timer.enter('progress')
                 snapshot['codex_recovery_progress'] = progress_monitor.tick(
                     snapshot, claude_attempts=claude_attempts)
+                timer.enter('origins')
                 origins = paired.loaded_origins(members)
             except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
                 # Failure never invokes another send, clears UNKNOWN or rewrites
                 # any pending ledger. Only this guard's status is published.
+                failed_stage = timer.stage
                 snapshot = {'agents': [], 'mode': 'held', 'observation_error': str(error)[:240]}
+            timer.enter('status')
             snapshot.update(schema='ccc-herdr-observation-v174', runtime_schema='ccc-herdr-production-runtime-v187', role=ROLE,
                 pid=os.getpid(), at_epoch=time.time(), observed_at_epoch=time.time(), guard_manifest_sha256=manifest_pin,
                 guard_source_sha256=pinned(root / 'ccc_herdr_production187.py', sha),
@@ -415,13 +452,15 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
                 client_restart_by_guard=False, standalone_scheduler=False)
             # Work counts toward the five-second cadence. A slow observation
             # never triggers catch-up inputs or skips fresh admission checks.
-            elapsed = max(0.0, time.monotonic() - cycle_started)
+            elapsed, timing = timer.finish(failed_stage)
+            timing_window.append(timing)
             next_poll = max(0.25, 5.0 - elapsed)
             attribution = summarize_failed_turn_attribution(snapshot, attribution_window, elapsed)
             snapshot['failed_turn_attribution'] = attribution
             snapshot['cycle_metrics'] = {'elapsed_seconds': elapsed,
                 'target_interval_seconds': 5.0, 'next_poll_in_seconds': next_poll,
                 'observation_held': snapshot.get('mode') == 'held',
+                'recent_five_stage_timings': list(timing_window),
                 'recent_five_elapsed_seconds': attribution['recent_five_elapsed_seconds']}
             # Check again before publishing even status through the owned path.
             owner.recheck()

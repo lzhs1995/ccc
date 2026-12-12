@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import copy
 
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import ccc_herdr_lifecycle as life
 
@@ -532,7 +534,25 @@ def native_admission(endpoint, process, turn, goal, *, compact_continue=False, c
     return allowed, reason, kind
 
 
+def _verify_moved_thread(process, turn):
+    move = process.get('codex_tab_move')
+    if not move:
+        return
+    sid = turn.get('session_id')
+    if (not isinstance(sid, str) or str(uuid.UUID(sid)) != sid or not selected_current_thread(turn)
+            or turn.get('pid') != process['pid'] or turn.get('birth') != process['birth']
+            or move.get('reported_sid') not in (None, sid)
+            or process.get('native_resume_id') not in (None, sid)):
+        raise ValueError('Moved pane has no matching selected native thread')
+
+
 def read_current(guard, endpoint, pane, process, state, *, allow_fast=False):
+    result = _read_selected(guard, endpoint, pane, process, state, allow_fast=allow_fast)
+    _verify_moved_thread(process, result[0])
+    return result
+
+
+def _read_selected(guard, endpoint, pane, process, state, *, allow_fast=False):
     """Keep native selection first; label the original official-UI fallback."""
     import ccc_client_thread_observation as foreground
     from ccc_request_observation_policy import request_observation_directory_matches
@@ -1410,7 +1430,8 @@ FAILED_TURN_ADMISSION_IDENTITY = frozenset({'native_blocked_goal_selection_unver
     'native_goal_unknown'})
 FAILED_TURN_BACKING_OFF = frozenset({'original_retry_interval', 'stalled_goal_retry_backoff',
     'client_working_or_reconnecting',
-    'provider_retry_server_floor', 'provider_retry_shared_slot', 'provider_retry_local_cooldown'})
+    'provider_retry_server_floor', 'provider_retry_shared_slot', 'provider_retry_local_cooldown',
+    'provider_retry_http_receipt_pending'})
 FAILED_TURN_DRAFT_BLOCKED = frozenset({'user_draft_preserved', 'dialog_or_queued_input',
     'composer_not_verified_empty', 'composer_footer_unrecognized',
     'sgr_input_fragment_preserved', 'user_interrupted'})
@@ -1531,9 +1552,20 @@ def build_guard_class(base):
                 Path(config['ccc_config']).parent / 'codex-provider-retry.sqlite3')
 
         def codex_turn(self, endpoint, pane, process, state):
-            turn, goal = read_current(self, endpoint, pane, process, state, allow_fast=True)
             key = (endpoint['socket'], pane['pane_id'])
-            self.codex_sources[key] = {'turn': turn, 'goal': goal}
+            self.codex_sources.pop(key, None)
+            try:
+                turn, goal = read_current(self, endpoint, pane, process, state, allow_fast=True)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error,
+                    subprocess.SubprocessError):
+                if not process.get('codex_tab_move'):
+                    raise
+                # Keep the independent second foreground check and old receipt
+                # reconciliation. No cached selection or new send is permitted.
+                turn = {'kind': 'unknown', 'reason': 'Moved pane current thread unverified'}
+                goal = {'status': 'unknown'}
+            else:
+                self.codex_sources[key] = {'turn': turn, 'goal': goal}
             if turn.get('kind') == 'unknown':
                 return {'native_turn_kind': 'unknown', 'native_reader_available': False,
                         'native_reader_reason': turn.get('reason') or 'Current native thread/reader is unbound; startup session is only a locator',
@@ -1543,6 +1575,8 @@ def build_guard_class(base):
             _, _, error = native_admission(endpoint, process, turn, goal, request_attempts=request_attempts(state))
             verified_selection = selected_current_thread(turn)
             return {'native_turn_kind': turn['kind'], 'native_reader_available': True,
+                    'inner_tab_id': pane.get('tab_id'), 'inner_workspace_id': pane.get('workspace_id'),
+                    'codex_tab_move': process.get('codex_tab_move'),
                     'native_session_id': turn['session_id'], 'native_turn_id': turn.get('turn_id'),
                     'native_at': turn.get('at'), 'native_signature': turn.get('signature'),
                     'native_error_type': error,
@@ -1672,13 +1706,13 @@ def verify_original(guard, endpoint, pane, process, server, proof, state, *, com
     if not enabled or not allowed or not empty:
         raise ValueError(reason_policy or reason or reason_screen)
     transport.verify_membership(guard, endpoint, server)
-    if matches[0].get('agent') is None:
-        latest = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
-        again = [item for item in latest['panes'] if item.get('pane_id') == pane['pane_id']]
-        if (len(again) != 1 or not transport._unlabelled_codex_pane(again[0])
-                or any(again[0].get(k) != pane.get(k) for k in ('terminal_id', 'workspace_id', 'tab_id'))):
-            raise ValueError('Original unlabelled pane changed during final input checks')
-    after = guard.foreground(endpoint, matches[0], server)
+    latest = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']
+    again = [item for item in latest['panes'] if item.get('pane_id') == pane['pane_id']
+             or item.get('terminal_id') == pane['terminal_id']]
+    if (len(again) != 1 or any(again[0].get(k) != matches[0].get(k) for k in
+            ('pane_id', 'terminal_id', 'workspace_id', 'tab_id', 'agent', 'agent_session'))):
+        raise ValueError('Original Codex pane changed during final input checks')
+    after = guard.foreground(endpoint, again[0], server)
     if any(after.get(k) != process.get(k) for k in fields):
         raise ValueError('Original foreground changed during final input checks')
     later, later_goal = read_current(guard, endpoint, matches[0], after, state)
@@ -1925,7 +1959,237 @@ def compact_store(state, row):
     return PanelRecoveryStore(state / 'codex-panels' / life.digest(row['key'].encode()) / 'encrypted.sqlite3')
 
 
-def provider_evidence(guard, endpoint, turn, error_type):
+def _response_floor(body, sid, tid, received):
+    """Extract only wire deadlines from the native Responses HTTP debug event."""
+    spans, sep, event = body.rpartition(': Request completed ')
+    if (not sep or '\n' in body or '\r' in body
+            or not spans.startswith('session_loop{thread_id=' + sid + '}:')
+            or ':run_turn{conversation.id=' + sid + ' turn.id=' + tid + '}:' not in spans
+            or not spans.endswith(':endpoint_session.stream_encoded_json_with{http.method=POST api.path="/responses"}')):
+        return None
+    for key, value in re.findall(r'(?:[ {])(thread_id|thread\.id|conversation\.id|turn_id|turn\.id)=("[^"]*"|[^ }]+)', spans):
+        expected = tid if key in ('turn.id', 'turn_id') else sid
+        if value not in (expected, '"' + expected + '"'):
+            return None
+    match = re.fullmatch(r'method=POST url=(\S+) status=429 Too Many Requests headers=(\{.*\}) version=HTTP/(?:1\.[01]|[23](?:\.0)?)', event)
+    if not match:
+        return None
+    try:
+        url = urlsplit(match[1])
+        if (url.scheme not in {'https', 'http'} or not url.hostname or url.fragment
+                or url.username is not None or url.password is not None
+                or not url.path.endswith('/responses')):
+            return None
+        headers = json.loads(match[2], object_pairs_hook=list)
+        floor = 0.0
+        for name, value in headers:
+            if not isinstance(value, str):
+                return None
+            if name.lower() != 'retry-after':
+                continue
+            value = value.strip(' \t')
+            if re.fullmatch(r'[0-9]+', value):
+                try:
+                    deadline = received + int(value)
+                except (OverflowError, ValueError):
+                    continue
+            elif re.fullmatch(r'[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT', value):
+                try:
+                    deadline = parsedate_to_datetime(value).timestamp()
+                except (OverflowError, ValueError, TypeError):
+                    continue
+            else:
+                continue
+            if math.isfinite(deadline):
+                floor = max(floor, deadline)
+        return floor
+    except (OverflowError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _structured_429(turn):
+    error = turn.get('error') or {}
+    info = error.get('codex_error_info') if isinstance(error, dict) else None
+    status = info.get('response_too_many_failed_attempts') if isinstance(info, dict) else None
+    code = status.get('http_status_code') if isinstance(status, dict) else None
+    return turn.get('kind') == 'task_complete' and type(code) is int and code == 429
+
+
+def _http_retry_probe(guard, process, turn, row):
+    """Keep a known writer bound across rollovers, without storing log bodies."""
+    key = (turn.get('session_id'), turn.get('turn_id'), turn.get('pid'),
+           repr(turn.get('birth')), turn.get('at'))
+    if not hasattr(guard, 'codex_http_pending'):
+        guard.codex_http_pending = {}
+    pending = guard.codex_http_pending
+    detail = {}
+    if row is not None:
+        row['provider_http_receipt'] = detail
+    floor = _native_429_floor(process, turn, detail=detail, known=key in pending)
+    if detail.get('writer_known') and not detail.get('complete'):
+        if key not in pending and len(pending) >= 8192:
+            # Never evict a pending turn to permit a new admission.
+            detail.update(reason='pending_capacity', attention_required=True)
+            return None
+        pending[key] = True
+    elif detail.get('complete'):
+        pending.pop(key, None)
+    return floor
+
+
+def _native_429_floor(process, turn, *, detail=None, known=False):
+    """Publish only bounded diagnostics. A missing writer cannot release a known wait."""
+    if detail is None:
+        detail = {}
+    detail.update(reason='identity_unavailable', writer_known=known, complete=False,
+                  attention_required=known)
+    def unavailable(reason):
+        detail.update(reason=reason, attention_required=detail['writer_known'])
+        return None if detail['writer_known'] else 0.0
+    if (not process or turn.get('kind') != 'task_complete' or not process.get('pid')
+            or process.get('pid') != turn.get('pid') or not process.get('birth')
+            or process['birth'] != turn.get('birth')):
+        return unavailable('identity_unavailable')
+    try:
+        sid, tid, at = turn['session_id'], turn['turn_id'], turn['at']
+        if (str(uuid.UUID(sid)) != sid or str(uuid.UUID(tid)) != tid
+                or type(at) not in (int, float) or not math.isfinite(at) or at <= 0):
+            return unavailable('identity_unavailable')
+        home = Path(process['environment'].get('CODEX_HOME', str(Path.home() / '.codex')))
+        rollout = Path(turn['transcript_path'])
+        home_info = home.lstat()
+        if (not home.is_absolute() or home.resolve(strict=True) != home
+                or home_info.st_uid != os.getuid() or home_info.st_mode & 0o022
+                or rollout.resolve(strict=True) != rollout or not rollout.is_relative_to(home / 'sessions')
+                or not rollout.name.endswith('-' + sid + '.jsonl') or not rollout.is_file()):
+            return unavailable('identity_unavailable')
+        db = home / 'logs_2.sqlite'
+        def file_id(path):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o022):
+                raise ValueError('untrusted native log')
+            return info.st_dev, info.st_ino
+        try:
+            identity = file_id(db)
+        except FileNotFoundError:
+            return unavailable('log_missing')
+        error = turn.get('error') or {}
+        native_429 = _structured_429(turn)
+        age = max(0, int(time.time() - at))
+        detail.update(age_seconds=age)
+        for suffix in ('-journal', '-wal', '-shm'):
+            sidecar = home / (db.name + suffix)
+            try:
+                file_id(sidecar)
+            except FileNotFoundError:
+                pass
+        # SQLite can create sidecars even for a read-only WAL connection.
+        # Read committed WAL data only with both native sidecars present. A
+        # clean checkpoint can be read immutably while its stat pin is stable.
+        uri = db.as_uri() + '?mode=ro'
+        closed_pin = None
+        with db.open('rb') as source:
+            if source.read(20)[18:20] == b'\x02\x02':
+                wal, shm = (home / (db.name + suffix) for suffix in ('-wal', '-shm'))
+                if not wal.exists() and not shm.exists():
+                    closed_pin = _stat_pin(db)
+                    uri += '&immutable=1'
+                else:
+                    file_id(wal)
+                    file_id(shm)
+        with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as con:
+            con.execute('PRAGMA query_only=ON')
+            con.execute('PRAGMA trusted_schema=OFF')
+            stop = time.monotonic() + .05
+            steps = 0
+            def scan_limit():
+                nonlocal steps
+                steps += 500
+                return steps >= 80000 or time.monotonic() >= stop
+            con.set_progress_handler(scan_limit, 500)
+            con.execute('BEGIN')
+            # A single read transaction sees one published log batch. The
+            # native Turn error comes after that turn's final HTTP response.
+            end_sec, end_ns = divmod(round(at * 1000) * 1000000 + 999999, 10**9)
+            rows = con.execute("""
+                SELECT ts, ts_nanos, target, substr(CAST(feedback_log_body AS BLOB), 1, 16385)
+                FROM logs INDEXED BY idx_logs_thread_id_ts
+                WHERE thread_id=? AND ts >= ? AND (ts, ts_nanos) <= (?, ?)
+                    AND ((level='DEBUG' AND target='codex_http_client::client'
+                          AND module_path=target AND file='http-client/src/client.rs')
+                      OR (level='INFO' AND target='codex_core::session::turn'
+                          AND module_path=target AND file='core/src/session/turn.rs'))
+                ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 257
+                """, (sid, int(at) - 120, end_sec, end_ns))
+            floor = 0.0
+            terminal = False
+            seen_http = False
+            truncated = False
+            for n, (sec, nanos, target_name, body) in enumerate(rows):
+                if time.monotonic() >= stop:
+                    return unavailable('scan_budget')
+                if n == 256:
+                    truncated = True
+                    break
+                if (type(sec) != int or type(nanos) != int or not 0 <= nanos < 10**9
+                        or not isinstance(body, bytes) or len(body) > 16384):
+                    continue
+                received = sec + nanos / 10**9
+                if at - 120 <= received <= at + .001:
+                    try:
+                        text = body.decode('utf-8')
+                    except UnicodeDecodeError:
+                        continue
+                    if target_name == 'codex_core::session::turn':
+                        terminal |= (text.startswith('session_loop{thread_id=' + sid + '}:')
+                            and text.endswith(':run_turn{conversation.id=' + sid + ' turn.id=' + tid
+                                              + '}: Turn error: ' + str(error.get('message', ''))))
+                        continue
+                    deadline = _response_floor(text, sid, tid, received)
+                    if deadline is not None:
+                        seen_http = True
+                        if native_429:
+                            detail['writer_known'] = True
+                        floor = max(floor, deadline)
+            wait = False
+            reason = 'deadline_found' if floor else ('no_header' if seen_http else 'no_matching_http')
+            if native_429 and not (terminal and not truncated):
+                # Some older clients never emit HTTP DEBUG events. A genuine
+                # HTTP source elsewhere in this same home establishes logging
+                # capability only; it cannot contribute another turn's floor.
+                recent_http = known or seen_http or con.execute("""
+                    SELECT 1 FROM (SELECT level,target,module_path,file FROM logs
+                        ORDER BY id DESC LIMIT 2048)
+                    WHERE level='DEBUG' AND target='codex_http_client::client'
+                      AND module_path=target AND file='http-client/src/client.rs' LIMIT 1
+                    """).fetchone()
+                # Allow an empty/new native log time for its first batch.
+                # Only clients with no evidence of HTTP logging use the
+                # bounded legacy fallback. Never expire a proven capability.
+                detail['writer_known'] = bool(recent_http)
+                if recent_http:
+                    reason = 'scan_truncated' if truncated else 'turn_terminal_pending'
+                    wait = floor <= time.time()
+                elif time.time() < at + 30:
+                    reason = 'logging_probe_pending'
+                    wait = True
+                else:
+                    reason = 'no_http_logging_observed'
+        if closed_pin is not None and (_stat_pin(db) != closed_pin or wal.exists() or shm.exists()):
+            return unavailable('log_changed')
+        if file_id(db) != identity:
+            return unavailable('log_changed')
+        detail.update(reason=reason, complete=terminal and not truncated,
+                      attention_required=bool(wait and detail['writer_known'] and age >= 120))
+        return None if wait else floor
+    except sqlite3.Error as exc:
+        return unavailable('scan_budget' if getattr(exc, 'sqlite_errorcode', None) == 9 else 'sqlite_unavailable')
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError, RuntimeError):
+        return unavailable('log_unavailable')
+
+
+def provider_evidence(guard, endpoint, turn, error_type, *, process=None, row=None):
     """Share the original per-session/provider budget with main CCC."""
     from ccc_provider_retry import RETRYABLE
     if error_type not in RETRYABLE:
@@ -1933,11 +2197,32 @@ def provider_evidence(guard, endpoint, turn, error_type):
     provider_probe = {k: v for k, v in turn.items() if k != 'standalone_primary'}
     provider = turn.get('model_provider') or guard.goal.provider_for_turn(target(endpoint), provider_probe)
     message = str((turn.get('error') or {}).get('message') or '')
+    floor = _http_retry_probe(guard, process, turn, row) if error_type == 'rate_limit' else 0.0
+    if floor is None:
+        raise ValueError('provider_retry_http_receipt_pending')
     evidence = guard.codex_provider_retry.observe(turn.get('session_id'), provider,
-        turn.get('turn_id'), error_type, message, turn.get('at'))
+        turn.get('turn_id'), error_type, message, turn.get('at'), server_floor=floor,
+        herdr_429=error_type == 'rate_limit' and _structured_429(turn))
     if not evidence:
         raise ValueError('provider_retry_evidence_missing_or_superseded')
     return evidence
+
+
+def _rate_limit_ready(guard, endpoint, turn, process, row, old):
+    """Preview without creating input intents. before_write must still reserve."""
+    try:
+        evidence = provider_evidence(guard, endpoint, turn, 'rate_limit', process=process, row=row)
+        decision = guard.codex_provider_retry.evaluate(evidence, (old or {}).get('intent_id'))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        reason = str(exc) if str(exc) in {'provider_retry_http_receipt_pending',
+                  'provider_retry_evidence_missing_or_superseded'} else 'provider_retry_ledger_unavailable'
+        row.update(continuation_eligible=False, recovery_reason=reason)
+        return False
+    if not decision.allowed:
+        row.update(continuation_eligible=False, recovery_reason=decision.reason_code,
+                   retry_at=decision.retry_at)
+        return False
+    return True
 
 
 def persist_ledger(path, ledger, row):
@@ -2169,7 +2454,9 @@ def step(guard, snapshot, state):
         try:
             panes = guard.cli(endpoint['session'], ['api', 'snapshot'])['snapshot']['panes']
             matches = [p for p in panes if p['pane_id'] == row['pane_id']]
-            if len(matches) != 1 or matches[0]['terminal_id'] != row['terminal_id']:
+            if (len(matches) != 1 or matches[0]['terminal_id'] != row['terminal_id']
+                    or any(row.get('inner_' + k) is not None and matches[0].get(k) != row['inner_' + k]
+                           for k in ('tab_id', 'workspace_id'))):
                 raise ValueError('Original inner terminal changed')
             pane = matches[0]
             native = guard.foreground(endpoint, pane, row['server'])
@@ -2177,6 +2464,9 @@ def step(guard, snapshot, state):
                 raise ValueError('Original inner foreground generation changed')
             config = verify_original(guard, endpoint, pane, native, row['server'], proof, state,
                                      compact_continue=compact_continue, completed_repair=repair if compact_continue else None)
+            if (not compact_continue and row.get('native_error_type') == 'rate_limit'
+                    and not _rate_limit_ready(guard, endpoint, turn, native, row, old)):
+                continue
             interval = max(1.0, float(config.get('send_interval_sec', 1)))
             now_ts = time.time()
             if (route == 'goal_resume' and turn.get('error') is None
@@ -2254,7 +2544,7 @@ def step(guard, snapshot, state):
                                               input_operations=followup_base_operations + 1)
                     evidence_turn = repair['identity'] if compact_continue else turn
                     error_kind = 'invalid_encrypted_content' if compact_continue else row.get('native_error_type')
-                    evidence = provider_evidence(guard, endpoint, evidence_turn, error_kind)
+                    evidence = provider_evidence(guard, endpoint, evidence_turn, error_kind, process=native, row=row)
                     # Persist uncertainty BEFORE reserving the separate provider
                     # budget. If every later JSON write fails, this exact owned
                     # turn still has a durable no-replay marker with zero payloads.
@@ -2330,6 +2620,8 @@ def step(guard, snapshot, state):
                        attempts.get(key, {}).get('repair_finalization_unknown')
                        or attempts.get(key, {}).get('attention_required')),
                        recovery_reason=str(error)[:160])
+    snapshot['codex_http_attention_required'] = sum(
+        bool((r.get('provider_http_receipt') or {}).get('attention_required')) for r in snapshot['agents'])
     snapshot['codex_input_operations'] = sum(a.get('input_operations', 0) for a in attempts.values())
     snapshot['codex_native_receipts'] = sum(a['phase'] == 'native_received' for a in attempts.values())
     snapshot['codex_native_goal_receipts'] = sum(a['phase'] == 'native_goal_resumed' for a in attempts.values())
@@ -2486,6 +2778,8 @@ def statusline_binding_read(guard, endpoint, spec, *, require_empty=True):
         raise ValueError('statusline diagnostic target is not one original Codex pane')
     pane = matches[0]
     process = guard.foreground(endpoint, pane, server)
+    if process.get('codex_tab_move'):
+        raise ValueError('Original statusline diagnostic requires unchanged tab')
     binding = transport.generation(endpoint, pane, process, server)
     if binding != spec['binding']:
         raise ValueError('statusline diagnostic original binding changed')

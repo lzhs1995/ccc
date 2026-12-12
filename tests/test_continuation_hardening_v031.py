@@ -1346,6 +1346,249 @@ class ContinuationHardeningV031Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not bound to this native terminal"):
             life.terminal_record(_jsonl_records([error, notice, dict(reminder, parentUuid=error_uuid)]), failure)
 
+    def test_met_goal_requires_bound_stop_and_never_reopens_the_turn(self):
+        sid, aid, gid, end = [str(uuid.uuid4()) for _ in range(4)]
+        t = time.time() - 20
+        reply = "✅ [任务完成] 验证完成"
+        event = {"session_id": sid, "event_name": "Stop", "created_at": t + 1,
+                 "message_hash": dispatch.digest(reply), "completed": protocol.completion_reported(reply)}
+        base = {"sessionId": sid, "session_id": sid, "isSidechain": False}
+        msg = dict(base, type="assistant", uuid=aid, timestamp=_iso(t),
+                   message={"role": "assistant", "content": reply})
+        status = dict(type="goal_status", met=True, condition="Verify", reason="Passed",
+                      iterations=1, tokens=100, durationMs=125)
+        goal = dict(base, type="attachment", attachment=status, uuid=gid, parentUuid=aid,
+                    timestamp=_iso(t + 2))
+        stop = dict(base, type="system", subtype="stop_hook_summary", hookErrors=[],
+                    preventedContinuation=False, uuid=end, parentUuid=gid, timestamp=_iso(t + 3))
+
+        def terminal(*items, source=event):
+            return life.terminal_record(_jsonl_records(items), source)
+
+        source, _, _, suffix = terminal(msg, goal, stop)
+        self.assertEqual(source, msg)
+        self.assertEqual([r[0] for r in suffix], [goal, stop])
+        for bad in (dict(status, met=False), dict(status, met=1), dict(status, sentinel=True),
+                    dict(status, iterations=False), dict(status, reason="")):
+            with self.subTest(attachment=bad), self.assertRaises(ValueError):
+                terminal(msg, dict(goal, attachment=bad), stop)
+        for bad in (dict(goal, session_id=str(uuid.uuid4())), dict(goal, isSidechain=True),
+                    dict(goal, parentUuid=end), dict(goal, uuid=aid)):
+            with self.subTest(identity=bad), self.assertRaises(ValueError):
+                terminal(msg, bad, stop)
+        with self.assertRaises(ValueError):
+            terminal(msg, goal, stop, source=dict(event, event_name="StopFailure"))
+        with self.assertRaises(ValueError):
+            terminal(msg, goal, dict(stop, preventedContinuation=True))
+        with self.assertRaises(ValueError):
+            terminal(msg, goal, stop, source=dict(event, message_hash=dispatch.digest("different")))
+        with self.assertRaises(ValueError):
+            terminal(dict(msg, message={"role": "assistant", "content": "Working"}), goal, stop,
+                     source=dict(event, message_hash=dispatch.digest("Working")))
+        more = dict(goal, parentUuid=gid, uuid=str(uuid.uuid4()))
+        with self.assertRaises(ValueError):
+            terminal(msg, goal, more, dict(stop, parentUuid=more["uuid"]))
+
+    def test_goal_pause_notice_requires_api_wording_and_unique_identity(self):
+        sid, aid, nid = (str(uuid.uuid4()) for _ in range(3))
+        now = time.time()
+        event = {"event_name": "StopFailure", "session_id": sid}
+        source = {"type": "assistant", "sessionId": sid, "uuid": aid, "timestamp": _iso(now - 5),
+                  "isSidechain": False, "isApiErrorMessage": True, "error": "rate_limit",
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "API Error: 429"}]}}
+        notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False,
+                  "isSidechain": False, "sessionId": sid, "uuid": nid, "parentUuid": aid,
+                  "content": "Goal paused · the request was rate limited · send a message to retry",
+                  "timestamp": _iso(now - 4)}
+        def terminal(*records):
+            return life.terminal_record(_jsonl_records(records), event)[0]
+        self.assertEqual(terminal(source, notice)["uuid"], aid)
+        for text in ("Goal paused · paused manually by user", notice["content"] + " later",
+                     "Goal paused after 3 automatic retries · unknown", "Goal paused · API error (example)"):
+            with self.subTest(text=text):
+                self.assertEqual(terminal(source, dict(notice, content=text))["uuid"], nid)
+        for changed in (dict(notice, session_id=str(uuid.uuid4())), dict(notice, uuid=aid),
+                        dict(notice, uuid="invalid")):
+            with self.subTest(uuid=changed["uuid"]), self.assertRaisesRegex(ValueError, "not bound"):
+                terminal(source, changed)
+        with self.assertRaisesRegex(ValueError, "API error"):
+            terminal(dict(source, isApiErrorMessage=False), notice)
+        reminder = {"type": "user", "isMeta": True, "isSidechain": False, "sessionId": sid,
+                    "uuid": aid, "parentUuid": nid, "timestamp": _iso(now - 90),
+                    "message": {"role": "user", "content": life._GOAL_CONDITION_PREFIX + "test"}}
+        with self.assertRaisesRegex(ValueError, "not bound"):
+            terminal(source, notice, reminder)
+
+    def test_v037_goal_paused_after_retries_and_pooled_403_backoff(self):
+        sid = str(uuid.uuid4())
+        now = time.time()
+
+        # 1. 2.1.303 pauses /goal after its own retries: one warning notice, then turn_duration.
+        error_uuid, notice_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        error = {"type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": error_uuid,
+                 "parentUuid": None, "timestamp": _iso(now - 10), "isApiErrorMessage": True, "error": "server_error",
+                 "message": {"role": "assistant", "content": [{"type": "text", "text": "API Error: 502"}]}}
+        notice = {"type": "system", "subtype": "informational", "level": "warning", "isMeta": False,
+                  "isSidechain": False, "sessionId": sid, "uuid": notice_uuid, "parentUuid": error_uuid,
+                  "timestamp": _iso(now - 10),
+                  "content": "Goal paused after 3 automatic retries · the API was unavailable or the connection"
+                             " dropped · send a message to continue"}
+        duration = {"type": "system", "subtype": "turn_duration", "isMeta": False, "isSidechain": False,
+                    "sessionId": sid, "uuid": str(uuid.uuid4()), "parentUuid": notice_uuid,
+                    "timestamp": _iso(now - 9), "durationMs": 1000}
+        failure = {"event_name": "StopFailure", "session_id": sid}
+        message, _, _, trailing = life.terminal_record(_jsonl_records([error, notice, duration]), failure)
+        self.assertEqual(message["uuid"], error_uuid)
+        self.assertEqual([r["uuid"] for r, _, _ in trailing], [notice_uuid, duration["uuid"]])
+        message, _, _, _ = life.terminal_record(_jsonl_records([error, notice]), failure)
+        self.assertEqual(message["uuid"], error_uuid)
+        # Only on StopFailure, only Claude's own wording, only chained to the error.
+        message, _, _, _ = life.terminal_record(_jsonl_records([error, notice, duration]), dict(failure, event_name="Stop"))
+        self.assertEqual(message["uuid"], notice_uuid)
+        for changed in (dict(notice, content="Goal paused after many retries · go"), dict(notice, level="error"),
+                        dict(notice, isMeta=True), dict(notice, content="Goal paused after 3 automatic retries"
+                                                                         " · " + "x" * 600)):
+            message, _, _, _ = life.terminal_record(_jsonl_records([error, changed, duration]), failure)
+            self.assertEqual(message["uuid"], notice_uuid)
+        with self.assertRaisesRegex(ValueError, "not bound to this native terminal"):
+            life.terminal_record(_jsonl_records([error, dict(notice, parentUuid=None), duration]), failure)
+
+        # 2. Pooled 403: progress since the last continuation restarts the friction ladder.
+        def attempt(at, source_at):
+            return {"phase": "native_received", "attempted_at": at, "error_kind": "claude_billing",
+                    "native_proof": {"event": {"event": {"created_at": source_at}}}}
+        msg = "Please run /login · API Error: 403 Station: No active subscription found for this group"
+        backoff = herdr_guard.claude_retry_backoff_seconds
+        prior = [attempt(now - 700, now - 760), attempt(now - 300, now - 360)]
+        self.assertEqual(backoff(prior, error_kind="claude_billing", error_message=msg), 600.0)
+        self.assertEqual(backoff(prior, error_kind="claude_billing", error_message=msg, failed_at=now), 60.0)
+        # The newest continuation failed again within seconds: one step up.
+        self.assertEqual(backoff(prior, error_kind="claude_billing", error_message=msg, failed_at=now - 290), 180.0)
+        # Both continuations failed without progress: full ladder.
+        stuck = [attempt(now - 330, now - 360), attempt(now - 300, now - 320)]
+        self.assertEqual(backoff(stuck, error_kind="claude_billing", error_message=msg, failed_at=now - 290), 600.0)
+        # History without the original event time keeps the original ladder.
+        unknown = [dict(stuck[0], native_proof=None), stuck[1]]
+        self.assertEqual(backoff(unknown, error_kind="claude_billing", error_message=msg, failed_at=now - 290), 600.0)
+        self.assertEqual(backoff([], error_kind="claude_auth", error_message=msg, failed_at=now), 60.0)
+        self.assertEqual(backoff(prior, error_kind="claude_429", failed_at=now), 30.0)
+
+    def test_v037_absorbed_human_stop_with_display_metadata_between_stop_hooks(self):
+        # stata w1:p6 12-10 02:47Z: 2.1.303 writes the five display metadata
+        # records between the Stop hooks; terminal_record returns them last.
+        sid = str(uuid.uuid4())
+        native_uuid, msg_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        att1, att2, att3 = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        sum_uuid, dur_uuid, away_uuid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        now = time.time() - 60.0
+
+        def hook(uid, parent, at):
+            return {"type": "attachment", "isSidechain": False, "sessionId": sid,
+                    "uuid": uid, "parentUuid": parent, "timestamp": _iso(at),
+                    "attachment": {"type": "hook_success", "hookEvent": "Stop", "exitCode": 0, "toolUseID": "t1"}}
+
+        rows = [
+            {"type": "assistant", "isSidechain": False, "sessionId": sid, "uuid": msg_uuid,
+             "parentUuid": native_uuid, "timestamp": _iso(now), "version": "2.1.303", "cwd": "/tmp/demo",
+             "userType": "external", "entrypoint": "cli",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "本轮完成"}]}},
+            hook(att1, msg_uuid, now + 0.2),
+            {"type": "last-prompt", "sessionId": sid, "leafUuid": msg_uuid},
+            {"type": "ai-title", "sessionId": sid, "aiTitle": "测试会话标题"},
+            {"type": "mode", "sessionId": sid, "mode": "normal"},
+            {"type": "permission-mode", "sessionId": sid, "permissionMode": "bypassPermissions"},
+            {"type": "atis-latch", "sessionId": sid, "atis": ""},
+            hook(att2, att1, now + 0.5),
+            hook(att3, att2, now + 2.1),
+            {"type": "system", "subtype": "stop_hook_summary", "isSidechain": False, "sessionId": sid,
+             "uuid": sum_uuid, "parentUuid": att3, "timestamp": _iso(now + 4.3),
+             "preventedContinuation": False, "hookErrors": [], "stopReason": "",
+             "hookAdditionalContext": [], "toolUseID": "t1"},
+            {"type": "system", "subtype": "turn_duration", "isSidechain": False, "sessionId": sid,
+             "uuid": dur_uuid, "parentUuid": sum_uuid, "timestamp": _iso(now + 4.4)},
+            {"type": "system", "subtype": "away_summary", "isSidechain": False, "isMeta": False,
+             "sessionId": sid, "uuid": away_uuid, "parentUuid": dur_uuid, "timestamp": _iso(now + 20.0),
+             "content": "目标是交付可直接使用的结果", "version": "2.1.303", "cwd": "/tmp/demo",
+             "userType": "external", "entrypoint": "cli", "gitBranch": "main", "slug": "demo-slug"},
+        ]
+        records = _jsonl_records(rows)
+        event = {"event_name": "Stop", "session_id": sid, "created_at": now + 4.0}
+        message, offset, _, trailing = life.terminal_record(records, event)
+        self.assertEqual(message["uuid"], msg_uuid)
+        after = [r for r in records if r[1] > offset]
+        self.assertEqual(len(trailing), len(after))
+        self.assertNotEqual(trailing, after)  # same records, terminal_record order
+
+        proof = {"queue_removed_at": now - 30.0, "offset": -1, "native_uuid": native_uuid,
+                 "arrival_at": now - 30.0, "original_prompt": {"event": {"created_at": now - 30.0}}}
+
+        def trailing_error(given):
+            try:
+                life.absorbed_human_terminal(records, proof, message, offset, event, given)
+            except ValueError as exc:
+                return str(exc)
+            return None
+
+        unclassified = "Absorbed human terminal has unclassified trailing records"
+        self.assertNotEqual(trailing_error(trailing), unclassified)
+        # A record terminal_record did not classify still holds the turn.
+        self.assertEqual(trailing_error(trailing[:-1]), unclassified)
+
+    def test_v037_completed_stop_continued_in_rollover_never_reopens(self):
+        sid, next_sid = str(uuid.uuid4()), str(uuid.uuid4())
+        aid, sum_id, dur_id, away_id, cron_id = [str(uuid.uuid4()) for _ in range(5)]
+        t = time.time() - 30
+        reply = "✅ [任务完成] 验证完成"
+        event = {"session_id": sid, "event_name": "Stop", "created_at": t + 2,
+                 "message_hash": dispatch.digest(reply), "completed": protocol.completion_reported(reply)}
+        base = {"sessionId": sid, "session_id": sid, "isSidechain": False}
+        msg = dict(base, type="assistant", uuid=aid, timestamp=_iso(t),
+                   version="2.1.303", cwd="/tmp/demo", userType="external", entrypoint="cli",
+                   message={"role": "assistant", "content": reply})
+        stop = dict(base, type="system", subtype="stop_hook_summary", hookErrors=[],
+                    preventedContinuation=False, uuid=sum_id, parentUuid=aid, timestamp=_iso(t + 1))
+        dur = dict(base, type="system", subtype="turn_duration", uuid=dur_id, parentUuid=sum_id,
+                   timestamp=_iso(t + 1.1), durationMs=1000)
+        away = dict(base, type="system", subtype="away_summary", isMeta=False, uuid=away_id,
+                    parentUuid=dur_id, timestamp=_iso(t + 5), content="已完成本轮校验",
+                    version="2.1.303", cwd="/tmp/demo", userType="external", entrypoint="cli")
+        cron = dict(base, type="attachment", attachment={"type": "session_cron_carry", "tasks": []},
+                    uuid=cron_id, parentUuid=away_id, timestamp=_iso(t + 10))
+        cost = {"type": "cost-state", "sessionId": sid, "totalCostUSD": 1.25}
+        roll = {"type": "continued-in", "timestamp": _iso(t + 11),
+                "sessionId": sid, "continuedInSessionId": next_sid}
+
+        def terminal(*items, source=event):
+            return life.terminal_record(_jsonl_records(items), source)
+
+        source, _, _, suffix = terminal(msg, stop, dur, away, cron, cost, roll)
+        self.assertEqual(source["uuid"], aid)
+        self.assertEqual([r[0] for r in suffix], [stop, dur, away, cron, cost, roll])
+        # Also works without session_cron_carry / away_summary.
+        source2, _, _, _ = terminal(msg, stop, dur, cost, roll)
+        self.assertEqual(source2["uuid"], aid)
+        # Never accepted on StopFailure (returns continued-in record so mainline check rejects it).
+        self.assertEqual(terminal(msg, stop, dur, away, cron, cost, roll,
+                                  source=dict(event, event_name="StopFailure"))[0]["type"], "continued-in")
+        # Never accepted for an incomplete reply.
+        incomplete = dict(msg, message={"role": "assistant", "content": "Still working"})
+        with self.assertRaisesRegex(ValueError, "independently completed Stop reply"):
+            terminal(incomplete, stop, dur, away, cron, cost, roll,
+                     source=dict(event, message_hash=dispatch.digest("Still working"), completed=False))
+        # Rejects malformed rollover identity / extra keys / backward timestamp / broken cron chain.
+        for bad_roll in (dict(roll, continuedInSessionId=sid),
+                         dict(roll, continuedInSessionId="not-a-uuid"),
+                         dict(roll, sessionId=next_sid),
+                         dict(roll, extra=True)):
+            with self.subTest(roll=bad_roll):
+                self.assertEqual(terminal(msg, stop, dur, away, cron, cost, bad_roll)[0]["type"], "continued-in")
+        with self.assertRaisesRegex(ValueError, "outside this native terminal"):
+            terminal(msg, stop, dur, away, cron, cost, dict(roll, timestamp=_iso(t + 9)))
+        with self.assertRaisesRegex(ValueError, "not bound to this native terminal"):
+            terminal(msg, stop, dur, away, dict(cron, parentUuid=dur_id), cost, roll)
+        # session_cron_carry without continued-in is not drained.
+        self.assertEqual(terminal(msg, stop, dur, away, cron)[0]["type"], "attachment")
+
 
 if __name__ == "__main__":
     unittest.main()

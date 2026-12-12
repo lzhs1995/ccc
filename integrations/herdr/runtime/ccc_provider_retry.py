@@ -379,10 +379,15 @@ class ProviderRetryStore:
             record['latest_stamp'] = next(reversed(record['seen']), None)
             self._save(connection, key, record)
 
-    def observe(self, session, provider, turn, error_type, message, at):
+    def observe(self, session, provider, turn, error_type, message, at, *, server_floor=0.0, herdr_429=False):
         """Observe one original failure; repeated polls never move its deadline."""
         if error_type not in RETRYABLE:
             return None
+        if herdr_429 and error_type != 'rate_limit':
+            raise ProviderRetryEvidenceError('Herdr 429 requires a native rate limit')
+        if (type(server_floor) not in (float, int) or not math.isfinite(server_floor)
+                or server_floor < 0 or server_floor and error_type != 'rate_limit'):
+            raise ProviderRetryEvidenceError('invalid native response floor')
         if (not isinstance(turn, str) or not turn.strip() or type(at) not in (int, float)
                 or not math.isfinite(at) or at <= 0):
             raise ProviderRetryEvidenceError('provider retry requires dated original failed turn')
@@ -410,7 +415,7 @@ class ProviderRetryStore:
                 noise = float(self.jitter())
                 if not math.isfinite(noise) or not 0 <= noise <= .1:
                     raise ValueError('invalid retry jitter')
-                server = 0.0 if local_seconds is not None else retry_after(message, at)
+                server = 0.0 if local_seconds is not None else max(server_floor, retry_after(message, at))
                 if local_seconds is not None:
                     # Duration starts at the native failure, not the first
                     # poll. Keep the existing episode and capped backoff.
@@ -431,14 +436,28 @@ class ProviderRetryStore:
                     record['history_floor_at'] = max(record.get('history_floor_at', 0),
                         observed_at.pop(retired, record['failure_at']))
                 record['latest_stamp'] = stamp
+                # Only native Herdr 429s without a provider deadline opt in.
+                if herdr_429 and not server:
+                    record['herdr_429_stamp'] = stamp
+                else:
+                    record.pop('herdr_429_stamp', None)
                 record['due'] = max(record.get('due', 0), deadline)
                 record['failure_at'] = max(record['failure_at'], at)
-                if server:
-                    connection.execute('INSERT INTO cooldowns VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET until=MAX(until,excluded.until)', (provider, server))
-                    connection.execute('INSERT INTO server_floors VALUES (?, ?) ON CONFLICT(provider) DO UPDATE SET until=MAX(until,excluded.until)', (provider, server))
                 self._save(connection, key, record)
+            else:
+                # A WAL commit may make the HTTP receipt visible on a later
+                # poll. Keep the original stamp, attempt and remedy counter.
+                server = server_floor if record.get('latest_stamp') == stamp else 0.0
+            if server:
+                if record.get('herdr_429_stamp') == stamp:
+                    # A late native receipt supersedes the local fallback.
+                    record.pop('herdr_429_stamp', None)
+                    self._save(connection, key, record)
+                for table in ('cooldowns', 'server_floors'):
+                    connection.execute(f'INSERT INTO {table} VALUES (?, ?) ON CONFLICT(provider) '
+                        'DO UPDATE SET until=excluded.until WHERE excluded.until > until', (provider, server))
             return {'identity': key, 'provider': provider, 'stamp': stamp,
-                    'error_type': error_type}
+                    'error_type': error_type, **({'herdr_429': True} if herdr_429 else {})}
 
     def reserve(self, evidence, attempt):
         """Atomically consume one remedy and serialize same-provider attempts."""
@@ -501,8 +520,12 @@ class ProviderRetryStore:
             # Rate-limit recovery follows the original failure timestamp. Old
             # synthetic 15–900s due/cooldown values remain as historical data,
             # but cannot defer this policy. Server floors remain authoritative.
+            local_429 = (evidence.get('herdr_429') is True and evidence.get('error_type') == 'rate_limit'
+                         and record.get('herdr_429_stamp') == evidence['stamp'])
+            streak = record.get('herdr_429_streak', 0) if local_429 else 0
             if sustained_rate_limit:
-                due = max(record['failure_at'], record.get('last_reserved_at', 0)) + RATE_LIMIT_RECOVERY_INTERVAL
+                delay = TRANSIENT_RECOVERY_DELAYS[min(streak - 1, 3)] if streak else RATE_LIMIT_RECOVERY_INTERVAL
+                due = max(record['failure_at'], record.get('last_reserved_at', 0)) + delay
             else:
                 due = record.get('due', float('inf'))
             if evidence['stamp'] not in record['seen']:
@@ -519,6 +542,12 @@ class ProviderRetryStore:
                 return ProviderRetryDecision(False, 'provider_retry_local_cooldown', due)
             if attempt is None or dry_run:
                 return ProviderRetryDecision(True, 'provider_retry_ready')
+            # Count distinct consumed failures only. Polls and same-attempt
+            # revalidation never change this counter or move the deadline.
+            if local_429:
+                record['herdr_429_streak'] = min(streak + 1, len(TRANSIENT_RECOVERY_DELAYS))
+            else:
+                record.pop('herdr_429_streak', None)
             record['count'] += 1
             record['attempt'] = attempt
             record['reserved_stamp'] = evidence['stamp']

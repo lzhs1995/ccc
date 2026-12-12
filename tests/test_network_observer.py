@@ -47,8 +47,11 @@ class LocalProbeFailureTests(unittest.TestCase):
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
         item, probe = self.probe(port)
+        # Measure the local connection stage independently of CA-store I/O.
+        # The setup-delay test below covers time spent loading the trust store.
+        context = ssl.create_default_context()
         for deep in (False, True):
-            with self.subTest(deep=deep):
+            with self.subTest(deep=deep), mock.patch("ccc_mihomo.ssl.create_default_context", return_value=context):
                 result = probe.run(item, deep)
                 self.assertEqual(result.kind, "observer_error")
                 self.assertEqual(result.stage, "observer_connect")

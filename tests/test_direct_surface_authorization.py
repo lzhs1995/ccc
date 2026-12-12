@@ -1,5 +1,6 @@
 """Registration and supervisor readback for architecture-named native Codex."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -71,6 +72,55 @@ class DirectSurfaceAuthorizationTests(unittest.TestCase):
             self.assertNotEqual(tui.watch_kind(after), "untracked")
         else:
             self.assertNotEqual(after.agent_kind, "codex")
+
+    def register_confirmed_shell(self, final_tree):
+        # Use the TUI's confirmed path and the real CLI/config mutator.
+        tree = self.client.tree.return_value
+        row, = core.main_surface_records(tree)
+        candidate = tui.Candidate(row, "untracked", "", "", 0, False, agent_kind="shell")
+        self.client.tree.side_effect = [tree, final_tree]
+
+        def run_cli(args):
+            self.assertIn("--allow-non-codex", args)
+            return core.cli(["--config", str(self.config), *args])
+
+        with patch.object(core, "CmuxClient", return_value=self.client), \
+                patch.object(self.model, "run_cli", side_effect=run_cli), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.model.mutate_selected(candidate, "add")
+
+    def test_confirmed_shell_rechecks_placement_before_saving(self):
+        self.register_confirmed_shell(self.client.tree.return_value)
+        self.assertEqual(self.client.tree.call_count, 2)
+        self.client.top.assert_not_called()
+        target, = core.ConfigStore(self.config).load()["targets"]
+        self.assertEqual((target["surface_id"], target["workspace_id"]), (self.sid, self.wid))
+
+    def test_confirmed_shell_lost_or_changed_before_save_leaves_config_untouched(self):
+        before = self.config.read_bytes()
+        for change in ("closed", "replaced", "duplicate", "window", "workspace", "pane", "type", "dock"):
+            with self.subTest(change=change):
+                self.config.write_bytes(before)
+                tree = copy.deepcopy(self.client.tree.return_value)
+                window = tree["windows"][0]
+                workspace = window["workspaces"][0]
+                pane = workspace["panes"][0]
+                surfaces = pane["surfaces"]
+                if change == "closed":
+                    surfaces.clear()
+                elif change == "replaced":
+                    surfaces[0]["id"] = "other-uuid"
+                elif change == "duplicate":
+                    surfaces.append(dict(surfaces[0], ref="surface:9"))
+                elif change == "type":
+                    surfaces[0]["type"] = "browser"
+                elif change == "dock":
+                    pane["dock_scope"] = "global"
+                else:
+                    {"window": window, "workspace": workspace, "pane": pane}[change]["id"] = "other-id"
+                with self.assertRaisesRegex(RuntimeError, "surface placement changed"):
+                    self.register_confirmed_shell(tree)
+                self.assertEqual(self.config.read_bytes(), before)
 
     def test_official_architecture_name(self):
         self.exercise(self.name, self.binary, True)
