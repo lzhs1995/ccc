@@ -7,7 +7,7 @@
 **Codex 或 Claude Code 中断时，CCC 可以在原终端会话接着做，也保住隔壁面板里打到一半的草稿。**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![Release v0.3.5](https://img.shields.io/badge/release-v0.3.5-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.5)
+[![main 0.3.5 unreleased](https://img.shields.io/badge/main-0.3.5_unreleased-255979)](CHANGELOG.md)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[看效果](#example) · [开始使用](#start) · [能力边界](#boundaries) · [检查我的环境](#check) · [功能](#features) · [架构](#architecture) · [相关项目](#related-projects)
+[看效果](#example) · [开始使用](#start) · [能力边界](#boundaries) · [检查我的环境](#check) · [功能](#features) · [架构](#architecture) · [相关项目](#related-projects) · [更新日志](#更新日志) · [引用](#引用) · [Star 历史](#star-历史)
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
@@ -244,6 +244,48 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的代码。CCC 调用�
 - `integrations/herdr/guard/ccc_original_writer_check.py` 与 [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit) 的 `scripts/resume_check.py` 完全相同；该仓库没有许可证文件。
 
 同作者的 [cross-device-remote](https://github.com/lzhs1995/cross-device-remote) 与 [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public) 与 CCC 没有共用代码。
+
+## 更新日志
+
+| 版本 | 改动 | 发布日期 |
+| --- | --- | --- |
+| main（0.3.5） | 支持无错停滞的 Codex 0.164+ Goal 有界退避续跑；Anthropic Safeguards 与停用 key 不可重试熔断；Claude 2.1.303 压缩后与系统排队回合识别。 | 未发布 |
+| [0.3.4](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4) | Codex 多主 CLI 锁分类、压缩追赶上限与 Claude Safeguards 熔断器。 | 2026-12-01 |
+| [0.3.3](https://github.com/lzhs1995/ccc/releases/tag/v0.3.3) | Claude 2.1.303+ `prompt_snapshot` 记账与收件后压缩进展审计。 | 2026-12-01 |
+| [0.3.2](https://github.com/lzhs1995/ccc/releases/tag/v0.3.2) | Claude 2.1.303+ 原生证据读取零误挂与视口加固。 | 2026-12-01 |
+| [0.3.1](https://github.com/lzhs1995/ccc/releases/tag/v0.3.1) | 预 I/O 孤儿意图清理、已推进回合接管与前向偏移原生收件核验。 | 2026-12-01 |
+| [0.3.0](https://github.com/lzhs1995/ccc/releases/tag/v0.3.0) | 三语展示页重构、运维 Skill、TUI 反馈与多 Herdr 套件。 | 2026-12-01 |
+| [0.2.29](https://github.com/lzhs1995/ccc/releases/tag/v0.2.29) | AnyRouter 手动线路不可达或 403 时的有界故障转移。 | 2026-09-28 |
+| [0.2.28](https://github.com/lzhs1995/ccc/releases/tag/v0.2.28) | N 批首波连接重试与原 50 会话一次性接管恢复。 | 2026-09-27 |
+| [0.2.27](https://github.com/lzhs1995/ccc/releases/tag/v0.2.27) | 持续 N 批 50 路重试模式，取消累计次数与总时长截止。 | 2026-09-27 |
+
+完整记录见 [CHANGELOG.md](CHANGELOG.md)（英文）与 [Releases](https://github.com/lzhs1995/ccc/releases)。
+
+## 引用
+
+如果 CCC 对已发表的研究有帮助，请引用：
+
+```text
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.4) [Computer software]. https://github.com/lzhs1995/ccc
+```
+
+```bibtex
+@software{Lu_CCC_Claude_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = dec,
+title = {{CCC (Claude \& Codex Continuation Guard)}},
+url = {https://github.com/lzhs1995/ccc},
+version = {0.3.4},
+year = {2026}
+}
+```
+
+GitHub 仓库侧栏的「Cite this repository」按钮会根据 [CITATION.cff](CITATION.cff) 给出相同的 APA 与 BibTeX 条目。
+
+## Star 历史
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/ccc&type=Date)](https://star-history.com/#lzhs1995/ccc&Date)
 
 <a id="许可协议"></a>
 
