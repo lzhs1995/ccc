@@ -920,7 +920,9 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             or provider._epoch(message.get('timestamp')) < absorbed):
         raise ValueError('Native terminal predates absorbed human input')
     after_terminal = [r for r in records if r[1] > offset]
-    if after_terminal != trailing:
+    # terminal_record lists Stop bookkeeping before the display metadata it
+    # drained; 2.1.303 interleaves the two, so compare in file order.
+    if after_terminal != sorted(trailing, key=lambda r: r[1]):
         raise ValueError('Absorbed human terminal has unclassified trailing records')
     suffix = [r for r in records if proof['offset'] < r[1] <= offset]
     previous_uuid, previous, last_at = proof['native_uuid'], None, proof['arrival_at']
@@ -1175,12 +1177,18 @@ def display_metadata(records, session, leaf):
 _GOAL_CONDITION_PREFIX = 'A session-scoped Stop hook is now active with condition: '
 
 
+_GOAL_PAUSED_RE = re.compile(r'Goal paused(?: after \d{1,3} automatic retr(?:y|ies))? · ')
+
+
 def _goal_paused_notice(item):
-    """Claude's own notice that an API error paused the active /goal."""
+    """Claude's own notice that an API error paused the active /goal.
+
+    2.1.303 also pauses after its own automatic retries, as a warning.
+    """
     content = item.get('content')
     return (item.get('type') == 'system' and item.get('subtype') == 'informational'
-            and item.get('level') == 'notice' and item.get('isMeta') is False
-            and isinstance(content, str) and content.startswith('Goal paused · ')
+            and item.get('level') in {'notice', 'warning'} and item.get('isMeta') is False
+            and isinstance(content, str) and _GOAL_PAUSED_RE.match(content) is not None
             and len(content) <= 512)
 
 
@@ -1251,6 +1259,12 @@ def terminal_record(records, event):
         goal_reminder = records[index][0]
         trailing[:0] = [records[index - 1], records[index]]
         index -= 2
+        drain_display()
+    elif event['event_name'] == 'StopFailure' and index >= 1 and _goal_paused_notice(records[index][0]):
+        # The pause notice can also stand alone; the chain check below binds it
+        # to the API error message it follows.
+        trailing.insert(0, records[index])
+        index -= 1
         drain_display()
     summary = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'stop_hook_summary':
