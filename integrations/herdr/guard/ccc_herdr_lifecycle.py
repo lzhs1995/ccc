@@ -920,7 +920,9 @@ def absorbed_human_terminal(records, proof, message, offset, event, trailing):
             or provider._epoch(message.get('timestamp')) < absorbed):
         raise ValueError('Native terminal predates absorbed human input')
     after_terminal = [r for r in records if r[1] > offset]
-    if after_terminal != trailing:
+    # terminal_record lists Stop bookkeeping before the display metadata it
+    # drained; 2.1.303 interleaves the two, so compare in file order.
+    if after_terminal != sorted(trailing, key=lambda r: r[1]):
         raise ValueError('Absorbed human terminal has unclassified trailing records')
     suffix = [r for r in records if proof['offset'] < r[1] <= offset]
     previous_uuid, previous, last_at = proof['native_uuid'], None, proof['arrival_at']
@@ -1175,13 +1177,19 @@ def display_metadata(records, session, leaf):
 _GOAL_CONDITION_PREFIX = 'A session-scoped Stop hook is now active with condition: '
 
 
+_GOAL_PAUSED_API = re.compile(
+    r'Goal paused(?: after (?:1 automatic retry|(?:[2-9]|[1-9][0-9]{1,2}) automatic retries))? · '
+    r'(?:API error|the request was rate limited · send a message to retry|'
+    r'the API was unavailable or the connection dropped · send a message to continue)')
+
+
 def _goal_paused_notice(item):
-    """Claude's own notice that an API error paused the active /goal."""
+    """Absorb only known API-failure notices. Other pauses keep the terminal held."""
     content = item.get('content')
     return (item.get('type') == 'system' and item.get('subtype') == 'informational'
-            and item.get('level') == 'notice' and item.get('isMeta') is False
-            and isinstance(content, str) and content.startswith('Goal paused · ')
-            and len(content) <= 512)
+            and item.get('level') in {'notice', 'warning'} and item.get('isMeta') is False
+            and isinstance(content, str) and len(content) <= 512
+            and _GOAL_PAUSED_API.fullmatch(content) is not None)
 
 
 def _goal_condition_reminder(item, session):
@@ -1195,6 +1203,35 @@ def _goal_condition_reminder(item, session):
             and isinstance(content, str) and message.get('role') == 'user'
             and content.startswith(_GOAL_CONDITION_PREFIX) and len(content) <= 65536
             and _human_uuid(item.get('uuid')))
+
+
+def _met_goal_status(data):
+    # A sentinel with met=False still represents a pending condition.
+    return (set(data) == {'type', 'met', 'condition', 'reason', 'iterations', 'tokens', 'durationMs'}
+            and data['type'] == 'goal_status' and data['met'] is True
+            and all(isinstance(data[k], str) and 0 < len(data[k]) <= 65536 and data[k].strip()
+                    for k in ('condition', 'reason'))
+            and all(type(data[k]) is int and data[k] >= 0
+                    for k in ('iterations', 'tokens', 'durationMs')))
+
+
+def _continued_in_record(item, session):
+    """Claude 2.1.303 session rollover marker written after a completed Stop."""
+    return (set(item) == {'type', 'timestamp', 'sessionId', 'continuedInSessionId'}
+            and item['type'] == 'continued-in'
+            and item['sessionId'] == session
+            and _human_uuid(item.get('continuedInSessionId'))
+            and item['continuedInSessionId'] != session)
+
+
+def _session_cron_carry_attachment(item, session):
+    attachment = item.get('attachment')
+    return (item.get('type') == 'attachment' and item.get('isSidechain') is False
+            and item.get('sessionId') == session and item.get('session_id', session) == session
+            and _human_uuid(item.get('uuid')) and _human_uuid(item.get('parentUuid'))
+            and isinstance(attachment, dict) and set(attachment) == {'type', 'tasks'}
+            and attachment['type'] == 'session_cron_carry'
+            and isinstance(attachment['tasks'], list) and len(attachment['tasks']) <= 64)
 
 
 def terminal_record(records, event):
@@ -1213,6 +1250,16 @@ def terminal_record(records, event):
 
     drain_display()
     trailing = []
+    rollover = None
+    if (event['event_name'] == 'Stop' and index >= 0
+            and _continued_in_record(records[index][0], event['session_id'])):
+        rollover = records[index]
+        index -= 1
+        drain_display()
+        if index >= 0 and _session_cron_carry_attachment(records[index][0], event['session_id']):
+            trailing.append(records[index])
+            index -= 1
+            drain_display()
     away = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'away_summary':
         away = records[index][0]
@@ -1233,7 +1280,7 @@ def terminal_record(records, event):
             valid_uuid = False
         if not valid_uuid:
             raise ValueError('Trailing away summary has no native identity')
-        trailing.append(records[index])
+        trailing.insert(0, records[index])
         index -= 1
         drain_display()
     duration = None
@@ -1252,6 +1299,13 @@ def terminal_record(records, event):
         trailing[:0] = [records[index - 1], records[index]]
         index -= 2
         drain_display()
+    elif event['event_name'] == 'StopFailure' and index >= 1 and _goal_paused_notice(records[index][0]):
+        # The pause notice can also stand alone; the chain check below binds it
+        # to the API error message it follows.
+        trailing.insert(0, records[index])
+        index -= 1
+        drain_display()
+    met_goal = False
     summary = None
     if index >= 0 and records[index][0].get('type') == 'system' and records[index][0].get('subtype') == 'stop_hook_summary':
         summary = records[index][0]
@@ -1268,6 +1322,18 @@ def terminal_record(records, event):
                 continue
             item = records[index][0]
             attachment = item.get('attachment',{})
+            if not isinstance(attachment, dict):
+                raise ValueError('Malformed Stop attachment')
+            if attachment.get('type') == 'goal_status':
+                # Claude 2.1.303 emits a goal result immediately before the Stop summary.
+                if (met_goal or trailing[0][0] is not summary or len(trailing) >= 34
+                        or not _met_goal_status(attachment)):
+                    raise ValueError('Unexpected Stop goal status')
+                met_goal = True
+                trailing.insert(0, records[index])
+                index -= 1
+                drain_display()
+                continue
             if attachment.get('type') == 'prompt_snapshot':
                 if not isinstance(attachment.get('systemPrompt'), list) or len(trailing) >= 34:
                     raise ValueError('Trailing attachment is not completed original Stop bookkeeping')
@@ -1302,7 +1368,31 @@ def terminal_record(records, event):
             raise ValueError('Trailing away summary is not attached to completed original Stop bookkeeping')
     previous, stamp = message.get('uuid'), provider._epoch(message.get('timestamp'))
     chain_leaves = {previous} if previous else set()
+    paused = any(_goal_paused_notice(item) for item, _, _ in trailing)
+    if paused and (message.get('type') != 'assistant' or message.get('isApiErrorMessage') is not True
+                   or not _human_uuid(previous) or message.get('sessionId') != event['session_id']
+                   or message.get('session_id', event['session_id']) != event['session_id']):
+        raise ValueError('Goal pause lacks a bound native API error')
+    if met_goal or rollover is not None:
+        # A goal result or session rollover may explain a completed turn only.
+        # It must never turn held evidence into an eligible continuation.
+        import claude_ccc_protocol as protocol
+        import claude_dispatch_recovery as dispatch
+        text = dispatch._text(message) if message.get('type') == 'assistant' else None
+        base_ok = (bool(text) and _human_uuid(previous) and not message.get('isApiErrorMessage')
+                   and message.get('sessionId') == event['session_id']
+                   and message.get('session_id', event['session_id']) == event['session_id']
+                   and message.get('isSidechain') is False and message['message'].get('role') == 'assistant'
+                   and dispatch.digest(text) == event.get('message_hash'))
+        if met_goal and (not base_ok or not protocol.explicit_completion_marker_present(text)):
+            raise ValueError('Goal result lacks an independently completed Stop reply')
+        if rollover is not None and (summary is None or not base_ok
+                or not (protocol.completion_reported(text) or protocol.explicit_completion_marker_present(text))):
+            raise ValueError('Session rollover lacks an independently completed Stop reply')
     for item, _, _ in trailing:
+        if (paused or met_goal or rollover is not None) and (item.get('session_id', event['session_id']) != event['session_id']
+                       or not _human_uuid(item.get('uuid')) or item['uuid'] in chain_leaves):
+            raise ValueError('Goal bookkeeping is not bound to this native terminal message')
         later = provider._epoch(item.get('timestamp'))
         # The goal reminder keeps the goal's creation time, so it bounds no clock.
         reminder = item is goal_reminder
@@ -1314,9 +1404,13 @@ def terminal_record(records, event):
         previous = item['uuid']
         stamp = stamp if reminder else later
         chain_leaves.add(previous)
+    if rollover is not None:
+        rollover_at = provider._epoch(rollover[0].get('timestamp'))
+        if not stamp <= rollover_at <= time.time() + 1:
+            raise ValueError('Session rollover timestamp is outside this native terminal')
     if metadata:
         display_metadata(metadata, event['session_id'], chain_leaves)
-    return message, offset, sha, trailing + metadata
+    return message, offset, sha, trailing + metadata + ([rollover] if rollover is not None else [])
 
 
 _NATIVE_OBSERVATION_CACHE = {}

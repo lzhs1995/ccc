@@ -552,14 +552,26 @@ CLAUDE_HIGH_FRICTION_ERROR_KINDS = frozenset({
 })
 CLAUDE_TRANSIENT_BACKOFF_SCHEDULE = (15.0, 30.0, 60.0, 120.0, 300.0)
 CLAUDE_FRICTION_BACKOFF_SCHEDULE = (60.0, 180.0, 600.0, 900.0)
+# A continuation that ran this long before the next failure made real progress.
+CLAUDE_FRICTION_PROGRESS_SECONDS = 90.0
 
 
-def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message='', base_interval=1.0):
+def _attempt_source_event_at(attempt):
+    """Creation time of the original Hook event this continuation answered."""
+    proof = attempt.get('native_proof')
+    record = proof.get('event') if isinstance(proof, dict) else None
+    event = record.get('event') if isinstance(record, dict) else None
+    value = event.get('created_at') if isinstance(event, dict) else None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message='', base_interval=1.0, failed_at=None):
     """Compute bounded per-panel retry delay without creating permanent deadlocks."""
     from ccc_provider_retry import retry_after
     base_floor = max(1.0, float(base_interval or 1.0))
     server_floor = retry_after(error_message or '', 0.0)
     streak = 0
+    ordered = []
     if isinstance(prior_attempts, list):
         ordered = sorted(
             (a for a in prior_attempts if isinstance(a, dict) and a.get('phase') in {'native_received', 'submitted'}),
@@ -573,7 +585,21 @@ def claude_retry_backoff_seconds(prior_attempts, *, error_kind, error_message=''
             streak += 1
             prev_at = at
     if error_kind in CLAUDE_HIGH_FRICTION_ERROR_KINDS:
-        delay = CLAUDE_FRICTION_BACKOFF_SCHEDULE[min(streak, len(CLAUDE_FRICTION_BACKOFF_SCHEDULE) - 1)]
+        friction = streak
+        if isinstance(failed_at, (int, float)) and failed_at > 0:
+            # A pooled gateway 401/402/403 after real progress is usually one bad
+            # key, not a dead account: escalate only for continuations that failed
+            # again without progress.
+            friction, next_event = 0, float(failed_at)
+            for item in reversed(ordered[len(ordered) - streak:]):
+                if next_event is None:
+                    friction = streak  # unknown history keeps the original ladder
+                    break
+                if next_event - float(item.get('attempted_at') or 0.0) >= CLAUDE_FRICTION_PROGRESS_SECONDS:
+                    break
+                friction += 1
+                next_event = _attempt_source_event_at(item)
+        delay = CLAUDE_FRICTION_BACKOFF_SCHEDULE[min(friction, len(CLAUDE_FRICTION_BACKOFF_SCHEDULE) - 1)]
     elif streak == 0:
         delay = base_floor
     else:
@@ -1144,6 +1170,63 @@ def _select_herdr_foreground(processes, endpoint, pane, pgid, *, codex_binary=No
     return agents[0]
 
 
+def _moved_codex(guard, endpoint, pane, server, processes, pgid):
+    """Check a stale launch tab against the original server, never against a title."""
+    if len(processes) != 1 or processes[0].get('agent_kind') != 'codex':
+        raise RuntimeError('Tab move requires one Codex foreground')
+    process = processes[0]
+    env = process['environment']
+    old, current, workspace = env.get('HERDR_TAB_ID'), pane.get('tab_id'), pane.get('workspace_id')
+    if (not isinstance(workspace, str) or not re.fullmatch('w[0-9A-Za-z]+', workspace)
+            or old == current or not all(isinstance(t, str) and re.fullmatch(workspace + ':t[0-9A-Za-z]+', t)
+                                         for t in (old, current))
+            or env.get('HERDR_ENV') != '1' or not pane.get('terminal_id')
+            or not _herdr_placement_matches(endpoint, dict(pane, tab_id=old), env)
+            or not isinstance(pane.get('pane_id'), str)
+            or not re.fullmatch(workspace + ':p[0-9A-Za-z]+', pane['pane_id'])):
+        raise RuntimeError('Native launch placement differs beyond a tab move')
+    identity = pane.get('agent_session')
+    sid = None
+    if identity is not None:
+        if (not isinstance(identity, dict) or identity.get('agent') != 'codex'
+                or identity.get('kind') != 'id' or identity.get('source') != 'herdr:codex'
+                or not isinstance(identity.get('value'), str)
+                or str(uuid.UUID(identity['value'])) != identity['value']):
+            raise ValueError('Invalid reported identity on moved Codex pane')
+        sid = identity['value']
+    binary = guard.guard_config.get('codex_binary')
+    if binary:
+        if not Path(binary).is_absolute() or Path(binary).resolve(strict=True) != Path(process['executable']):
+            raise ValueError('Moved Codex executable changed')
+    elif not sid:
+        raise ValueError('Moved pane has no pinned client or reported session')
+    _select_herdr_foreground(processes, endpoint, dict(pane, tab_id=old), pgid, codex_binary=binary)
+    # Read the private peer directly. cli(snapshot) would re-enter unlabelled discovery.
+    response = request(endpoint, server, 'session.snapshot', {}, guard.scope)
+    result = response.get('result') if isinstance(response, dict) else None
+    snapshot = result.get('snapshot') if isinstance(result, dict) else None
+    if not isinstance(snapshot, dict):
+        raise ValueError('Moved pane snapshot unavailable')
+    panes, tabs = snapshot.get('panes'), snapshot.get('tabs')
+    if ('error' in response or snapshot.get('version') != '0.9.5' or snapshot.get('protocol') != 22
+            or not isinstance(panes, list) or not 1 <= len(panes) <= 32 or not isinstance(tabs, list)
+            or not all(isinstance(p, dict) for p in panes + tabs)):
+        raise ValueError('Moved pane snapshot unavailable')
+    rows = [p for p in panes if p.get('pane_id') == pane['pane_id'] or p.get('terminal_id') == pane['terminal_id']]
+    targets = [t for t in tabs if t.get('tab_id') == current]
+    if (len(targets) != 1 or targets[0].get('workspace_id') != workspace or len(rows) != 1
+            or any(rows[0].get(k) != pane.get(k) for k in
+                   ('pane_id', 'terminal_id', 'workspace_id', 'tab_id', 'agent_session'))):
+        raise ValueError('Moved pane or terminal changed')
+    label = rows[0].get('agent')
+    if label is None and sid:
+        label = 'codex'
+    expected = None if pane.get('_ccc_codex_from_foreground') else pane.get('agent')
+    if label != expected or label not in (None, 'codex'):
+        raise ValueError('Moved pane agent changed')
+    return dict(process, codex_tab_move={'launch': old, 'current': current, 'reported_sid': sid})
+
+
 def _ensure_outer_surface_isolation(ccc_config_path, endpoints):
     if not endpoints:
         return
@@ -1302,8 +1385,13 @@ def build_guard_class(original):
             if view.get('pane_id') != pane['pane_id'] or not 1 <= len(candidates) <= 64:
                 raise RuntimeError('Foreground is missing, ambiguous or changed')
             processes = [self.process(candidate['pid']) for candidate in candidates]
-            process = _select_herdr_foreground(processes, endpoint, pane, view.get('foreground_process_group_id'),
-                codex_binary=self.guard_config.get('codex_binary'))
+            pgid = view.get('foreground_process_group_id')
+            if (len(processes) == 1 and processes[0].get('agent_kind') == 'codex'
+                    and processes[0]['environment'].get('HERDR_TAB_ID') != pane.get('tab_id')):
+                process = _moved_codex(self, endpoint, pane, server, processes, pgid)
+            else:
+                process = _select_herdr_foreground(processes, endpoint, pane, pgid,
+                    codex_binary=self.guard_config.get('codex_binary'))
             argv = process['argv']
             current = process['pid']
             for _ in range(8):
@@ -1587,6 +1675,7 @@ def step(guard,snapshot,state):
         err_msg = str(row.get('native_error_message') or '')
         required_delay = claude_retry_backoff_seconds(
             same_gen_recent, error_kind=err_kind, error_message=err_msg, base_interval=base_interval,
+            failed_at=row.get('native_at'),
         )
         last=max((float(a.get('attempted_at') or 0.0) for a in related if not retryable_zero_input(a)),default=0.0)
         anchor = max(last, float(row.get('native_at') or 0.0)) if required_delay > base_interval and last == 0.0 else max(

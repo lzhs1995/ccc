@@ -7,7 +7,7 @@
 **When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![main 0.3.5 unreleased](https://img.shields.io/badge/main-0.3.5_unreleased-255979)](CHANGELOG.md)
+[![release v0.3.6](https://img.shields.io/badge/release-v0.3.6-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -255,7 +255,8 @@ Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
 
 | Version | Changes | Release Date |
 | --- | --- | --- |
-| main (0.3.5) | Resume error-free stalled Codex 0.164+ Goals with bounded backoff; non-retryable Anthropic Safeguards / disabled-key guards; Claude 2.1.303 post-compact & system-queued turn handling. | Unreleased |
+| [0.3.6](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6) | Native Codex `429 Retry-After` SQLite floor, cross-tab Codex validation, cycle stage timings, pooled Claude 401/403 friction reset, `goal_status`/`continued-in` Stop completion guards and HFS+ B50 cache fix. | 2026-12-13 |
+| 0.3.5 (merged) | Resume error-free stalled Codex 0.164+ Goals with bounded backoff; non-retryable Anthropic Safeguards / disabled-key guards; Claude 2.1.303 post-compact & system-queued turn handling (shipped in `v0.3.6`). | 2026-12-09 |
 | [0.3.4](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4) | Multi-primary Codex CLI hold classification, compaction catch-up capping and Claude Safeguards circuit breaker. | 2026-12-01 |
 | [0.3.3](https://github.com/lzhs1995/ccc/releases/tag/v0.3.3) | Claude 2.1.303+ `prompt_snapshot` bookkeeping and post-receipt compaction progress auditing. | 2026-12-01 |
 | [0.3.2](https://github.com/lzhs1995/ccc/releases/tag/v0.3.2) | Zero-held Claude 2.1.303+ native evidence reader and viewport hardening. | 2026-12-01 |
@@ -272,7 +273,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzh
 If CCC contributes to published work, please cite it:
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.4) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.6) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -282,7 +283,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.4},
+version = {0.3.6},
 year = {2026}
 }
 ```

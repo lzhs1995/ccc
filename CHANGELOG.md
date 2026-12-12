@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.6
+
+- Escalate the Claude high-friction backoff ladder (`401` / `402` / `403`, e.g. pooled-gateway `No active subscription found for this group`) only for continuations that failed again within `90s` (`CLAUDE_FRICTION_PROGRESS_SECONDS`) of their own submission, so one bad pooled key after real progress is retried after `60s` instead of `600s`–`900s`; accept `Goal paused after N automatic retries · ` warnings (strictly scoped to known API-failure wordings) and standalone pause notices after a `StopFailure`; and compare absorbed-human trailing records in file order when `2.1.303` interleaves Stop bookkeeping with display metadata in `ccc_herdr_lifecycle`.
+- Read native Codex Responses HTTP `429` `Retry-After` deadlines strictly read-only from `logs_2.sqlite` (`?mode=ro`, `PRAGMA query_only=ON`, `50ms` / `80,000`-step budget) with WAL-safe late-flush promotion and bounded consecutive Herdr `429` local backoff without creating intents during cooldown preview (`ccc_herdr_codex`, `ccc_provider_retry`).
+- Validate cross-tab single-Codex foreground moves (`HERDR_TAB_ID != pane.tab_id`) against the private peer `session.snapshot` (`_moved_codex`), extend final pre-send `api snapshot` placement checks to all Codex panes, and preserve pending-attempt reconciliation when moved-pane thread readers are temporarily unavailable.
+- Recognize completed Claude `2.1.303` trailing `goal_status` (`met: true`) attachments and `continued-in` (+ `session_cron_carry` / `cost-state`) session-rollover markers strictly on independently completed `Stop` turns (`continuation_eligible: false`, never reopening held evidence or `StopFailure` turns) in `ccc_herdr_lifecycle`.
+- Record per-stage monotonic durations (`recent_five_stage_timings`, `slowest_stage`, `failed_stage`) inside `cycle_metrics` (`ccc_herdr_production187`), re-verify surface placement under config lock for confirmed `--allow-non-codex` targets (`cmux_codex_watch`), and re-read whole-second-timestamp transcripts to avoid stale HFS+ B50 completion cache hits (`ccc_private_check`).
+
 ## 0.3.5
 
 - Resume error-free stalled Codex `0.164+` Goals (`Goal stalled (/goal resume)`, `status in {"blocked", "stalled"}` with `task_complete(error=None)`) via `/goal resume` (`route="goal_resume"`) with bounded anti-spin backoff (`30s`–`600s` across repeated re-stalls within `30m`), while keeping `Goal paused` fail-closed.

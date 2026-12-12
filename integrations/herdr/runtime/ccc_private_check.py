@@ -416,18 +416,26 @@ class PrivateChecks:
             signature = _generation(path)
             if origin["identity"] != list(signature[:2]) or signature[2] > HISTORY_BYTES:
                 return None
+            # HFS+ can report identical metadata for same-size in-place edits.
+            whole_seconds = all(ns % 1_000_000_000 == 0 for ns in signature[3:])
             with self.lock:
                 cached = self.completions.get(path)
-            if cached and cached[:2] == (signature, origin):
+            if not whole_seconds and cached and cached[:2] == (signature, origin):
                 completed = cached[2]
             else:
-                data, signature = _read(path, HISTORY_BYTES)
+                data, observed = _read(path, HISTORY_BYTES)
+                if observed != signature:
+                    return None
                 completed = _completed_check(data, origin, PROMPT)
-                with self.lock:
-                    self.completions[path] = (signature, origin, completed)
-                    self.completions.move_to_end(path)
-                    while len(self.completions) > 2048:
-                        self.completions.popitem(last=False)
+                if whole_seconds:
+                    if completed and _read(path, HISTORY_BYTES) != (data, signature):
+                        return None
+                else:
+                    with self.lock:
+                        self.completions[path] = (signature, origin, completed)
+                        self.completions.move_to_end(path)
+                        while len(self.completions) > 2048:
+                            self.completions.popitem(last=False)
             generations[path] = signature
             if completed and _unchanged(generations):
                 return {"origin": origin, **completed, "transcript_generation": list(signature)}
