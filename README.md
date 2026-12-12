@@ -7,7 +7,7 @@
 **When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![Release v0.3.5](https://img.shields.io/badge/release-v0.3.5-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.5)
+[![main 0.3.5 unreleased](https://img.shields.io/badge/main-0.3.5_unreleased-255979)](CHANGELOG.md)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -15,7 +15,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md)
 
-[See an example](#example) · [Get started](#start) · [Support & limits](#boundaries) · [Check my setup](#check) · [Features](#features) · [Architecture](#architecture) · [Related projects](#related-projects)
+[See an example](#example) · [Get started](#start) · [Support & limits](#boundaries) · [Check my setup](#check) · [Features](#features) · [Architecture](#architecture) · [Related projects](#related-projects) · [Changelog](#changelog) · [Citation](#citation) · [Star History](#star-history)
 
 ![CCC Workflow Illustration](assets/hero-demo.svg)
 
@@ -250,5 +250,47 @@ Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
 - `integrations/herdr/guard/ccc_original_writer_check.py` is identical to `scripts/resume_check.py` in [runtime-recovery-kit](https://github.com/lzhs1995/runtime-recovery-kit), which has no license file.
 
 [cross-device-remote](https://github.com/lzhs1995/cross-device-remote) and [agent-ops-skills-public](https://github.com/lzhs1995/agent-ops-skills-public), also by the same author, share no code with CCC.
+
+## Changelog
+
+| Version | Changes | Release Date |
+| --- | --- | --- |
+| main (0.3.5) | Resume error-free stalled Codex 0.164+ Goals with bounded backoff; non-retryable Anthropic Safeguards / disabled-key guards; Claude 2.1.303 post-compact & system-queued turn handling. | Unreleased |
+| [0.3.4](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4) | Multi-primary Codex CLI hold classification, compaction catch-up capping and Claude Safeguards circuit breaker. | 2026-12-01 |
+| [0.3.3](https://github.com/lzhs1995/ccc/releases/tag/v0.3.3) | Claude 2.1.303+ `prompt_snapshot` bookkeeping and post-receipt compaction progress auditing. | 2026-12-01 |
+| [0.3.2](https://github.com/lzhs1995/ccc/releases/tag/v0.3.2) | Zero-held Claude 2.1.303+ native evidence reader and viewport hardening. | 2026-12-01 |
+| [0.3.1](https://github.com/lzhs1995/ccc/releases/tag/v0.3.1) | Orphaned pre-I/O intent retirement, superseded-turn recovery and forward-offset native receipt verification. | 2026-12-01 |
+| [0.3.0](https://github.com/lzhs1995/ccc/releases/tag/v0.3.0) | Redesigned three-language showcase, operator skill, TUI feedback and multi-Herdr suite. | 2026-12-01 |
+| [0.2.29](https://github.com/lzhs1995/ccc/releases/tag/v0.2.29) | Automatic manual-route failover when an explicitly selected AnyRouter route becomes unreachable or returns HTTP 403. | 2026-09-28 |
+| [0.2.28](https://github.com/lzhs1995/ccc/releases/tag/v0.2.28) | First-wave connection retry and one-shot recovery for stalled 50-session N batches. | 2026-09-27 |
+| [0.2.27](https://github.com/lzhs1995/ccc/releases/tag/v0.2.27) | Sustained 50-session N retry mode without cumulative attempt or elapsed-time cutoffs. | 2026-09-27 |
+
+Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzhs1995/ccc/releases).
+
+## Citation
+
+If CCC contributes to published work, please cite it:
+
+```text
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.4) [Computer software]. https://github.com/lzhs1995/ccc
+```
+
+```bibtex
+@software{Lu_CCC_Claude_2026,
+author = {Lu, Ruipeng},
+license = {MIT},
+month = dec,
+title = {{CCC (Claude \& Codex Continuation Guard)}},
+url = {https://github.com/lzhs1995/ccc},
+version = {0.3.4},
+year = {2026}
+}
+```
+
+GitHub's "Cite this repository" button in the sidebar produces the same APA and BibTeX entries from [CITATION.cff](CITATION.cff).
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=lzhs1995/ccc&type=Date)](https://star-history.com/#lzhs1995/ccc&Date)
 
 Use sanitized examples when reporting a problem. [Changelog](CHANGELOG.md) · [Published releases](https://github.com/lzhs1995/ccc/releases) · [Contributing and tests](CONTRIBUTING.md) · [Security](SECURITY.md) · [Project artwork](docs/branding.md) · [MIT](LICENSE)
