@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.7
+
+- Add opt-in Antigravity CLI (`agy.real`) continuation under authenticated Herdr panes (`--agy-524 <AGY_BINARY>`, default off for public installs) with a strict 2-entry `Error 524 Origin Time-out` allowlist (`pre-invocation hook: context summarization` and `generating and executing`), fixed continuation prompt `任务请继续`, independent ledger (`herdr-agy-input-ledger.json`), and native `USER_INPUT` + `SEND_USER_CASCADE_MESSAGE_LATENCY` receipt verification (`ccc_herdr_agy`, `ccc_herdr_production187`, `manage.py`).
+- Enforce fail-closed ANSI viewport & provenance checks (red error card, matching `Error ID`, empty idle `? for shortcuts` composer, refusal of `esc to cancel`, interactive `Question`/selection modals, user drafts, and all non-allowlisted errors), accept Herdr `agent_status='done'` alongside `('unknown', 'idle', None)`, use a 4 MiB append-checked `cli-*.log` tail tolerant of benign telemetry noise while blocking concurrent submit/error/veto writes, and apply `(15, 30, 60, 120, 300)s` consecutive-524 backoff per session resetting only on proven same-file `MODEL` `PLANNER_RESPONSE`/`GENERIC` `DONE` progress.
+
 ## 0.3.6
 
 - Escalate the Claude high-friction backoff ladder (`401` / `402` / `403`, e.g. pooled-gateway `No active subscription found for this group`) only for continuations that failed again within `90s` (`CLAUDE_FRICTION_PROGRESS_SECONDS`) of their own submission, so one bad pooled key after real progress is retried after `60s` instead of `600s`–`900s`; accept `Goal paused after N automatic retries · ` warnings (strictly scoped to known API-failure wordings) and standalone pause notices after a `StopFailure`; and compare absorbed-human trailing records in file order when `2.1.303` interleaves Stop bookkeeping with display metadata in `ccc_herdr_lifecycle`.
