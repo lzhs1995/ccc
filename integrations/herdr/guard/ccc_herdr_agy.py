@@ -244,6 +244,81 @@ def card_read(guard, endpoint, row, wire):
     return screen(data['text'])
 
 
+def _child_reads_tty(guard, wire, pid, tty, slave):
+    """Return True if a descendant process has fd 0 open readable on the controlling PTY."""
+    native_mod = getattr(guard, 'native', None)
+    pty_node = getattr(wire, '_pty_node', None)
+    if not (tty and native_mod is not None and callable(pty_node)):
+        return False
+    try:
+        path, flags, is_chr, dev = pty_node(native_mod, pid, 0)
+    except Exception:
+        return False
+    return is_chr and path == '/dev/' + tty and dev == slave and flags in (1, 3)
+
+
+def select_agy_process(guard, terminal, agy_binary, wire=None):
+    """Return the sole AGY foreground group leader when all siblings are verified descendants."""
+    if not (isinstance(terminal, dict) and agy_binary):
+        raise Hold('no_verified_foreground')
+    processes = terminal.get('processes')
+    fg_pgid = terminal.get('foreground_pgid')
+    if not isinstance(processes, list) or not processes or type(fg_pgid) is not int or fg_pgid <= 0:
+        raise Hold('no_verified_foreground')
+    agys = [p for p in processes if isinstance(p, dict) and p.get('executable') == agy_binary]
+    require(len(agys) == 1, 'no_verified_foreground')
+    leader = agys[0]
+    leader_pid = leader.get('pid')
+    leader_birth = leader.get('birth')
+    require(type(leader_pid) is int and leader_pid == fg_pgid, 'protected_or_ambiguous')
+    if len(processes) > 1:
+        native_info = getattr(guard, 'native_info', None)
+        require(callable(native_info), 'ambiguous_foreground_group')
+        uid = os.geteuid()
+        leader_info = native_info(leader_pid)
+        leader_tdev = leader_info.misc[3]
+        require(leader_info.pid == leader_pid and leader_info.ids[0] == uid
+                and [leader_info.start_sec, leader_info.start_usec] == leader_birth
+                and leader_info.misc[4] == fg_pgid, 'ambiguous_foreground_group')
+        tty = terminal.get('tty')
+        for other in processes:
+            if not isinstance(other, dict):
+                raise Hold('ambiguous_foreground_group')
+            pid = other.get('pid')
+            if pid == leader_pid:
+                continue
+            require(type(pid) is int and pid > 1 and other.get('agent_kind') not in ('codex', 'claude')
+                    and other.get('executable') != agy_binary, 'ambiguous_foreground_group')
+            child_info = native_info(pid)
+            child_birth = [child_info.start_sec, child_info.start_usec]
+            require(child_info.pid == pid and child_info.ids[0] == uid
+                    and child_birth == other.get('birth')
+                    and child_info.misc[3] == leader_tdev and child_info.misc[4] == fg_pgid,
+                    'ambiguous_foreground_group')
+            require(not _child_reads_tty(guard, wire, pid, tty, leader_tdev), 'child_tty_input_active')
+            seen = {pid}
+            cur_info = child_info
+            for _ in range(8):
+                ppid = cur_info.ppid
+                if ppid <= 1 or ppid in seen:
+                    raise Hold('ambiguous_foreground_group')
+                seen.add(ppid)
+                parent_info = native_info(ppid)
+                parent_birth = [parent_info.start_sec, parent_info.start_usec]
+                cur_birth = [cur_info.start_sec, cur_info.start_usec]
+                require(parent_info.pid == ppid and parent_info.ids[0] == uid
+                        and parent_birth <= cur_birth, 'ambiguous_foreground_group')
+                if ppid == leader_pid:
+                    require(parent_birth == leader_birth, 'ambiguous_foreground_group')
+                    break
+                require(parent_info.misc[3] == leader_tdev and parent_info.misc[4] == fg_pgid,
+                        'ambiguous_foreground_group')
+                cur_info = parent_info
+            else:
+                raise Hold('ambiguous_foreground_group')
+    return leader
+
+
 def observation(guard, endpoint, row, wire, *, reconciling=False):
     import ccc_codex_queue as queue
     require(row['cmux_surface_id'] == endpoint['cmux_surface_id']
@@ -258,10 +333,12 @@ def observation(guard, endpoint, row, wire, *, reconciling=False):
             and (pane.get('agent_session') or {}).get('agent') in (None, 'agy'), 'pane_changed')
     current = wire.terminal_program_observation(guard, endpoint, pane, server)
     require(current['phase'] == 'program_foreground', 'not_foreground')
-    proc, = current['processes']
+    agy_binary = guard.guard_config.get('agy_binary')
+    proc = select_agy_process(guard, current, agy_binary, wire)
     prev = row['native_terminal_observation']
-    require(all(current.get(k) == prev.get(k) for k in (
-        'processes', 'binding', 'tty', 'foreground_pgid', 'shell_pid')), 'process_changed')
+    prev_proc = select_agy_process(guard, prev, agy_binary, wire)
+    require(proc == prev_proc and all(current.get(k) == prev.get(k) for k in (
+        'binding', 'tty', 'foreground_pgid', 'shell_pid', 'server_handoff')), 'process_changed')
     require(proc['pid'] != wire.PROTECTED_PID and endpoint['cmux_surface_id'] != wire.PROTECTED_SURFACE
             and current['foreground_pgid'] == proc['pid'], 'protected_or_ambiguous')
     real = guard.process(proc['pid'])
@@ -399,6 +476,7 @@ def event_key(ev):
 
 def panel(guard, row, wire, ledger, save):
     ep = wire.endpoint_for(guard.config, row['session'])
+    leader = select_agy_process(guard, row['native_terminal_observation'], guard.guard_config.get('agy_binary'), wire)
     attempts = ledger['attempts']
     pending = [a for a in attempts.values() if a['key'] == row['key']
                and a['phase'] in ('intent', 'submitted', 'write_unknown')]
@@ -408,7 +486,7 @@ def panel(guard, row, wire, ledger, save):
         observed = observation(guard, ep, row, wire, reconciling=True)
         if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
                 and previous['binding'] == dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
-                and previous['processes'] == row['native_terminal_observation']['processes']
+                and previous['processes'] == [leader]
                 and receipt(previous, observed)):
             accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
             # The CLI transcript does not echo the sender's request ID. An identical
@@ -426,7 +504,7 @@ def panel(guard, row, wire, ledger, save):
     if previous is not None:
         require(wire.retryable_zero_input(previous), 'already_recorded')
         terminal = row['native_terminal_observation']
-        require(previous['binding'] == dict(terminal['binding'], socket=ep['socket']) and previous['processes'] == terminal['processes']
+        require(previous['binding'] == dict(terminal['binding'], socket=ep['socket']) and previous['processes'] == [leader]
                 and all(previous[k] == v for k, v in ev.items()), 'different_original')
         history = list(previous.get('refusals', []))
         require(len(history) < 2, 'refusal_limit')
@@ -441,7 +519,7 @@ def panel(guard, row, wire, ledger, save):
     require(len(attempts) < 2048, 'ledger_full')
     terminal = row['native_terminal_observation']
     a = dict(ev, key=row['key'], binding=dict(terminal['binding'], socket=ep['socket']),
-             processes=terminal['processes'], message=PROMPT, refusals=history,
+             processes=[leader], message=PROMPT, refusals=history,
              phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
              input_operations=0, wire_requests=0, input_cas_available=False)
     attempts[key] = a
@@ -497,9 +575,10 @@ def step(guard, snapshot, state, wire):
         terminal = row.get('native_terminal_observation')
         processes = terminal.get('processes') if isinstance(terminal, dict) else None
         result = {'session': row.get('session'), 'pane': row.get('pane_id')}
-        if not (isinstance(processes, list) and len(processes) == 1 and isinstance(processes[0], dict)
-                and guard.guard_config.get('agy_binary')
-                and processes[0].get('executable') == guard.guard_config['agy_binary']):
+        agy_binary = guard.guard_config.get('agy_binary')
+        has_agy = (isinstance(processes, list) and bool(agy_binary)
+                   and any(isinstance(p, dict) and p.get('executable') == agy_binary for p in processes))
+        if not has_agy:
             if row.get('reported_agent') == 'agy':
                 report['panels'].append(dict(result, status='no_verified_foreground'))
             continue
