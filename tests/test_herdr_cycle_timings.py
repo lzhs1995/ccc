@@ -45,7 +45,8 @@ class CycleTimingTests(unittest.TestCase):
         config = {'agy_524': agy, 'observer': {'dependency_manifest_sha256': ''}, 'state': '.',
                   'original_stores': {'lock_identity': 'fixture'}}
         fake = {
-            'ccc_herdr_agy': NS(step=lambda *a: step('agy')),
+            'ccc_herdr_agy': NS(step=lambda guard, *a: (
+                setattr(self, 'ledger_required', getattr(guard, 'agy_ledger_required', None)), step('agy'))),
             'ccc_guard_scope': NS(birth=lambda pid: 0),
             'ccc_herdr_exit_context': NS(ExitContextMonitor=lambda *a, **kw: NS(
                 tick=lambda *a, **kw: step('exit_context'))),
@@ -67,7 +68,8 @@ class CycleTimingTests(unittest.TestCase):
         prod.OriginalOwner = Mock()
         prod.OriginalOwner.return_value.__enter__ = Mock(return_value=NS(recheck=recheck))
         prod.OriginalOwner.return_value.__exit__ = Mock(return_value=False)
-        prod.verify_activation = lambda *a: {'old_guard': {'pid': 0}}
+        prod.verify_activation = lambda *a: {'old_guard': {'pid': 0}, 'ledger_preimages': {
+            'herdr-agy-input-ledger.json': {'exists': True}} if agy else {}}
         prod.publish_first_adoption = lambda *a: None
         prod.pinned = lambda *a: ''
         with patch.dict(sys.modules, fake):
@@ -79,6 +81,7 @@ class CycleTimingTests(unittest.TestCase):
 
     def test_agy_is_optional_and_follows_codex(self):
         result, = self.simulate([{'agy': 0.25}], agy=True)
+        self.assertIs(self.ledger_required, True)
         self.assertLess(self.calls.index('codex'), self.calls.index('agy'))
         self.assertLess(self.calls.index('agy'), self.calls.index('progress'))
         self.assertEqual(result['cycle_metrics']['recent_five_stage_timings'][0]['stage_seconds']['agy'], 0.25)
