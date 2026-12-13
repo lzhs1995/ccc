@@ -72,9 +72,13 @@ def binary(arg, name):
 
 
 def native_codex(path):
-    """Accept native macOS Codex launch targets, including universal binaries."""
+    return native_executable(path, ('codex', 'codex-aarch64-apple-darwin', 'codex-x86_64-apple-darwin'))
+
+
+def native_executable(path, names):
+    """Accept native macOS launch targets, including universal binaries."""
     path = path.resolve(strict=True)
-    if (path.name not in {'codex', 'codex-aarch64-apple-darwin', 'codex-x86_64-apple-darwin'}
+    if (path.name not in names
             or not path.is_file() or not os.access(path, os.X_OK)):
         return None
     with path.open('rb') as stream:
@@ -243,6 +247,14 @@ def install(args, root):
                   'discovery': {'enabled': True, 'input_mode': 'armed' if args.arm else 'read_only',
                       'root': str(discovery), 'max_endpoints': 64, 'scan_interval_sec': 10,
                       'scan_budget_sec': 5}}
+        if getattr(args, 'agy_524', None):
+            agy = binary(args.agy_524.expanduser(), 'agy')
+            info = agy.stat()
+            if not native_executable(agy, names=('agy', 'agy.real')) or info.st_mode & 0o022 or info.st_uid not in (0, os.getuid()):
+                raise ValueError('AGY needs the original local executable')
+            config.update(agy_524=True, agy_binary=str(agy),
+                          agy_pin=[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
+            stores['agy_ledger'] = str(state / 'herdr-agy-input-ledger.json')
         guard = source_files(SOURCE / 'guard')
         if codex is not None:
             config['codex_binary'] = str(codex)
@@ -262,7 +274,8 @@ def install(args, root):
             raise ValueError(f'installed dependency verification returned {verify}')
         put(root / 'active.json', selected)
         print(json.dumps({'instance': str(root), 'release': release.name, 'armed': args.arm,
-                          'codex_binary': str(codex) if codex else None}))
+                          'codex_binary': str(codex) if codex else None,
+                          'agy_binary': config.get('agy_binary')}))
     except BaseException:
         # No service can start until selection is published. First-install
         # failure only unclaims the empty lockfiles this invocation created.
@@ -316,6 +329,8 @@ def main():
             p.add_argument('--herdr')
             p.add_argument('--cmux')
             p.add_argument('--codex', help='native Codex executable or official npm launcher for unlabelled panes')
+            p.add_argument('--agy-524', type=Path, metavar='AGY_BINARY',
+                           help='monitor the two AGY executor 524 forms for this executable, send only with --arm')
             p.add_argument('--arm', action='store_true')
             p.add_argument('--control', type=Path)
             p.add_argument('--discovery-root', type=Path, default=Path.home() / '.config/herdr')

@@ -98,3 +98,38 @@ Codex 前景程序。使用自訂啟動腳本時，安裝參數 `--codex` 可指
 每次輸入前依原會話、失敗輪次、草稿及授權重新核對；投遞結果不明時保留原紀錄。
 已有守衛資料目錄由原主控辦理交接。結束前景服務後執行第三組回復指令，停用該版本，
 保留原帳本及預算。隔離測試涵蓋空實例的完整守衛循環。真實收件及重啟恢復另行驗收。
+
+## Optional AGY 524 recovery · AGY 524 可选续跑 · AGY 524 選用續跑
+
+For a new installation, add `--agy-524 /absolute/path/to/agy.real` to the install command.
+Use the native macOS executable. Existing instances require their owner's handoff,
+including the AGY ledger. The option defaults to off. Sending also requires an
+armed installation, an enabled workspace, an isolated outer surface and an
+empty, idle AGY editor. CCC accepts only the two complete executor failures below.
+
+```text
+agent executor error: generating and executing: Error 524, Message: , Status: 524 Origin Time-out, Details: []
+agent executor error: pre-invocation hook: context summarization: Error 524, Message: , Status: 524 Origin Time-out, Details: []
+```
+
+CCC checks the current error ID, foreground process, conversation lock, log and
+transcript before sending `任务请继续`. Consecutive 524 retries in the same session
+without intervening planner or tool progress back off over 15, 30, 60, 120 and
+300 seconds, resetting once real progress appears in the native transcript. It
+uses the pane route only after a confirmed `agent_not_found` refusal and a
+second admission. Unknown outcomes never trigger a repeat of the same error. Inspect `agy_524` in the instance's `state/status.json`.
+A matching transcript entry cannot prove who typed it or whether work completed.
+Set `agy_enabled` to false in the active control file to pause only AGY. Preserve
+`herdr-agy-input-ledger.json` across upgrades. Modified CLI layouts may block input.
+
+首次安装时追加 `--agy-524 /absolute/path/to/agy.real`，默认关闭。已有实例由原主控连同
+AGY 账本交接。只有开启发送、工作区未暂停、外层已隔离、前台进程和会话与原生日志相符、
+输入框空闲无草稿且最新错误完整匹配上面两种之一，才发送「任务请继续」。投递不明不重发。
+查看 `state/status.json` 的 `agy_524`。控制文件设 `agy_enabled` 为 false 可暂停 AGY。
+回执不能证明任务已完成。升级保留原账本，界面变化可能阻止发送。
+
+首次安裝時追加 `--agy-524 /absolute/path/to/agy.real`，預設關閉。已有實例由原主控連同
+AGY 帳本交接。只有啟用傳送、工作區未暫停、外層已隔離、前景程序和會話與原生日誌相符、
+輸入框閒置無草稿且最新錯誤完整符合上面兩種之一，才傳送「任务请继续」。投遞不明不重送。
+查看 `state/status.json` 的 `agy_524`。控制檔設 `agy_enabled` 為 false 可暫停 AGY。
+回執不能證明任務已完成。升級保留原帳本，介面變動可能阻止傳送。

@@ -12,7 +12,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'integrations/herdr/guard/ccc_her
 
 
 class CycleTimingTests(unittest.TestCase):
-    def simulate(self, costs, fail=None, reject_publish=False):
+    def simulate(self, costs, fail=None, reject_publish=False, agy=False):
         spec = importlib.util.spec_from_file_location('timing_fixture', SOURCE)
         prod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(prod)
@@ -42,9 +42,10 @@ class CycleTimingTests(unittest.TestCase):
                 raise StopIteration
 
         root = SOURCE.parent
-        config = {'observer': {'dependency_manifest_sha256': ''}, 'state': '.',
+        config = {'agy_524': agy, 'observer': {'dependency_manifest_sha256': ''}, 'state': '.',
                   'original_stores': {'lock_identity': 'fixture'}}
         fake = {
+            'ccc_herdr_agy': NS(step=lambda *a: step('agy')),
             'ccc_guard_scope': NS(birth=lambda pid: 0),
             'ccc_herdr_exit_context': NS(ExitContextMonitor=lambda *a, **kw: NS(
                 tick=lambda *a, **kw: step('exit_context'))),
@@ -75,6 +76,12 @@ class CycleTimingTests(unittest.TestCase):
             except StopIteration:
                 self.assertEqual(len(reports), len(costs))
         return reports
+
+    def test_agy_is_optional_and_follows_codex(self):
+        result, = self.simulate([{'agy': 0.25}], agy=True)
+        self.assertLess(self.calls.index('codex'), self.calls.index('agy'))
+        self.assertLess(self.calls.index('agy'), self.calls.index('progress'))
+        self.assertEqual(result['cycle_metrics']['recent_five_stage_timings'][0]['stage_seconds']['agy'], 0.25)
 
     def test_slow_step_preserves_cadence_and_attribution(self):
         result, = self.simulate([{'capture': 2, 'codex': 470, 'progress': 3.98}])
