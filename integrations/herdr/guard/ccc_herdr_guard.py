@@ -867,9 +867,11 @@ def _verify_handoff_terminal_ancestry(observer, endpoint, server, shell, fg_pgid
                 or info.misc[3] != slave or info.misc[4] != fg_pgid):
             raise ValueError('Handoff foreground terminal or session disagrees')
         if pid == fg_pgid:
-            # AGY redirects fd 1/2 to cli-*.log, so fd 0 proves the shared PTY slave;
-            # never relax fd 1 for Codex/Claude leaders.
-            leader_fds = (0, 1) if process.get('agent_kind') in ('codex', 'claude') else (0,)
+            # Only the pinned AGY binary redirects fd 1/2 to cli-*.log; every
+            # other foreground leader (Codex, Claude, shells) must prove fd 0/1.
+            agy_binary = (getattr(observer, 'guard_config', None) or {}).get('agy_binary')
+            is_pinned_agy = bool(agy_binary and process.get('executable') == agy_binary)
+            leader_fds = (0,) if is_pinned_agy else (0, 1)
             for fd in leader_fds:
                 if _pty_node(native, pid, fd) != ('/dev/' + tty, 3, True, slave):
                     raise ValueError('Handoff foreground leader PTY descriptor disagrees')

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.9
+
+- Fix AGY 524 recall gaps discovered during live multi-hour production runs (`ccc_herdr_agy`, `ccc_herdr_guard`, `ccc_herdr_production187`):
+  - Proven multi-524 sequence support (`_progress_between_failures`) when background `SYSTEM_MESSAGE` / subagent wakeups occur without a new user `SEND_USER_CASCADE_MESSAGE_LATENCY` submit (recovering `[submit, error+, error]` chains while keeping fail-closed step/timestamp verification).
+  - Support AGY's native idle status tray (background timer / task / subagent / Swarm bullet lines between the empty composer and footer) and `· N task(s) · /tasks` / `· N subagent(s)` footer suffixes (fixing false `draft_or_unknown` / `busy_or_dialog` holds), plus exact skipping of AGY's yellow `N artifact(s) · /artifact to review` banner directly above the top composer rule.
+  - Expand `cli-*.log` lookback up to `32 MiB` when `4 MiB` of telemetry noise hides a preceding `submit` behind a live 524 error or hides a pending continuation's native receipt.
+  - Full `PROC_PIDLISTFDS` descriptor enumeration for multi-process AGY groups (`_fd_inventory`, blocking unknown fd evidence, `/dev/tty` aliases, and readable child PTY descriptors like `fd 10`), `guard.agy_ledger_required` missing-ledger protection across restarts, and restricting the `--handoff-import` single-`fd 0` exception strictly to the pinned `agy_binary`.
+
 ## 0.3.8
 
 - Authenticate imported PTYs after Herdr `0.9.5+` `--handoff-import` server upgrades inside `terminal_program_observation` (`ccc_herdr_guard`) using Darwin kernel `/dev/ptmx` master-to-slave descriptor proof (verifying shell `ppid == 1`, `shell_birth < server_birth`, shell `fd 0/1`, unique server `/dev/ptmx` master, and foreground leader `fd 0` since `agy.real` redirects `fd 1/2` to `cli-*.log`), restoring full AGY coverage on hot-upgraded Herdr sessions.

@@ -386,6 +386,11 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
             return original_request(endpoint, server, method, params, current_scope, **kwargs)
         transport.request = owned_request
         guard = codex.build_guard_class(transport.build_guard_class(original.Observer))(config)
+        if config.get('agy_524'):
+            # The verified handoff outlives local state loss, even on restart
+            # between adoption and the first AGY reconciliation cycle.
+            witness = activation['ledger_preimages'].get('herdr-agy-input-ledger.json')
+            guard.agy_ledger_required = witness is not None and witness['exists'] is not False
         state = Path(config['state'])
         from ccc_herdr_exit_context import ExitContextMonitor
         exit_context_monitor = ExitContextMonitor(state, clock=time.monotonic, provenance={

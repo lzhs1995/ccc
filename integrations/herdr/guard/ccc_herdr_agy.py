@@ -14,6 +14,7 @@ import uuid
 PROMPT = '任务请继续'
 LEDGER = 'herdr-agy-input-ledger.json'
 LOG_TAIL_LIMIT = 4 * 1024 * 1024
+LOG_MAX_TAIL_LIMIT = 32 * 1024 * 1024
 LOG_APPEND_DELTA_LIMIT = 256 * 1024
 CONSECUTIVE_BACKOFF = (15, 30, 60, 120, 300)
 PREFIX = 'agent executor error: '
@@ -26,7 +27,39 @@ UUID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
 HEADER = re.compile(r'([IEWF])\d{4} \d\d:\d\d:\d\d\.\d{6}\s+\d+ ([a-z_]+\.go):\d+\] (.*)')
 ID = re.compile(r'Error ID: (' + UUID + r')-([1-9][0-9]{0,9})')
 RULE = re.compile(r'─{12,}')
-FOOTER = re.compile(r'\? for shortcuts +(?:Gemini|Claude|GPT)[ -][\w .+()/\-]+ · [\w -]+(?: · 周配额 [^\r\n]+)?')
+EMPTY_PROMPT_RAW = '\x1b[0m\x1b[38;5;12m>\x1b[0m'
+ARTIFACT_BANNER_RAW = re.compile(
+    r' +\x1b\[0m\x1b\[1m\x1b\[38;5;3m[1-9][0-9]* artifacts? · /artifact to review\x1b\[0m'
+)
+STATUS_TRAY_TIMER_PREFIXES = (
+    '  \x1b[0m\x1b[38;5;3m●\x1b[0m [',
+    '  \x1b[0m\x1b[38;5;2m●\x1b[0m [',
+)
+STATUS_TRAY_TIMER_CLEAN = re.compile(
+    r'  ● \[\d\d:\d\d:\d\d\] [^\r\n]+ (?:running|pending|scheduled|done|completed|exited|idle)'
+)
+STATUS_TRAY_AGENT_PREFIX = '  \x1b[0m\x1b[38;5;220m●\x1b[0m Agent('
+STATUS_TRAY_AGENT_CLEAN = re.compile(r'  ● Agent\([^\r\n]+\) · [^\r\n]+')
+STATUS_TRAY_SWARM_PREFIXES = (
+    '  \x1b[0m\x1b[38;5;3m●\x1b[0m Swarm(',
+    '  \x1b[0m\x1b[38;5;2m●\x1b[0m Swarm(',
+)
+STATUS_TRAY_SWARM_CLEAN = re.compile(r'  ● Swarm\([^\r\n]+\)[^\r\n]* · alt\+s board · alt\+x dismiss')
+FOOTER = re.compile(
+    r'\? for shortcuts +(?:Gemini|Claude|GPT)[ -][\w .+()/\-]+ · [\w -]+'
+    r'(?: · (?:[1-9][0-9]* task\(s\) · /tasks|[1-9][0-9]* subagent\(s\)|周配额 [^\r\n]+))*'
+)
+
+
+def _valid_status_tray_line(raw_line, clean_line):
+    """Accept only structured AGY timer/subagent/Swarm status tray rows, never arbitrary prompts."""
+    if raw_line.startswith(STATUS_TRAY_TIMER_PREFIXES):
+        return bool(STATUS_TRAY_TIMER_CLEAN.fullmatch(clean_line))
+    if raw_line.startswith(STATUS_TRAY_AGENT_PREFIX):
+        return bool(STATUS_TRAY_AGENT_CLEAN.fullmatch(clean_line))
+    if raw_line.startswith(STATUS_TRAY_SWARM_PREFIXES):
+        return bool(STATUS_TRAY_SWARM_CLEAN.fullmatch(clean_line))
+    return False
 
 
 class Hold(ValueError):
@@ -47,9 +80,29 @@ def screen(text):
     raw = text.replace('\r\n', '\n').rstrip('\n').split('\n')
     lines = [SGR.sub('', line).rstrip(' ') for line in raw]
     require(len(lines) >= 6 and FOOTER.fullmatch(lines[-1]), 'busy_or_dialog')
-    require(RULE.fullmatch(lines[-2]) and lines[-4] == lines[-2]
-            and raw[-3] == '\x1b[0m\x1b[38;5;12m>\x1b[0m', 'draft_or_unknown')
-    i = len(lines) - 5
+    bottom_rule = len(lines) - 2
+    rule = lines[bottom_rule]
+    require(RULE.fullmatch(rule), 'draft_or_unknown')
+    if bottom_rule >= 2 and lines[bottom_rule - 2] == rule and raw[bottom_rule - 1] == EMPTY_PROMPT_RAW:
+        top_rule = bottom_rule - 2
+    else:
+        # Optional AGY native status tray (background timer/tasks/subagents/Swarm)
+        # between the empty composer's bottom rule and the footer's rule.
+        top_rule = None
+        for tray_len in range(1, 9):
+            mid_rule = bottom_rule - tray_len - 1
+            if mid_rule < 2:
+                break
+            if (lines[mid_rule] == rule and lines[mid_rule - 2] == rule
+                    and raw[mid_rule - 1] == EMPTY_PROMPT_RAW
+                    and all(_valid_status_tray_line(raw[k], lines[k])
+                            for k in range(mid_rule + 1, bottom_rule))):
+                top_rule = mid_rule - 2
+                break
+        require(top_rule is not None, 'draft_or_unknown')
+    i = top_rule - 1
+    if i >= 0 and ARTIFACT_BANNER_RAW.fullmatch(raw[i]):
+        i -= 1
     while i >= 0 and not lines[i]:
         i -= 1
     m = ID.fullmatch(lines[i]) if i >= 1 else None
@@ -95,7 +148,11 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
                 require(len(extra) == delta and extra.endswith(b'\n'), 'unstable_tail')
                 # Appended tail may only contain benign non-event lines (e.g. telemetry);
                 # any new submit, session switch, veto, or error blocks this cycle.
-                require(not any(log_events(extra, cursor)), 'unstable_tail')
+                for entry in extra.splitlines():
+                    match = HEADER.fullmatch(entry.decode('utf-8', 'replace'))
+                    require(match and (match[1], match[2]) == ('E', 'client.go')
+                            and match[3].startswith('Post "https://play.googleapis.com/log')
+                            and not any(log_events(entry + b'\n', cursor)), 'unstable_tail')
                 cursor = after.st_size
                 after = path.lstat()
                 require(os.path.samestat(before, after) and after.st_size >= cursor, 'unstable_tail')
@@ -115,8 +172,10 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
 
 
 def log_events(data, offset=0):
+    duplicate = None
     for line in data.splitlines(keepends=True):
         offset += len(line)
+        expected, duplicate = duplicate, None
         match = HEADER.fullmatch(line[:-1].decode('utf-8', 'replace'))
         if not match:
             continue
@@ -130,29 +189,180 @@ def log_events(data, offset=0):
                 yield offset, 'veto', None, None
         elif msg.startswith(('Sending user message to conversation ',
                              'Forwarding user message to conversation ')):
-            yield offset, 'veto', None, None
+            m = re.fullmatch(r'(Forwarding|Sending) user message to conversation (' + UUID +
+                             r') [(]items=1, media=0[)]', msg)
+            expected_source = {'Forwarding': 'conversation_manager.go', 'Sending': 'server.go'}
+            if m and level == 'I' and where == expected_source[m[1]]:
+                yield offset, 'prefix', (m[1], m[2]), None
+            else:
+                yield offset, 'veto', None, None
         elif msg.startswith('agent executor error'):
             if level == 'E' and where == 'errorreport.go' and msg in ALLOWED:
+                duplicate = msg[len(PREFIX):]
                 yield offset, 'error', ALLOWED[msg], digest(line)
             else:
                 yield offset, 'veto', None, None
         elif where == 'errorreport.go' and level in ('E', 'F'):
             # A second line duplicates the same failure without the executor prefix.
-            if PREFIX + msg not in ALLOWED:
+            if level != 'E' or msg != expected:
                 yield offset, 'veto', None, None
 
 
-def provenance(log, sid, card):
+def _progress_between_failures(log, transcript, chain, index):
+    """Require evidence of resumed model work after earlier 524s.
+
+    An AGY CLI log has local month/day and no year. Bind each event to the
+    transcript's UTC timestamp, then require the matching skipped error step,
+    SYSTEM_MESSAGE and completed model work. Never skip a submit or a veto.
+    """
+    from datetime import datetime, timedelta
+    reason = 'unproven_524_sequence'
+    require(transcript is not None and len(chain) >= 3, reason)
+    _, offset, data = log
+    _, _, history = transcript
+    rows = []
+    for raw in reversed(history.splitlines()):
+        row = json.loads(raw)
+        require(isinstance(row, dict) and type(row.get('step_index')) is int, reason)
+        rows.append(row)
+        if row.get('type') == 'USER_INPUT':
+            break
+    require(rows and rows[-1].get('type') == 'USER_INPUT'
+            and rows[-1].get('source') == 'USER_EXPLICIT' and rows[-1].get('status') == 'DONE'
+            and rows[0]['step_index'] == index - 1, reason)
+    rows.reverse()
+
+    def wall_time(row):
+        stamp = row.get('created_at')
+        require(isinstance(stamp, str) and re.fullmatch(
+            r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z', stamp), reason)
+        return datetime.fromisoformat(stamp[:-1] + '+00:00')
+
+    def event_time(event, anchor):
+        end = event[0] - offset
+        start = data.rfind(b'\n', 0, end - 1) + 1
+        token = data[start + 1:start + 21].decode('ascii')
+        matches = []
+        for day in (-1, 0, 1):
+            date = (anchor + timedelta(days=day)).astimezone().date()
+            if date.strftime('%m%d') != token[:4]:
+                continue
+            clock = datetime.strptime(token[5:], '%H:%M:%S.%f').time()
+            local = datetime.combine(date, clock)
+            for fold in (0, 1):
+                stamp = local.replace(fold=fold).astimezone()
+                if datetime.fromtimestamp(stamp.timestamp()) == local and stamp.timestamp() not in matches:
+                    matches.append(stamp.timestamp())
+        require(len(matches) == 1, reason)
+        return matches[0]
+
+    stamps = [wall_time(row) for row in rows]
+    last_event = event_time(chain[0], stamps[0])
+    require(abs(last_event - stamps[0].timestamp()) <= 2, reason)
+
+    accounted = set()
+
+    def child_events(start):
+        # A wake can flush queued subagent notices alongside one parent error.
+        # Match their machine-generated sender, precise type and timestamp.
+        notices = []
+        for j in range(start, len(rows)):
+            row = rows[j]
+            if (stamps[j] != stamps[start] or row.get('type') != 'SYSTEM_MESSAGE'
+                    or row.get('source') != 'SYSTEM' or row.get('status') != 'DONE'):
+                break
+            text = row.get('content', '')
+            if PREFIX not in text:
+                continue
+            notice = re.fullmatch(
+                r'The following is a <SYSTEM_MESSAGE> not actually sent by the user\. '
+                r'It is provided by the system as important information to pay attention to\.\n\n'
+                r'<SYSTEM_MESSAGE>\n\[Message\] timestamp=(\S+) sender=system '
+                r'priority=MESSAGE_PRIORITY_HIGH content=The subagent [^\n]{1,256} with id "'
+                + UUID + r'" encountered an error and has either stopped or failed to start execution: '
+                r'([^\n]+)\n</SYSTEM_MESSAGE>\s*', text)
+            require(notice and notice[2] in ALLOWED, reason)
+            at = wall_time({'created_at': notice[1]})
+            accounted.add(j)
+            notices.append((int(at.timestamp()), ALLOWED[notice[2]]))
+        return notices
+
+    matched = 1
+    progressed = terminal_done = False
+    for i, row in enumerate(rows[1:], 1):
+        require(stamps[i] >= stamps[i-1], reason)
+        gap = row['step_index'] - rows[i-1]['step_index']
+        if gap == 2:
+            require(matched < len(chain) - 1 and (matched == 1 or progressed)
+                    and row.get('type') == 'SYSTEM_MESSAGE' and row.get('source') == 'SYSTEM'
+                    and row.get('status') == 'DONE', reason)
+            # AGY writes subagent errors to the same log. A single wake may
+            # cover several of them. Account for all of them inside this
+            # interval, without treating a quoted error as an input trigger.
+            start = matched
+            notices = child_events(i)
+            matched_notices = 0
+            unmatched = 0
+            seen = set()
+            while matched < len(chain) - 1:
+                at = event_time(chain[matched], stamps[i])
+                if int(at) > int(stamps[i].timestamp()):
+                    break
+                require(at > last_event and at >= stamps[i-1].timestamp(), reason)
+                # Notices identify a failure only to the second. Never guess
+                # which of two same-kind events belonged to the parent.
+                marker = (int(at), chain[matched][2])
+                require(marker not in seen, reason)
+                seen.add(marker)
+                if (matched_notices < len(notices)
+                        and notices[matched_notices] == marker):
+                    matched_notices += 1
+                else:
+                    unmatched += 1
+                matched += 1
+                last_event = at
+            require(matched > start and int(last_event) == int(stamps[i].timestamp())
+                    and matched_notices == len(notices) and unmatched == 1, reason)
+            progressed = False
+        else:
+            require(gap == 1, reason)
+        if row.get('type') == 'SYSTEM_MESSAGE' and PREFIX in row.get('content', ''):
+            require(i in accounted, reason)
+        # A prior completed step does not settle later open or failed work.
+        terminal_done = (row.get('type') in ('PLANNER_RESPONSE', 'GENERIC') and row.get('source') == 'MODEL'
+                         and row.get('status') == 'DONE' and stamps[i].timestamp() > last_event)
+        progressed = progressed or terminal_done
+    require(matched == len(chain) - 1 and terminal_done, reason)
+    final = event_time(chain[-1], stamps[-1])
+    require(final > last_event and final >= stamps[-1].timestamp() + 1
+            and final <= time.time() + 2, reason)
+    return digest(history + b''.join(h.encode('ascii') for _, _, _, h in chain))
+
+
+def provenance(log, sid, card, transcript=None):
     kind, trajectory, index = card
     _, offset, data = log
     events = list(log_events(data, offset))
-    require(len(events) >= 2 and events[-2][1:3] == ('submit', (sid, trajectory))
-            and events[-1][1:3] == ('error', kind), 'no_current_native_524')
-    return dict(trajectory=trajectory, index=index, kind=kind, log_end=events[-1][0],
-                failure_hash=events[-1][3], submit_hash=events[-2][3])
+    latest = len(events) - 1
+    require(latest > 0 and events[latest][1:3] == ('error', kind), 'no_current_native_524')
+    submit = latest - 1
+    while submit >= 0 and events[submit][1] == 'error':
+        submit -= 1
+    require(submit >= 0 and events[submit][1:3] == ('submit', (sid, trajectory)),
+            'no_current_native_524')
+    proof = dict(trajectory=trajectory, index=index, kind=kind, log_end=events[-1][0],
+                 failure_hash=events[-1][3], submit_hash=events[submit][3])
+    if latest > submit + 1:
+        try:
+            proof['sequence_hash'] = _progress_between_failures(log, transcript, events[submit:], index)
+        except Hold:
+            raise
+        except (TypeError, ValueError, OverflowError, OSError) as exc:
+            raise Hold('unproven_524_sequence') from exc
+    return proof
 
 
-def native(process, files):
+def native(process, files, *, min_offset=None):
     """Resolve AGY's current store via kernel-held files, including profile homes."""
     locks = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
     logs = [p for p in files if p.parent.name == 'log' and re.fullmatch(r'cli-[0-9_]+\.log', p.name)]
@@ -173,6 +383,17 @@ def native(process, files):
     require(not choices or choices == [sid], 'process_conversation_conflict')
     transcript = root / 'brain' / sid / '.system_generated/logs/transcript.jsonl'
     log_pin, off, log_data = tail(log, files[log], limit=LOG_TAIL_LIMIT, allow_append=True)
+    if off > 0:
+        # Telemetry spam can push either the preceding submit, the 524 error
+        # itself, or a pending attempt's log_end behind the 4 MiB tail. Expand
+        # once up to 32 MiB when needed; native() only runs on active 524/pending panes.
+        need_expand = (min_offset is not None and off >= min_offset)
+        if not need_expand and min_offset is None:
+            tail_events = list(log_events(log_data, off))
+            need_expand = not any(k == 'submit' for _, k, _, _ in tail_events)
+        if need_expand:
+            exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
+            require(exp_pin == log_pin, 'writer_replaced')
     pin, start, data = tail(transcript)
     item = json.loads(data.splitlines()[-1])
     require(type(item.get('step_index')) is int, 'missing_native_step')
@@ -211,9 +432,17 @@ def receipt(attempt, proof):
         if not any(end == attempt['log_end'] and h == attempt['failure_hash']
                    for end, _, _, h in events):
             return False
-        first = next((v for end, k, v, h in events if end > attempt['log_end']
-                      and k in ('submit', 'error')), None)
-        return first == (identity['sid'], attempt['trajectory'])
+        prefixes = []
+        for end, kind, value, _ in events:
+            if end <= attempt['log_end']:
+                continue
+            if kind == 'prefix' and value[1] == identity['sid']:
+                prefixes.append(value[0])
+                if prefixes not in (['Forwarding'], ['Forwarding', 'Sending'], ['Sending']):
+                    return False
+                continue
+            return kind == 'submit' and value == (identity['sid'], attempt['trajectory'])
+        return False
     return False
 
 
@@ -235,7 +464,7 @@ def policy(guard, endpoint):
 
 
 def card_read(guard, endpoint, row, wire):
-    params = dict(pane_id=row['pane_id'], source='recent', lines=24, format='ansi', strip_ansi=False)
+    params = dict(pane_id=row['pane_id'], source='recent', lines=32, format='ansi', strip_ansi=False)
     response = wire.request(endpoint, row['server'], 'pane.read', params, guard.scope)
     data = response['result']['read']
     require('error' not in response and data['pane_id'] == row['pane_id']
@@ -244,33 +473,102 @@ def card_read(guard, endpoint, row, wire):
     return screen(data['text'])
 
 
+def _fd_inventory(native, pid):
+    """Read a complete, unique Darwin file-descriptor inventory."""
+    import ctypes
+    size = ctypes.sizeof(native._FdInfo)
+    needed = native._proc_pidinfo(pid, 1, 0, None, 0)
+    require(size == 8 and 0 < needed <= 65536 and needed % size == 0, 'child_stdin_unknown')
+    entries = (native._FdInfo * (needed // size + 32))()
+    limit = ctypes.sizeof(entries)
+    used = native._proc_pidinfo(pid, 1, 0, entries, limit)
+    require(0 < used < limit and used % size == 0, 'child_stdin_unknown')
+    rows = [(item.fd, item.kind) for item in entries[:used // size]]
+    require(all(type(fd) is int and fd >= 0 and type(kind) is int and kind >= 0
+                for fd, kind in rows)
+            and len({fd for fd, _ in rows}) == len(rows), 'child_stdin_unknown')
+    return tuple(sorted(rows))
+
+
+def _stdin_kind(native, pid):
+    """Identify fd 0 from a complete Darwin descriptor inventory, including pipes."""
+    matches = [kind for fd, kind in _fd_inventory(native, pid) if fd == 0]
+    require(len(matches) <= 1, 'child_stdin_unknown')
+    return matches[0] if matches else None
+
+
 def _child_reads_tty(guard, wire, pid, tty, slave):
-    """Return True if a descendant process has fd 0 open readable on the controlling PTY."""
-    native_mod = getattr(guard, 'native', None)
-    pty_node = getattr(wire, '_pty_node', None)
-    if not (tty and native_mod is not None and callable(pty_node)):
-        return False
+    """Refuse if any live child descriptor can read from the controlling PTY."""
+    native = getattr(guard, 'native', None)
+    native_info = getattr(guard, 'native_info', None)
+    require(tty and native is not None and callable(getattr(wire, '_pty_node', None))
+            and callable(native_info),
+            'child_stdin_unknown')
     try:
-        path, flags, is_chr, dev = pty_node(native_mod, pid, 0)
-    except Exception:
-        return False
-    return is_chr and path == '/dev/' + tty and dev == slave and flags in (1, 3)
+        def identity():
+            info = native_info(pid)
+            value = (info.pid, info.ppid, info.ids[0], info.start_sec, info.start_usec,
+                     info.misc[3], info.misc[4])
+            require(info.pid == pid and info.ids[0] == os.geteuid() and info.misc[3] == slave,
+                    'child_stdin_unknown')
+            return value
+
+        before_identity = identity()
+        before = _fd_inventory(native, pid)
+        tty_reader = False
+        known = {0, 2, 3, 4, 5, 6, 7, 9, 10, 11}
+        vnode_facts = {}
+        for fd, kind in before:
+            if kind != 1:  # PROX_FDTYPE_VNODE
+                require(kind in known, 'child_stdin_unknown')
+                continue
+            path, flags, is_chr, dev = wire._pty_node(native, pid, fd)
+            require(flags in (1, 2, 3), 'child_stdin_unknown')
+            vnode_facts[fd] = (path, flags, is_chr, dev)
+            if flags & 1 and (dev == slave or path in ('/dev/tty', '/dev/' + tty)):
+                require(is_chr and dev == slave, 'child_stdin_unknown')
+                tty_reader = True
+        after = _fd_inventory(native, pid)
+        after_facts = {}
+        for fd, kind in after:
+            if kind == 1:
+                after_facts[fd] = wire._pty_node(native, pid, fd)
+            else:
+                require(kind in known, 'child_stdin_unknown')
+        require(before == after and vnode_facts == after_facts
+                and before_identity == identity(), 'child_stdin_unknown')
+    except Hold:
+        raise
+    except Exception as exc:
+        raise Hold('child_stdin_unknown') from exc
+    return tty_reader
 
 
-def select_agy_process(guard, terminal, agy_binary, wire=None):
-    """Return the sole AGY foreground group leader when all siblings are verified descendants."""
-    if not (isinstance(terminal, dict) and agy_binary):
+def _snapshot_leader(terminal, agy_binary):
+    """Pin the historical leader only. Disappeared helpers have no current authority."""
+    if not (isinstance(terminal, dict) and agy_binary and terminal.get('phase') == 'program_foreground'):
         raise Hold('no_verified_foreground')
     processes = terminal.get('processes')
     fg_pgid = terminal.get('foreground_pgid')
-    if not isinstance(processes, list) or not processes or type(fg_pgid) is not int or fg_pgid <= 0:
+    if not isinstance(processes, list) or not processes or type(fg_pgid) is not int or fg_pgid <= 1:
         raise Hold('no_verified_foreground')
-    agys = [p for p in processes if isinstance(p, dict) and p.get('executable') == agy_binary]
+    require(len(processes) <= 64 and all(isinstance(p, dict) and type(p.get('pid')) is int
+            and p['pid'] > 1 and p.get('agent_kind') not in ('codex', 'claude') for p in processes)
+            and len({p['pid'] for p in processes}) == len(processes), 'ambiguous_foreground_group')
+    agys = [p for p in processes if p.get('executable') == agy_binary]
     require(len(agys) == 1, 'no_verified_foreground')
     leader = agys[0]
-    leader_pid = leader.get('pid')
+    require(leader['pid'] == fg_pgid, 'protected_or_ambiguous')
+    return leader
+
+
+def select_agy_process(guard, terminal, agy_binary, wire=None):
+    """Only a fresh terminal observation can prove the entire current group."""
+    leader = _snapshot_leader(terminal, agy_binary)
+    processes = terminal['processes']
+    fg_pgid = terminal['foreground_pgid']
+    leader_pid = leader['pid']
     leader_birth = leader.get('birth')
-    require(type(leader_pid) is int and leader_pid == fg_pgid, 'protected_or_ambiguous')
     if len(processes) > 1:
         native_info = getattr(guard, 'native_info', None)
         require(callable(native_info), 'ambiguous_foreground_group')
@@ -319,7 +617,7 @@ def select_agy_process(guard, terminal, agy_binary, wire=None):
     return leader
 
 
-def observation(guard, endpoint, row, wire, *, reconciling=False):
+def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset=None):
     import ccc_codex_queue as queue
     require(row['cmux_surface_id'] == endpoint['cmux_surface_id']
             and row['cmux_workspace_id'] == endpoint['cmux_workspace_id']
@@ -336,7 +634,7 @@ def observation(guard, endpoint, row, wire, *, reconciling=False):
     agy_binary = guard.guard_config.get('agy_binary')
     proc = select_agy_process(guard, current, agy_binary, wire)
     prev = row['native_terminal_observation']
-    prev_proc = select_agy_process(guard, prev, agy_binary, wire)
+    prev_proc = _snapshot_leader(prev, agy_binary)
     require(proc == prev_proc and all(current.get(k) == prev.get(k) for k in (
         'binding', 'tty', 'foreground_pgid', 'shell_pid', 'server_handoff')), 'process_changed')
     require(proc['pid'] != wire.PROTECTED_PID and endpoint['cmux_surface_id'] != wire.PROTECTED_SURFACE
@@ -353,7 +651,8 @@ def observation(guard, endpoint, row, wire, *, reconciling=False):
     require(stat.S_ISREG(info.st_mode) and info.st_uid in (os.geteuid(), 0) and not info.st_mode & 0o022
             and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
             'binary_changed')
-    proof = native(real, queue.process_writable_files(proc['pid'], identities=True))
+    proof = native(real, queue.process_writable_files(proc['pid'], identities=True),
+                   min_offset=min_log_offset)
     require(real == guard.process(proc['pid']), 'generation_changed')
     # A stale Herdr display SID can outlive a CLI. Only the unique current
     # presence lock, active log, argv and foreground process may establish identity.
@@ -365,7 +664,7 @@ def observation(guard, endpoint, row, wire, *, reconciling=False):
 def _candidate_with_transcript(guard, endpoint, row, wire):
     card = card_read(guard, endpoint, row, wire)
     identity, position, log, transcript = observation(guard, endpoint, row, wire)
-    event = provenance(log, identity['sid'], card)
+    event = provenance(log, identity['sid'], card, transcript)
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     require(card_read(guard, endpoint, row, wire) == card, 'screen_changed')
     return dict(event, native=identity, position=position), transcript
@@ -375,7 +674,7 @@ def candidate(guard, endpoint, row, wire):
     return _candidate_with_transcript(guard, endpoint, row, wire)[0]
 
 
-def has_real_progress(transcript, start_end, end_end):
+def has_real_progress(transcript, start_end, end_end, *, previous=None):
     """Return True only if the same-file transcript window proves a DONE MODEL step."""
     if end_end <= start_end:
         return False
@@ -385,6 +684,12 @@ def has_real_progress(transcript, start_end, end_end):
         return False
     rel_start = start_end - offset
     rel_end = min(len(data), end_end - offset)
+    if previous is not None:
+        if rel_start <= 0 or data[rel_start-1:rel_start] != b'\n' or end_end > offset + len(data):
+            return False
+        prior = data[:rel_start].splitlines()
+        if not prior or digest(prior[-1]) != previous['last']:
+            return False
     if rel_end <= rel_start:
         return False
     for raw in data[rel_start:rel_end].splitlines():
@@ -414,11 +719,13 @@ def consecutive_backoff_seconds(attempts, sid, transcript, current_pos):
     pin_list = list(transcript[0])
     for item in prior:
         same_file = item['native']['transcript'] == pin_list
-        if same_file and has_real_progress(transcript, item['position']['end'], next_end):
+        if not same_file:
+            streak = min(len(CONSECUTIVE_BACKOFF), len(prior))
+            break
+        if has_real_progress(transcript, item['position']['end'], next_end, previous=item['position']):
             break
         streak += 1
-        if same_file:
-            next_end = item['position']['end']
+        next_end = item['position']['end']
     if streak == 0:
         return 0, 0.0
     delay = CONSECUTIVE_BACKOFF[min(streak - 1, len(CONSECUTIVE_BACKOFF) - 1)]
@@ -474,16 +781,46 @@ def event_key(ev):
     return digest((ev['native']['sid'] + '/' + ev['trajectory'] + '/' + str(ev['index'])).encode())
 
 
+def proven_unwritten(attempt):
+    return (attempt.get('phase') == 'intent' and attempt.get('wire_requests') == 0
+            and attempt.get('input_operations') == 0 and 'write_started_at' not in attempt
+            and all(w.get('phase') == 'intent' and w.get('input_operations') == 0
+                    and w.get('wire_requests') == 0 and 'write_started_at' not in w
+                    and 'host_response' not in w for w in attempt.get('wire_subattempts', []))
+            and 'host_response' not in attempt and 'received_at' not in attempt)
+
+
 def panel(guard, row, wire, ledger, save):
     ep = wire.endpoint_for(guard.config, row['session'])
-    leader = select_agy_process(guard, row['native_terminal_observation'], guard.guard_config.get('agy_binary'), wire)
+    leader = _snapshot_leader(row['native_terminal_observation'], guard.guard_config.get('agy_binary'))
     attempts = ledger['attempts']
-    pending = [a for a in attempts.values() if a['key'] == row['key']
-               and a['phase'] in ('intent', 'submitted', 'write_unknown')]
+    # A crash before the first request can leave an unwritten intent on a
+    # retired pane. Resolve it by SID, without transferring any write authority.
+    pending = [a for a in attempts.values() if a['phase'] == 'intent' or (
+        a['key'] == row['key'] and a['phase'] in ('submitted', 'write_unknown'))]
+    if pending:
+        pending_floor = min((a['log_end'] for a in pending
+                             if a.get('key') == row['key'] and isinstance(a.get('log_end'), int)),
+                            default=None)
+        observed = observation(guard, ep, row, wire, reconciling=True,
+                               min_log_offset=pending_floor)
+        # A reused pane cannot acknowledge a different conversation. Its old
+        # attempt remains in the ledger and still blocks the original SID.
+        pending = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
+        retired = [a for a in attempts.values()
+                   if a['key'] == row['key'] and a['native']['sid'] != observed[0]['sid']
+                   and proven_unwritten(a)]
+        for item in retired:
+            item['phase'] = 'prewrite_refused'
+        if retired:
+            save()
     if pending:
         require(len(pending) == 1, 'ambiguous_pending')
         previous = pending[0]
-        observed = observation(guard, ep, row, wire, reconciling=True)
+        if proven_unwritten(previous):
+            previous['phase'] = 'prewrite_refused'
+            save()
+            return 'recovered_before_write'
         if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
                 and previous['binding'] == dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
                 and previous['processes'] == [leader]
@@ -556,19 +893,46 @@ def panel(guard, row, wire, ledger, save):
 
 def step(guard, snapshot, state, wire):
     path = state / LEDGER
+    marker = state / (LEDGER + '.initialized')
     report = snapshot['agy_524'] = dict(panels=[], input_operations=0, native_receipts=0)
     try:
+        initialized = marker.exists() or marker.is_symlink()
+        if initialized:
+            require(path.exists() and not marker.is_symlink() and marker.is_file()
+                    and marker.stat().st_size <= 128 and marker.read_bytes() == b'ccc-agy-524-v1\n',
+                    'missing_or_invalid_ledger')
         ledger = load(path)
+        if initialized or getattr(guard, 'agy_ledger_required', False):
+            require(bool(ledger['attempts']), 'missing_attempts')
+        if ledger['attempts']:
+            guard.agy_ledger_required = True
     except Exception:
         report['hold'] = 'ledger_unavailable'
         return
-    def save():
-        wire.atomic(path, ledger)
+    def mark_initialized():
+        # A missing ledger after first use must not look like a new installation.
+        if not marker.exists():
+            with marker.open('xb') as stream:
+                stream.write(b'ccc-agy-524-v1\n')
+                stream.flush()
+                os.fsync(stream.fileno())
         fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
+
+    def save():
+        wire.atomic(path, ledger)
+        guard.agy_ledger_required = True
+        mark_initialized()
+
+    if ledger['attempts'] and not marker.exists():
+        try:
+            mark_initialized()
+        except OSError:
+            report['hold'] = 'ledger_unavailable'
+            return
     for row in snapshot.get('panel_inventory', []):
         if not isinstance(row, dict):
             continue

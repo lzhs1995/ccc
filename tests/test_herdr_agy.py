@@ -302,7 +302,19 @@ class Agy524(unittest.TestCase):
         s=json.loads((instance/'state/status.json').read_bytes())
         self.assertIn('ccc_herdr_agy',s['loaded_dependencies'])
         self.assertEqual(s['agy_524']['input_operations'],0)
+        self.assertNotIn('hold', s['agy_524'])
+        info = self.exe.stat()  # The Mach-O fixture replaced the empty test stub.
+        self.g.guard_config['agy_pin'] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        self.assertEqual(self.tick(), 'submitted')
+        retained = {}
+        for name in (self.m.LEDGER, self.m.LEDGER + '.initialized'):
+            file = instance / 'state' / name
+            retained[file] = (self.home / name).read_bytes()
+            file.write_bytes(retained[file])
+            file.chmod(0o600)
         self.assertFalse(run('rollback')['active'])
+        for file, content in retained.items():
+            self.assertEqual(file.read_bytes(), content)
 
     def test_agent_status_done_allowed_while_working_blocked(self):
         self.pane['agent'] = 'agy'
@@ -411,6 +423,162 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'busy_or_dialog')
         self.assertFalse(self.sends)
 
+    def test_exited_helper_in_historical_snapshot_does_not_block_recovery(self):
+        import os
+        from unittest.mock import Mock
+        old = dict(pid=801, birth=[101, 0], executable='/bin/sleep', agent_kind=None)
+        self.row['native_terminal_observation'] = dict(self.terminal, processes=[old, self.proc])
+        def lookup(pid):
+            if pid == old['pid']:
+                raise RuntimeError('Incomplete native process identity')
+            return SimpleNamespace(pid=pid, ppid=731 if pid != 731 else 3, ids=[os.geteuid()],
+                start_sec=100 if pid == 731 else 104, start_usec=2 if pid == 731 else 0,
+                misc=[0, 731, 0, 109, 731])
+        self.g.native_info = Mock(side_effect=lookup)
+        self.terminal.update(processes=[self.proc, dict(old, pid=802, birth=[104, 0])])
+        with patch.object(self.m, '_child_reads_tty', return_value=False) as stdin:
+            self.assertEqual(self.tick(), 'submitted')
+            self.confirm()
+            self.terminal.update(processes=[self.proc, dict(old, pid=803, birth=[104, 0])])
+            self.assertEqual(self.tick(), 'native_received')
+            self.assertEqual({args[0][2] for args in stdin.call_args_list}, {802, 803})
+        self.assertNotIn(801, [args[0][0] for args in self.g.native_info.call_args_list])
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_stale_group_cannot_authorize_an_unverified_replacement(self):
+        import os
+        old = dict(pid=801, birth=[101, 0], executable='/bin/sleep', agent_kind=None)
+        self.row['native_terminal_observation'] = dict(self.terminal, processes=[self.proc, old])
+        def lookup(pid):
+            if pid == 801:
+                raise RuntimeError('Incomplete native process identity')
+            return SimpleNamespace(pid=pid, ppid=731, ids=[os.geteuid()],
+                start_sec=100 if pid == 731 else 102, start_usec=2 if pid == 731 else 0,
+                misc=[0, 731, 0, 109, 731])
+        self.g.native_info = lookup
+        replacement = dict(old, pid=802, birth=[102, 0])
+        self.terminal['processes'] = [self.proc, replacement]
+        with patch.object(self.m, '_child_reads_tty', return_value=True):
+            self.assertEqual(self.tick(), 'child_tty_input_active')
+        with patch.object(self.m, '_child_reads_tty', side_effect=[False, True]):
+            self.assertEqual(self.tick(), 'child_tty_input_active')
+        self.assertFalse(self.sends)
+        self.terminal.update(processes=[dict(self.proc, birth=[102, 0])])
+        self.assertEqual(self.tick(), 'process_changed')
+        self.terminal.update(processes=[self.proc], tty='different')
+        self.assertEqual(self.tick(), 'process_changed')
+        self.assertFalse(self.sends)
+
+    def test_unknown_with_exited_helper_stays_pending(self):
+        self.disconnect = True
+        self.tick()
+        self.row['native_terminal_observation'] = dict(self.terminal, processes=[self.proc,
+            dict(pid=801, birth=[101, 0], executable='/bin/sleep', agent_kind=None)])
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(len(self.sends), 1)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin PTY master inventory')
+    def test_unique_server_master_requires_complete_unambiguous_inventory(self):
+        import os, stat
+        native = self.queue
+        slave = os.makedev(16, 38)
+        master = os.makedev(15, 38)
+        dev = SimpleNamespace(st_mode=stat.S_IFCHR | 0o600, st_rdev=master)
+        def inventory(pid, flavor, arg, buf, size):
+            if buf is None:
+                return 16
+            buf[0], buf[1] = native._FdInfo(3, 1), native._FdInfo(5, 1)
+            return 16
+        good = ('/dev/ptmx', 3, True, master)
+        other = ('/dev/ptmx', 3, True, os.makedev(15, 39))
+        with (patch.object(self.w.os, 'stat', return_value=dev),
+              patch.object(native, '_proc_pidinfo', side_effect=inventory)):
+            with patch.object(self.w, '_pty_node', side_effect=[other, good]):
+                self.assertEqual(self.w._paired_master(native, 10, slave), 5)
+            for fds in ([good, good], [other, other], [other, ('/dev/alias', 3, True, master)],
+                        [other, ('/dev/ptmx', 1, True, master)], [good, RuntimeError('short')]):
+                with patch.object(self.w, '_pty_node', side_effect=fds), self.assertRaises(RuntimeError):
+                    self.w._paired_master(native, 10, slave)
+
+    def test_child_stdin_evidence(self):
+        import os
+        slave = os.makedev(16, 109)
+        self.g.native = self.queue
+        info = SimpleNamespace(pid=801, ppid=731, ids=[os.geteuid()], start_sec=104,
+            start_usec=0, misc=[0, 731, 0, slave, 731])
+        self.g.native_info = lambda pid: info
+        null = os.stat('/dev/null').st_rdev
+        base = ((0, 1), (1, 2))
+        def reads():
+            return self.m._child_reads_tty(self.g, self.w, 801, 'fixture', slave)
+        with (patch.object(self.m, '_fd_inventory', return_value=base),
+              patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, null))):
+            self.assertFalse(reads())
+        for fd, flags in ((3, 1), (3, 3), (10, 1)):
+            inventory = tuple(sorted((*base, (fd, 1))))
+            if fd == 3:
+                inventory = (*base, (3, 1))
+            with (patch.object(self.m, '_fd_inventory', return_value=inventory),
+                  patch.object(self.w, '_pty_node', side_effect=lambda n, pid, current_fd:
+                     ('/dev/fixture', flags, True, slave) if current_fd == fd
+                     else ('/dev/null', 3, True, null))):
+                self.assertTrue(reads())
+        with (patch.object(self.m, '_fd_inventory', return_value=(*base, (3, 1))),
+              patch.object(self.w, '_pty_node', side_effect=lambda n, pid, fd:
+                 ('/dev/tty', 1, True, slave) if fd == 3 else ('/dev/null', 3, True, null))):
+            self.assertTrue(reads())
+        with (patch.object(self.m, '_fd_inventory', return_value=(*base, (3, 1))),
+              patch.object(self.w, '_pty_node', side_effect=lambda n, pid, fd:
+                 ('/dev/fixture', 2, True, slave) if fd == 3 else ('/dev/null', 3, True, null))):
+            self.assertFalse(reads())
+        with (patch.object(self.m, '_fd_inventory', return_value=(*base, (3, 1))),
+              patch.object(self.w, '_pty_node', side_effect=lambda n, pid, fd:
+                 ('/dev/tty', 1, True, 99) if fd == 3 else ('/dev/null', 3, True, null))):
+            with self.assertRaisesRegex(self.m.Hold, 'child_stdin_unknown'):
+                reads()
+        for inventory in (base + ((3, 8),),):
+            with (patch.object(self.m, '_fd_inventory', return_value=inventory),
+                  patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, null))):
+                with self.assertRaisesRegex(self.m.Hold, 'child_stdin_unknown'):
+                    reads()
+        with (patch.object(self.m, '_fd_inventory', side_effect=[base, base + ((3, 6),)]),
+              patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, null))):
+            with self.assertRaisesRegex(self.m.Hold, 'child_stdin_unknown'):
+                reads()
+        with (patch.object(self.m, '_fd_inventory', return_value=base),
+              patch.object(self.w, '_pty_node', side_effect=RuntimeError('incomplete'))):
+            with self.assertRaisesRegex(self.m.Hold, 'child_stdin_unknown'):
+                reads()
+        changed = SimpleNamespace(pid=801, ppid=731, ids=[os.geteuid()], start_sec=104,
+            start_usec=1, misc=[0, 731, 0, slave, 731])
+        with (patch.object(self.m, '_fd_inventory', return_value=base),
+              patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, null)),
+              patch.object(self.g, 'native_info', side_effect=[info, changed])):
+            with self.assertRaisesRegex(self.m.Hold, 'child_stdin_unknown'):
+                reads()
+
+    def test_incomplete_stdin_inventory_blocks(self):
+        import ctypes
+        class FD(ctypes.Structure):
+            _fields_ = [('fd', ctypes.c_int32), ('kind', ctypes.c_uint32)]
+        def run(used, items):
+            def read(pid, flavor, arg, buf, size):
+                if buf is None:
+                    return 16
+                for index, (fd, kind) in enumerate(items):
+                    buf[index] = FD(fd, kind)
+                return used
+            native = SimpleNamespace(_FdInfo=FD, _proc_pidinfo=read)
+            return self.m._stdin_kind(native, 801)
+        for used in (0, -1, 5, 272):
+            with self.assertRaises(self.m.Hold):
+                run(used, [])
+        for items in ([(0, 6), (0, 1)], [(0, 6), (-1, 1)]):
+            with self.assertRaises(self.m.Hold):
+                run(16, items)
+        self.assertEqual(run(16, [(1, 1), (0, 6)]), 6)
+        self.assertIsNone(run(8, [(1, 1)]))
+
     def test_mcp_descendants_allowed_and_unrelated_sibling_refused(self):
         import os
         uid = os.geteuid()
@@ -433,8 +601,11 @@ class Agy524(unittest.TestCase):
         }
         self.g.native_info = lambda pid: parent_map[pid]
         self.g.native = self.queue
+        kind_pin = patch.object(self.m, '_child_reads_tty', return_value=False)
+        kind_pin.start()
+        self.addCleanup(kind_pin.stop)
         # Positive: AGY leader + MCP child + helper grandchild (none reading TTY fd 0)
-        with patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, 0)):
+        with patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, os.stat('/dev/null').st_rdev)):
             self.terminal['processes'] = [mcp, self.proc, helper]
             self.assertEqual(self.tick(), 'submitted')
             self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
@@ -463,8 +634,8 @@ class Agy524(unittest.TestCase):
             self.terminal['foreground_pgid'] = 700
             self.assertEqual(self.tick(), 'protected_or_ambiguous')
             self.terminal['foreground_pgid'] = 731
-        # Negative 6: descendant reading TTY fd 0 must be refused (child_tty_input_active)
-        with patch.object(self.w, '_pty_node', return_value=('/dev/fixture', 3, True, slave)):
+        # Negative 6: a descendant with readable TTY access must be refused.
+        with patch.object(self.m, '_child_reads_tty', return_value=True):
             self.terminal['processes'] = [mcp, self.proc]
             self.assertEqual(self.tick(), 'child_tty_input_active')
         self.assertEqual(len(self.sends), 1)
@@ -480,12 +651,13 @@ class Agy524(unittest.TestCase):
         shell_info = SimpleNamespace(pid=41887, ppid=1, ids=[uid], start_sec=100, start_usec=0, misc=[0, 0, 0, slave, 47200])
         agy_info = SimpleNamespace(pid=47200, ppid=41887, ids=[uid], start_sec=150, start_usec=0, misc=[0, 0, 0, slave, 47200])
         ep = {'socket': '/tmp/herdr.sock'}
-        procs = [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200}]
+        procs = [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200, 'executable': str(self.exe)}]
 
         def make_obs(argv, shell_birth_sec=100):
             sinfo = SimpleNamespace(**{**shell_info.__dict__, 'start_sec': shell_birth_sec})
             return SimpleNamespace(
                 native=self.queue,
+                guard_config={'agy_binary': str(self.exe)},
                 scope=SimpleNamespace(birth=lambda pid: [200, 0] if pid == 24342 else None),
                 process=lambda pid: {'pid': 24342, 'birth': [200, 0], 'argv': argv},
                 native_info=lambda pid: sinfo if pid == 41887 else agy_info,
@@ -522,11 +694,510 @@ class Agy524(unittest.TestCase):
               patch.object(self.w.os, 'getpgid', side_effect=lambda p: 41887 if p == 41887 else 47200),
               patch.object(self.w, '_pty_node', side_effect=agy_style_fds),
               patch.object(self.w, '_paired_master', return_value=5)):
-            codex_procs = [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200, 'agent_kind': 'codex'}]
-            with self.assertRaises(ValueError):
-                self.w._verify_handoff_terminal_ancestry(
-                    make_obs(handoff_argv), ep, server_info, 41887, 47200, codex_procs, 'ttys038',
-                )
+            proof = self.w._verify_handoff_terminal_ancestry(
+                make_obs(handoff_argv), ep, server_info, 41887, 47200, procs, 'ttys038')
+            self.assertEqual(proof['master_fd'], 5)
+            for non_agy in (
+                [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200, 'agent_kind': 'codex', 'executable': '/usr/local/bin/codex'}],
+                [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200, 'executable': '/usr/local/bin/other'}],
+            ):
+                with self.assertRaises(ValueError):
+                    self.w._verify_handoff_terminal_ancestry(
+                        make_obs(handoff_argv), ep, server_info, 41887, 47200, non_agy, 'ttys038',
+                    )
+
+    def test_distinct_sid_in_reused_pane_preserves_previous_unknown(self):
+        self.disconnect = True
+        self.tick()
+        path = self.home / self.m.LEDGER
+        attempts = self.m.load(path)['attempts']
+        item, = attempts.values()
+        self.assertEqual(item['phase'], 'write_unknown')
+        item['native']['sid'] = str(uuid.uuid4())
+        item['processes'][0]['pid'] += 1
+        old_key = self.m.event_key(item)
+        self.w.atomic(path, dict(schema='ccc-agy-524-v1', attempts={old_key: item}))
+        self.disconnect = False
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.m.load(path)['attempts'][old_key], item)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(len(self.sends), 2)
+
+    def test_moved_sid_retires_only_proven_unwritten_intent(self):
+        class PowerLoss(BaseException):
+            pass
+        with patch.object(self.w, 'submit_with_fallback', side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.tick()
+        path = self.home / self.m.LEDGER
+        data = self.m.load(path)
+        record, = data['attempts'].values()
+        record['key'] = record['binding']['key'] = '/fixture.sock#p1'
+        record['binding']['pane_id'] = 'p1'
+        record['processes'][0]['pid'] += 1
+        record['write_started_at'] = 1
+        self.w.atomic(path, data)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(self.m.load(path), data)
+        del record['write_started_at']
+        self.w.atomic(path, data)
+        self.assertEqual(self.tick(), 'recovered_before_write')
+        self.assertEqual(self.tick(), 'different_original')
+        self.assertFalse(self.sends)
+        self.confirm('manual')
+        self.paint(12)
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(len(self.sends), 1)
+        self.assertEqual(len(self.m.load(path)['attempts']), 2)
+
+    def test_reused_terminal_new_sid_retires_only_zero_request_intent(self):
+        class PowerLoss(BaseException):
+            pass
+        with patch.object(self.w, 'submit_with_fallback', side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.tick()
+        path = self.home / self.m.LEDGER
+        data = self.m.load(path)
+        record, = data['attempts'].values()
+        record['native']['sid'] = str(uuid.uuid4())
+        record['trajectory'] = str(uuid.uuid4())
+        old_key = self.m.event_key(record)
+        original_key = next(iter(data['attempts']))
+        del data['attempts'][original_key]
+        data['attempts'][old_key] = record
+        self.w.atomic(path, data)
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.m.load(path)['attempts'][old_key]['phase'], 'prewrite_refused')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_unrelated_pane_intent_is_unchanged(self):
+        class PowerLoss(BaseException):
+            pass
+        with patch.object(self.w, 'submit_with_fallback', side_effect=PowerLoss), self.assertRaises(PowerLoss):
+            self.tick()
+        path = self.home / self.m.LEDGER
+        record, = self.m.load(path)['attempts'].values()
+        record['native']['sid'] = str(uuid.uuid4())
+        record['key'] = record['binding']['key'] = '/fixture.sock#p1'
+        record['binding']['pane_id'] = 'p1'
+        other = self.m.event_key(record)
+        self.w.atomic(path, dict(schema='ccc-agy-524-v1', attempts={other: record}))
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.m.load(path)['attempts'][other], record)
+        self.assertEqual(len(self.sends), 1)
+
+    def test_stale_unknown_write_is_not_retired_for_new_sid(self):
+        self.disconnect = True
+        self.tick()
+        path = self.home / self.m.LEDGER
+        data = self.m.load(path)
+        record, = data['attempts'].values()
+        record['native']['sid'] = str(uuid.uuid4())
+        record['trajectory'] = str(uuid.uuid4())
+        old_key = self.m.event_key(record)
+        original_key = next(iter(data['attempts']))
+        del data['attempts'][original_key]
+        data['attempts'][old_key] = record
+        self.w.atomic(path, data)
+        self.disconnect = False
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.m.load(path)['attempts'][old_key]['phase'], 'write_unknown')
+
+    def test_missing_adopted_ledger_without_marker_stays_held(self):
+        self.g.agy_ledger_required = True
+        snap = dict(panel_inventory=[self.row], input_operations=4)
+        self.m.step(self.g, snap, self.home, self.w)
+        self.assertEqual(snap['agy_524'].get('hold'), 'ledger_unavailable')
+        self.assertEqual(snap['input_operations'], 4)
+        self.assertFalse(self.sends)
+        self.assertFalse((self.home / self.m.LEDGER).exists())
+
+    def test_double_loss_after_first_use_in_same_process(self):
+        self.assertEqual(self.tick(), 'submitted')
+        for name in (self.m.LEDGER, self.m.LEDGER + '.initialized'):
+            (self.home / name).unlink()
+        snap = dict(panel_inventory=[self.row])
+        self.m.step(self.g, snap, self.home, self.w)
+        self.assertEqual(snap['agy_524'].get('hold'), 'ledger_unavailable')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_clean_intent_recovers_but_uncertain_write_stays_held(self):
+        path = self.home / self.m.LEDGER
+        class StopBeforeWrite(BaseException):
+            pass
+        def end(*args, **kw):
+            raise StopBeforeWrite()
+        with patch.object(self.w, 'submit_with_fallback', end), self.assertRaises(StopBeforeWrite):
+            self.tick()
+        data = self.m.load(path)
+        item, = data['attempts'].values()
+        self.assertEqual(item['phase'], 'intent')
+        item['write_started_at'] = 1
+        self.w.atomic(path, data)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        del item['write_started_at']
+        self.w.atomic(path, data)
+        self.assertEqual(self.tick(), 'recovered_before_write')
+        self.assertEqual(self.tick(), 'refusal_backoff')
+        self.assertFalse(self.sends)
+
+    def test_conflicting_secondary_message(self):
+        line = 'E0101 12:02:03.123457 100 errorreport.go:282] '
+        initial = self.log.read_text()
+        secondary = self.error[len(self.m.PREFIX):]
+        self.log.write_text(initial + line + secondary.replace('generating and executing',
+                            'pre-invocation hook: context summarization') + '\n')
+        self.assertEqual(self.tick(), 'no_current_native_524')
+        self.assertFalse(self.sends)
+        self.log.write_text(initial + line + secondary + '\n')
+        self.assertEqual(self.tick(), 'submitted')
+
+    def test_receipt_requires_uninterrupted_submit(self):
+        self.assertEqual(self.tick(), 'submitted')
+        prefix = self.log.read_text()
+        self.confirm()
+        fwd = ('I0101 12:02:05.000000  100 conversation_manager.go:19] Forwarding user message to '
+               'conversation ' + self.sid + ' (items=1, media=0)\n')
+        send = fwd.replace('conversation_manager.go', 'server.go').replace('Forwarding', 'Sending')
+        for intervening in (self.submit.replace('status:OK', 'status:FAILED'),
+                            'E0101 12:02:04.000000  100 errorreport.go:1] other error\n',
+                            send.replace(self.sid, str(uuid.uuid4())), send + fwd, fwd + fwd):
+            self.log.write_text(prefix + intervening + self.submit)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_text(prefix + fwd + send + self.submit)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_progress_must_retain_prior_record(self):
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        data = self.m.load(self.home / self.m.LEDGER)['attempts']
+        step = dict(step_index=12, type='GENERIC', source='MODEL', status='DONE')
+        text = self.transcript.read_text() + json.dumps(step) + '\n'
+        for content, expected in ((text, 0), (text.replace('USER_INPUT', 'USER_OTHER', 1), 15)):
+            self.transcript.write_text(content)
+            proof = self.m.native(dict(argv=self.argv), self.files)
+            self.assertEqual(self.m.consecutive_backoff_seconds(data, self.sid, proof[3], proof[1])[0], expected)
+
+    def test_missing_prior_ledger_cannot_issue_another_payload(self):
+        self.assertEqual(self.tick(), 'submitted')
+        (self.home / self.m.LEDGER).unlink()
+        snap = dict(panel_inventory=[self.row], input_operations=3)
+        self.m.step(self.g, snap, self.home, self.w)
+        self.assertEqual(snap['agy_524'].get('hold'), 'ledger_unavailable')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_legacy_ledger_is_marked_without_overwriting_attempts(self):
+        self.assertEqual(self.tick(), 'submitted')
+        marker = self.home / (self.m.LEDGER + '.initialized')
+        marker.unlink()
+        path = self.home / self.m.LEDGER
+        before = path.stat().st_ino, path.read_bytes()
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertTrue(marker.is_file())
+        self.assertEqual(before, (path.stat().st_ino, path.read_bytes()))
+        self.w.atomic(path, dict(schema='ccc-agy-524-v1', attempts={}))
+        snap = dict(panel_inventory=[self.row], input_operations=3)
+        self.m.step(self.g, snap, self.home, self.w)
+        self.assertEqual(snap['agy_524']['hold'], 'ledger_unavailable')
+        self.assertEqual(len(self.sends), 1)
+
+    def sequence_fixture(self, *, burst=False, summary=False):
+        from datetime import datetime, timezone, timedelta
+        start = datetime(2024, 1, 1, 12, 0, 0)
+
+        def at(seconds):
+            return start + timedelta(seconds=seconds)
+
+        def step(index, seconds, kind, source, status='DONE'):
+            stamp = at(seconds).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            return dict(step_index=index, created_at=stamp, type=kind, source=source, status=status)
+
+        def failure(seconds, stage):
+            stamp = at(seconds).strftime('%m%d %H:%M:%S')
+            return f'E{stamp}.123456  100 errorreport.go:282] {stage}\n'
+
+        first = self.error
+        if summary:
+            self.error = first.replace('generating and executing', 'pre-invocation hook: context summarization')
+        rows = [step(1, 0, 'USER_INPUT', 'USER_EXPLICIT'), step(2, 10, 'GENERIC', 'MODEL', 'RUNNING'),
+                step(4, 30, 'SYSTEM_MESSAGE', 'SYSTEM'), step(5, 31, 'PLANNER_RESPONSE', 'MODEL')]
+        errors = [failure(30, first)]
+        if burst:
+            seconds = (11, 14, 17, 22, 30)
+            errors[:0] = [failure(i, first) for i in (11, 14, 17, 22, 26)]
+            notices = []
+            for n, when in enumerate(seconds, 4):
+                notice = step(n, 30, 'SYSTEM_MESSAGE', 'SYSTEM')
+                timestamp = at(when).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                notice['content'] = (
+                    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. '
+                    'It is provided by the system as important information to pay attention to.\n\n'
+                    '<SYSTEM_MESSAGE>\n[Message] timestamp=' + timestamp + ' sender=system '
+                    'priority=MESSAGE_PRIORITY_HIGH content=The subagent test with id "'
+                    + str(uuid.uuid4()) + '" encountered an error and has either stopped or failed '
+                    'to start execution: ' + first + '\n</SYSTEM_MESSAGE>')
+                notices.append(notice)
+            rows = rows[:2] + notices + [dict(rows[3], step_index=9)]
+        else:
+            rows += [step(7, 40, 'SYSTEM_MESSAGE', 'SYSTEM'), step(8, 42, 'GENERIC', 'MODEL')]
+            errors.append(failure(40, first))
+        errors.append(failure(60, self.error))
+        self.paint(rows[-1]['step_index'] + 1, wrap=summary)
+        self.write_sequence(rows, errors)
+        return rows, errors
+
+    def write_sequence(self, rows, errors):
+        self.transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.log.write_text(self.submit + ''.join(errors))
+
+    def test_sequence_one_input_then_receipt(self):
+        self.sequence_fixture()
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.tick()
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_sequence_burst_then_summary_fallback(self):
+        self.sequence_fixture(burst=True, summary=True)
+        self.fallback = True
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(self.sends, [('pane.send_input', '任务请继续')])
+
+    def test_sequence_does_not_cross_veto_submit_or_stale_card(self):
+        rows, errors = self.sequence_fixture()
+        for change in (errors[0].replace('524', '503'), errors[0].replace('[]', '[1]'),
+                       self.submit.replace('status:OK', 'status:NO'), self.submit.replace(self.sid, str(uuid.uuid4())),
+                       self.submit.replace(self.tid, str(uuid.uuid4())),
+                       'I0101 12:00:36.000000  100 server.go:1] Sending user message to conversation '
+                       + self.sid + ' (items=1, media=0)\n'):
+            with self.subTest(change=change):
+                self.write_sequence(rows, [errors[0], change] + errors[1:])
+                self.tick()
+                self.assertFalse(self.sends)
+        for mismatch in (errors[-1].replace('generating and executing', 'pre-invocation hook: context summarization'),
+                         errors[-1].replace('12:01:00', '12:00:41'), errors[1]):
+            self.write_sequence(rows, errors[:-1] + [mismatch])
+            self.tick()
+            self.assertFalse(self.sends)
+        self.write_sequence(rows, errors)
+        self.frame = self.frame.replace('-9', '-8')
+        self.tick()
+        self.assertFalse(self.sends)
+
+    def test_sequence_requires_timed_system_wakes_and_completed_model_work(self):
+        rows, errors = self.sequence_fixture()
+        for n, change in [(0, {'source': 'SYSTEM'}), (0, {'created_at': rows[1]['created_at']}),
+                          (1, {'created_at': 'bad'}), (2, {'type': 'GENERIC'}), (2, {'status': 'RUNNING'}),
+                          (2, {'source': 'MODEL'}), (2, {'step_index': 3}), (2, {'created_at': rows[3]['created_at']}),
+                          (3, {'status': 'RUNNING'}), (3, {'type': 'USER_INPUT'}), (4, {'step_index': 6}),
+                          (5, {'status': 'RUNNING'}), (5, {'source': 'USER'}), (5, {'step_index': True})]:
+            with self.subTest(row=n, change=change):
+                other = list(rows)
+                other[n] = dict(rows[n], **change)
+                self.write_sequence(other, errors)
+                self.tick()
+                self.assertFalse(self.sends)
+        for subset in (rows[1:], rows[:2] + rows[3:]):
+            self.write_sequence(subset, errors)
+            self.tick()
+            self.assertFalse(self.sends)
+
+    def test_sequence_unmatched_batch_or_early_progress(self):
+        rows, errors = self.sequence_fixture(burst=True)
+        for old, new in [('sender=system', 'sender=user'), ('524', '503'),
+                         ('generating and executing', 'pre-invocation hook: context summarization')]:
+            other = list(rows)
+            other[3] = dict(rows[3], content=rows[3]['content'].replace(old, new))
+            self.write_sequence(other, errors)
+            self.tick()
+            self.assertFalse(self.sends)
+        self.write_sequence(rows, errors[:1] + errors)
+        self.tick()
+        self.assertFalse(self.sends)
+        self.write_sequence(rows, errors[:4] + errors[5:])
+        self.tick()
+        self.assertFalse(self.sends)
+        for notice in rows[2:-1]:
+            notice['content'] = 'unrelated message'
+        self.write_sequence(rows, errors)
+        self.tick()
+        self.assertFalse(self.sends)
+        rows, errors = self.sequence_fixture()
+        rows[-2]['created_at'] = rows[-2]['created_at'].replace('Z', '.010Z')
+        rows[-1]['created_at'] = rows[-2]['created_at'].replace('.010', '.050')
+        self.write_sequence(rows, errors)
+        self.tick()
+        self.assertFalse(self.sends)
+
+    def test_sequence_prewrite_draft_and_changed_history(self):
+        rows, errors = self.sequence_fixture()
+        original = self.request
+
+        def edit(*args, **kwargs):
+            if args[2] == 'agent.prompt':
+                rows[1]['content'] = 'changed intermediate step'
+                self.write_sequence(rows, errors)
+            return original(*args, **kwargs)
+
+        with patch.object(self.w, 'request', edit):
+            self.assertEqual(self.tick(), 'changed_before_write')
+        self.assertFalse(self.sends)
+        self.frame = self.frame.replace('>', '> draft')
+        self.assertEqual(self.tick(), 'draft_or_unknown')
+        self.assertFalse(self.sends)
+
+    def test_sequence_unknown_never_falls_back(self):
+        self.sequence_fixture(burst=True)
+        self.disconnect = True
+        self.tick()
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.confirm('other text')
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_sequence_rejects_unresolved_last_step(self):
+        rows, errors = self.sequence_fixture()
+        for kind, source, status in [('GENERIC', 'MODEL', 'RUNNING'), ('GENERIC', 'MODEL', 'ERROR'),
+                                     ('TOOL_CALL', 'MODEL', 'RUNNING'), ('TOOL_CALL', 'MODEL', 'DONE'),
+                                     ('ERROR_MESSAGE', 'SYSTEM', 'DONE'), ('SYSTEM_MESSAGE', 'SYSTEM', 'DONE')]:
+            with self.subTest(kind=kind, source=source, status=status):
+                self.paint(10)
+                self.write_sequence(rows + [dict(rows[-1], step_index=9, type=kind, source=source,
+                                                 status=status)], errors)
+                with self.assertRaisesRegex(self.m.Hold, '^unproven_524_sequence$'):
+                    self.m.candidate(self.g, self.ep, self.row, self.w)
+                self.assertFalse(self.sends)
+
+    def test_sequence_rejects_unmatched_system_error_notices(self):
+        batch, _ = self.sequence_fixture(burst=True)
+        rows, errors = self.sequence_fixture()
+        for status in ('503', '524'):
+            with self.subTest(status=status):
+                notice = dict(batch[2], step_index=8, created_at=rows[-1]['created_at'],
+                              content=batch[2]['content'].replace('524', status))
+                self.paint(10)
+                self.write_sequence(rows[:-1] + [notice, dict(rows[-1], step_index=9)], errors)
+                with self.assertRaisesRegex(self.m.Hold, '^unproven_524_sequence$'):
+                    self.m.candidate(self.g, self.ep, self.row, self.w)
+                self.assertFalse(self.sends)
+
+    def test_sequence_same_second_ambiguous_parent(self):
+        rows, errors = self.sequence_fixture(burst=True)
+        errors[4] = errors[4].replace('12:00:26', '12:00:30')
+        errors[5] = errors[5].replace('.123456', '.999999')
+        self.write_sequence(rows, errors)
+        self.assertEqual(self.tick(), 'unproven_524_sequence')
+        self.assertFalse(self.sends)
+
+    def test_sequence_running_before_next_failure_with_completed_work(self):
+        rows, errors = self.sequence_fixture()
+        # An interrupted intermediate step may remain RUNNING. A completed
+        # MODEL step must still precede the next gap and end the whole chain.
+        rows.insert(4, dict(rows[3], step_index=6, type='GENERIC', status='RUNNING'))
+        rows[-2]['step_index'] = 8
+        rows[-1]['step_index'] = 9
+        self.paint(10)
+        self.write_sequence(rows, errors)
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_status_tray_timer_and_tasks_footer_allowed_and_unsafe_tray_refused(self):
+        rule = color(8, '─' * 60)
+        timer_row = '  \x1b[0m\x1b[38;5;3m●\x1b[0m [23:00:26] \x1b[0m\x1b[38;5;12m5m timer\x1b[0m \x1b[0m\x1b[38;5;3mrunning\x1b[0m'
+        subagent_row = '  \x1b[0m\x1b[38;5;220m●\x1b[0m Agent(self: Judge)\x1b[0m\x1b[38;5;8m · Gemini 4 Neon\x1b[0m'
+        card = [color(1, '⚠ ' + self.error), color(8, 'Error ID: ' + self.tid + '-10'), '']
+        # Positive 1: timer status tray + · 1 task(s) · /tasks footer layout
+        self.frame = '\r\n'.join(card + [
+            rule, color(12, '>'), rule, timer_row, rule,
+            color(8, '? for shortcuts    ') + '\x1b[2mGemini 4 Neon · medium · 1 task(s) · /tasks\x1b[0m',
+        ])
+        self.assertEqual(self.m.screen(self.frame), ('generation', self.tid, 10))
+        # Positive 2: 1-line status tray with plain footer (no · 1 task(s)) & multi-line subagent tray
+        for tray, footer_extra in (
+            ([timer_row], ''),
+            ([timer_row, subagent_row], ' · 1 task(s) · /tasks · 1 subagent(s)'),
+        ):
+            frame = '\r\n'.join(card + [
+                rule, color(12, '>'), rule, *tray, rule,
+                color(8, '? for shortcuts    ') + f'\x1b[2mGemini 4 Neon · medium{footer_extra}\x1b[0m',
+            ])
+            self.assertEqual(self.m.screen(frame), ('generation', self.tid, 10))
+        # Negative 1: draft inside composer above tray MUST still be refused
+        draft_frame = '\r\n'.join(card + [
+            rule, color(12, '> unsent'), rule, timer_row, rule,
+            color(8, '? for shortcuts    ') + '\x1b[2mGemini 4 Neon · medium · 1 task(s) · /tasks\x1b[0m',
+        ])
+        with self.assertRaisesRegex(self.m.Hold, '^draft_or_unknown$'):
+            self.m.screen(draft_frame)
+        # Negative 2: uncolored interactive menu OR same-color confirmation prompt inside tray MUST be refused
+        for bad_row in (
+            '❯ 1. Yes',
+            '  \x1b[0m\x1b[38;5;3m●\x1b[0m Confirm destructive action? [y/N]',
+            '  \x1b[0m\x1b[38;5;3m●\x1b[0m Waiting for approval',
+        ):
+            bad_tray = '\r\n'.join(card + [
+                rule, color(12, '>'), rule, bad_row, rule,
+                color(8, '? for shortcuts    ') + '\x1b[2mGemini 4 Neon · medium · 1 task(s) · /tasks\x1b[0m',
+            ])
+            with self.assertRaisesRegex(self.m.Hold, '^draft_or_unknown$'):
+                self.m.screen(bad_tray)
+        # Negative 3: esc to cancel footer with tray MUST be refused
+        busy_frame = '\r\n'.join(card + [
+            rule, color(12, '>'), rule, timer_row, rule,
+            color(8, 'esc to cancel      ') + '\x1b[2mGemini 4 Neon · medium · 1 task(s) · /tasks\x1b[0m',
+        ])
+        with self.assertRaisesRegex(self.m.Hold, '^busy_or_dialog$'):
+            self.m.screen(busy_frame)
+        # End-to-end submission works with timer status tray frame
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_artifact_banner_above_composer_allowed_and_plain_text_refused(self):
+        rule = color(8, '─' * 60)
+        card = [color(1, '⚠ ' + self.error), color(8, 'Error ID: ' + self.tid + '-10'), '']
+        footer = color(8, '? for shortcuts    ') + '\x1b[2mGemini 4 Neon · medium\x1b[0m'
+        for banner in (
+            '          \x1b[0m\x1b[1m\x1b[38;5;3m1 artifact · /artifact to review\x1b[0m',
+            '          \x1b[0m\x1b[1m\x1b[38;5;3m3 artifacts · /artifact to review\x1b[0m',
+        ):
+            frame = '\r\n'.join(card + [banner, rule, color(12, '>'), rule, footer])
+            self.assertEqual(self.m.screen(frame), ('generation', self.tid, 10))
+        # Uncolored or arbitrary text above composer must NOT be skipped
+        for bad in (
+            '          1 artifact · /artifact to review',
+            '  Normal reply text after old error',
+        ):
+            frame = '\r\n'.join(card + [bad, rule, color(12, '>'), rule, footer])
+            with self.assertRaisesRegex(self.m.Hold, '^no_latest_error_id$'):
+                self.m.screen(frame)
+
+    def test_telemetry_over_4mb_expands_to_32mb_lookback(self):
+        noise = 'E0101 12:01:00.000000 71 client.go:148] Post "https://play.googleapis.com/log": dial tcp: no such host\n'
+        # Case 1: ~4.3 MiB of telemetry between submit and 524 (> 4 MiB default tail)
+        filler = noise * 43000
+        err_line = 'E0101 12:02:03.123456    100 errorreport.go:282] ' + self.error + '\n'
+        self.log.write_text(self.submit + filler + err_line)
+        self.assertGreater(self.log.stat().st_size, self.m.LOG_TAIL_LIMIT)
+        self.assertEqual(self.tick(), 'submitted')
+        # Case 2: ~4.5 MiB of telemetry appended AFTER 524 and BEFORE receipt arrives -> receipt MUST still verify!
+        with self.log.open('a') as f:
+            f.write(noise * 45000)
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
+    def test_telemetry_over_4mb_after_524_before_detection_still_submits(self):
+        noise = 'E0101 12:03:00.000000 71 client.go:148] Post "https://play.googleapis.com/log": dial tcp: no such host\n'
+        err_line = 'E0101 12:02:03.123456    100 errorreport.go:282] ' + self.error + '\n'
+        # ~4.5 MiB of telemetry written AFTER the 524 error -> 4 MiB tail has ZERO events!
+        self.log.write_text(self.submit + err_line + noise * 45000)
+        self.assertGreater(self.log.stat().st_size, self.m.LOG_TAIL_LIMIT)
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
 
 if __name__ == '__main__':
     unittest.main()
