@@ -411,5 +411,122 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'busy_or_dialog')
         self.assertFalse(self.sends)
 
+    def test_mcp_descendants_allowed_and_unrelated_sibling_refused(self):
+        import os
+        uid = os.geteuid()
+        slave = os.makedev(16, 109)
+        def info(pid, ppid, sec, usec=0, tdev=slave, tpgid=731):
+            return SimpleNamespace(pid=pid, ppid=ppid, ids=[uid], start_sec=sec, start_usec=usec,
+                                   misc=[0, 0, 0, tdev, tpgid])
+        mcp = dict(executable='/usr/local/bin/node', birth=[101, 0], pid=801, agent_kind=None)
+        helper = dict(executable='/bin/sleep', birth=[102, 0], pid=802, agent_kind=None)
+        parent_map = {
+            731: info(731, 3, 100, 2),
+            801: info(801, 731, 101, 0),
+            802: info(802, 801, 102, 0),
+            803: info(803, 801, 103, 0),
+            804: info(804, 731, 90, 0),    # older than leader -> PID reuse!
+            805: info(805, 806, 104, 0),   # cycle 805 <-> 806
+            806: info(806, 805, 104, 0),
+            900: info(900, 50, 103, 0),
+            50: info(50, 1, 50, 0),
+        }
+        self.g.native_info = lambda pid: parent_map[pid]
+        self.g.native = self.queue
+        # Positive: AGY leader + MCP child + helper grandchild (none reading TTY fd 0)
+        with patch.object(self.w, '_pty_node', return_value=('/dev/null', 3, True, 0)):
+            self.terminal['processes'] = [mcp, self.proc, helper]
+            self.assertEqual(self.tick(), 'submitted')
+            self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+            # Ledger must still pin only the single AGY leader
+            a, = self.m.load(self.home / self.m.LEDGER)['attempts'].values()
+            self.assertEqual(a['processes'], [self.proc])
+            # Transient grandchild rotation (802 -> 803) must NOT break reconciliation
+            self.terminal['processes'] = [mcp, self.proc, dict(helper, pid=803, birth=[103, 0])]
+            self.confirm()
+            self.assertEqual(self.tick(), 'native_received')
+            # Negative 1: unrelated sibling in same pgid must be refused
+            self.paint(index=12)
+            self.terminal['processes'] = [self.proc, dict(executable='/bin/zsh', birth=[103, 0], pid=900, agent_kind=None)]
+            self.assertEqual(self.tick(), 'ambiguous_foreground_group')
+            # Negative 2: PID reuse (child older than leader) must be refused
+            self.terminal['processes'] = [self.proc, dict(executable='/usr/local/bin/node', birth=[90, 0], pid=804, agent_kind=None)]
+            self.assertEqual(self.tick(), 'ambiguous_foreground_group')
+            # Negative 3: parent cycle must be refused
+            self.terminal['processes'] = [self.proc, dict(executable='/usr/local/bin/node', birth=[104, 0], pid=805, agent_kind=None)]
+            self.assertEqual(self.tick(), 'ambiguous_foreground_group')
+            # Negative 4: sibling codex/claude must be refused even if descendant
+            self.terminal['processes'] = [self.proc, dict(executable='/usr/local/bin/codex', birth=[101, 0], pid=801, agent_kind='codex')]
+            self.assertEqual(self.tick(), 'ambiguous_foreground_group')
+            # Negative 5: AGY not foreground_pgid leader must be refused
+            self.terminal['processes'] = [self.proc]
+            self.terminal['foreground_pgid'] = 700
+            self.assertEqual(self.tick(), 'protected_or_ambiguous')
+            self.terminal['foreground_pgid'] = 731
+        # Negative 6: descendant reading TTY fd 0 must be refused (child_tty_input_active)
+        with patch.object(self.w, '_pty_node', return_value=('/dev/fixture', 3, True, slave)):
+            self.terminal['processes'] = [mcp, self.proc]
+            self.assertEqual(self.tick(), 'child_tty_input_active')
+        self.assertEqual(len(self.sends), 1)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin PTY proof')
+    def test_handoff_import_pty_proof_positive_and_negative(self):
+        import os, stat as stat_mod
+        uid = os.getuid()
+        slave = os.makedev(16, 38)
+        server_info = {'pid': 24342, 'birth': [200, 0]}
+        handoff_argv = ['/opt/homebrew/bin/herdr', 'server', '--handoff-import', '/tmp/herdr-handoff-14996.sock', '14996-1']
+        normal_argv = ['/opt/homebrew/bin/herdr', 'server']
+        shell_info = SimpleNamespace(pid=41887, ppid=1, ids=[uid], start_sec=100, start_usec=0, misc=[0, 0, 0, slave, 47200])
+        agy_info = SimpleNamespace(pid=47200, ppid=41887, ids=[uid], start_sec=150, start_usec=0, misc=[0, 0, 0, slave, 47200])
+        ep = {'socket': '/tmp/herdr.sock'}
+        procs = [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200}]
+
+        def make_obs(argv, shell_birth_sec=100):
+            sinfo = SimpleNamespace(**{**shell_info.__dict__, 'start_sec': shell_birth_sec})
+            return SimpleNamespace(
+                native=self.queue,
+                scope=SimpleNamespace(birth=lambda pid: [200, 0] if pid == 24342 else None),
+                process=lambda pid: {'pid': 24342, 'birth': [200, 0], 'argv': argv},
+                native_info=lambda pid: sinfo if pid == 41887 else agy_info,
+            )
+
+        fake_dev = SimpleNamespace(st_mode=stat_mod.S_IFCHR | 0o620, st_rdev=slave)
+        with (patch.object(self.w.os, 'stat', return_value=fake_dev),
+              patch.object(self.w.os, 'getsid', return_value=41887),
+              patch.object(self.w.os, 'getpgid', side_effect=lambda p: 41887 if p == 41887 else 47200),
+              patch.object(self.w, '_pty_node', return_value=('/dev/ttys038', 3, True, slave)),
+              patch.object(self.w, '_paired_master', return_value=5)):
+            proof = self.w._verify_handoff_terminal_ancestry(
+                make_obs(handoff_argv), ep, server_info, 41887, 47200, procs, 'ttys038',
+            )
+            self.assertEqual(proof['master_fd'], 5)
+            self.assertEqual(proof['shell_pid'], 41887)
+            # Normal non-handoff server must be rejected
+            with self.assertRaises(ValueError):
+                self.w._verify_handoff_terminal_ancestry(
+                    make_obs(normal_argv), ep, server_info, 41887, 47200, procs, 'ttys038',
+                )
+            # Shell newer than server must be rejected
+            with self.assertRaises(ValueError):
+                self.w._verify_handoff_terminal_ancestry(
+                    make_obs(handoff_argv, shell_birth_sec=250), ep, server_info, 41887, 47200, procs, 'ttys038',
+                )
+        # Codex leader MUST still require fd 1 on slave PTY (not relaxed like AGY)
+        def agy_style_fds(native, pid, fd):
+            if pid == 47200 and fd == 1:
+                return ('/tmp/cli.log', 2, False, 0)
+            return ('/dev/ttys038', 3, True, slave)
+        with (patch.object(self.w.os, 'stat', return_value=fake_dev),
+              patch.object(self.w.os, 'getsid', return_value=41887),
+              patch.object(self.w.os, 'getpgid', side_effect=lambda p: 41887 if p == 41887 else 47200),
+              patch.object(self.w, '_pty_node', side_effect=agy_style_fds),
+              patch.object(self.w, '_paired_master', return_value=5)):
+            codex_procs = [{'pid': 47200, 'birth': [150, 0], 'pgid': 47200, 'agent_kind': 'codex'}]
+            with self.assertRaises(ValueError):
+                self.w._verify_handoff_terminal_ancestry(
+                    make_obs(handoff_argv), ep, server_info, 41887, 47200, codex_procs, 'ttys038',
+                )
+
 if __name__ == '__main__':
     unittest.main()

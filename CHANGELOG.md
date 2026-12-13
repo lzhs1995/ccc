@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8
+
+- Authenticate imported PTYs after Herdr `0.9.5+` `--handoff-import` server upgrades inside `terminal_program_observation` (`ccc_herdr_guard`) using Darwin kernel `/dev/ptmx` master-to-slave descriptor proof (verifying shell `ppid == 1`, `shell_birth < server_birth`, shell `fd 0/1`, unique server `/dev/ptmx` master, and foreground leader `fd 0` since `agy.real` redirects `fd 1/2` to `cli-*.log`), restoring full AGY coverage on hot-upgraded Herdr sessions.
+- Allow AGY foreground process groups that include descendant MCP/helper subprocesses (`ccc_herdr_agy.select_agy_process`) when there is exactly one `agy_binary` group leader (`pid == foreground_pgid`) and every sibling in the group is verified as its same-UID strict descendant, while rejecting unrelated or non-descendant processes and pinning the single leader generation in `herdr-agy-input-ledger.json`.
+
 ## 0.3.7
 
 - Add opt-in Antigravity CLI (`agy.real`) continuation under authenticated Herdr panes (`--agy-524 <AGY_BINARY>`, default off for public installs) with a strict 2-entry `Error 524 Origin Time-out` allowlist (`pre-invocation hook: context summarization` and `generating and executing`), fixed continuation prompt `任务请继续`, independent ledger (`herdr-agy-input-ledger.json`), and native `USER_INPUT` + `SEND_USER_CASCADE_MESSAGE_LATENCY` receipt verification (`ccc_herdr_agy`, `ccc_herdr_production187`, `manage.py`).

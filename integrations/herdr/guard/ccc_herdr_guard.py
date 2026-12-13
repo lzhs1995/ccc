@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager, closing
 import copy
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -774,6 +775,115 @@ def native_terminal_name(observer, process):
     return name
 
 
+def _pty_node(native, pid, fd):
+    """Read Darwin vnode_info.vi_stat mode and vst_rdev for an open descriptor."""
+    info = native._VnodeFdInfo()
+    size = ctypes.sizeof(info)
+    if native._proc_pidfdinfo(pid, fd, 2, ctypes.byref(info), size) != size:
+        raise RuntimeError('Incomplete PTY descriptor')
+    data = bytes(info.vnode)
+    mode = int.from_bytes(data[4:6], sys.byteorder)
+    device = int.from_bytes(data[116:120], sys.byteorder)
+    return os.fsdecode(info.path), info.openflags & 3, stat.S_ISCHR(mode), device
+
+
+def _paired_master(native, pid, slave):
+    """Verify server pid holds the unique /dev/ptmx master matching slave minor."""
+    master = os.stat('/dev/ptmx', follow_symlinks=False)
+    if (not stat.S_ISCHR(master.st_mode) or os.major(master.st_rdev) != 15
+            or os.major(slave) != 16):
+        raise RuntimeError('Unrecognized Darwin PTY devices')
+    needed = native._proc_pidinfo(pid, 1, 0, None, 0)
+    if not 0 < needed <= 8192 or needed % 8:
+        raise RuntimeError('Missing or excessive server descriptors')
+    fds = (native._FdInfo * (needed // 8 + 32))()
+    size = ctypes.sizeof(fds)
+    used = native._proc_pidinfo(pid, 1, 0, fds, size)
+    if not 0 < used < size or used % 8:
+        raise RuntimeError('Incomplete server descriptor inventory')
+    matches = []
+    for item in fds[:used // 8]:
+        if item.kind != 1:  # PROX_FDTYPE_VNODE
+            continue
+        path, flags, character, device = _pty_node(native, pid, item.fd)
+        if character and os.major(device) == 15 and os.minor(device) == os.minor(slave):
+            if path != '/dev/ptmx' or flags != 3 or item.fd < 0:
+                raise RuntimeError('Unexpected server PTY descriptor')
+            matches.append(item.fd)
+    if len(matches) != 1:
+        raise RuntimeError('Server PTY master missing or ambiguous')
+    return matches[0]
+
+
+def _verify_handoff_terminal_ancestry(observer, endpoint, server, shell, fg_pgid, processes, tty):
+    """Authenticate an imported PTY after Herdr --handoff-import via kernel master/slave proof."""
+    native = getattr(observer, 'native', None)
+    if (sys.platform != 'darwin' or native is None
+            or not callable(getattr(native, '_proc_pidinfo', None))
+            or not callable(getattr(native, '_proc_pidfdinfo', None))
+            or ctypes.sizeof(native._FdInfo) != 8
+            or ctypes.sizeof(native._VnodeFdInfo) != 1200):
+        raise ValueError('Terminal program is not a child of the original server')
+    server_proc = observer.process(server['pid'])
+    argv = server_proc.get('argv')
+    if (not _valid_herdr_server_argv(argv, endpoint['socket'])
+            or len(argv) != 5 or argv[2] != '--handoff-import'
+            or server_proc.get('birth') != server['birth']):
+        raise ValueError('Terminal program is not a child of the original server')
+    if type(shell) is not int or shell <= 1 or type(fg_pgid) is not int or fg_pgid <= 1:
+        raise ValueError('Handoff shell or foreground process group is invalid')
+    device = os.stat('/dev/' + tty, follow_symlinks=False)
+    if not stat.S_ISCHR(device.st_mode):
+        raise ValueError('Invalid handoff PTY slave')
+    slave = device.st_rdev
+    uid = os.getuid()
+    parent = observer.native_info(shell)
+    shell_birth = [parent.start_sec, parent.start_usec]
+    if (parent.pid != shell or parent.ppid != 1 or parent.ids[0] != uid
+            or not shell_birth < server['birth']
+            or os.getsid(shell) != shell or os.getpgid(shell) != shell
+            or parent.misc[3] != slave or parent.misc[4] != fg_pgid):
+        raise ValueError('Handoff shell identity or controlling terminal disagrees')
+    for fd in (0, 1):
+        if _pty_node(native, shell, fd) != ('/dev/' + tty, 3, True, slave):
+            raise ValueError('Handoff shell PTY descriptors disagree')
+    leader_checked = False
+    for process in processes:
+        pid = process['pid']
+        cur = pid
+        for _ in range(8):
+            if cur == shell:
+                break
+            if cur <= 1:
+                raise ValueError('Handoff foreground program is not a child of the imported shell')
+            cur = observer.native_info(cur).ppid
+        else:
+            raise ValueError('Handoff foreground program is not a child of the imported shell')
+        info = observer.native_info(pid)
+        if (info.pid != pid or info.ids[0] != uid
+                or [info.start_sec, info.start_usec] != process['birth']
+                or process['birth'] < shell_birth
+                or os.getsid(pid) != shell or os.getpgid(pid) != fg_pgid
+                or info.misc[3] != slave or info.misc[4] != fg_pgid):
+            raise ValueError('Handoff foreground terminal or session disagrees')
+        if pid == fg_pgid:
+            # AGY redirects fd 1/2 to cli-*.log, so fd 0 proves the shared PTY slave;
+            # never relax fd 1 for Codex/Claude leaders.
+            leader_fds = (0, 1) if process.get('agent_kind') in ('codex', 'claude') else (0,)
+            for fd in leader_fds:
+                if _pty_node(native, pid, fd) != ('/dev/' + tty, 3, True, slave):
+                    raise ValueError('Handoff foreground leader PTY descriptor disagrees')
+            leader_checked = True
+    if not leader_checked:
+        raise ValueError('Handoff foreground leader is absent')
+    master = _paired_master(native, server['pid'], slave)
+    if observer.scope.birth(server['pid']) != server['birth']:
+        raise ValueError('Handoff server changed during PTY inspection')
+    return {'server_pid': server['pid'], 'server_birth': server['birth'],
+            'shell_pid': shell, 'shell_birth': shell_birth,
+            'master_fd': master, 'slave_device': slave}
+
+
 def terminal_program_observation(observer, endpoint, pane, server):
     """Distinguish a shell foreground from an unverified agent reader.
 
@@ -818,6 +928,7 @@ def terminal_program_observation(observer, endpoint, pane, server):
         first = read_view()
         processes = [observer.process(item['pid']) for item in first['foreground_processes']]
         terminals = []
+        needs_handoff = False
         for process in processes:
             environment = process['environment']
             placement = placement_matches(endpoint, pane, environment)
@@ -835,15 +946,25 @@ def terminal_program_observation(observer, endpoint, pane, server):
             if process['pgid'] != first['foreground_process_group_id'] or not placement:
                 raise ValueError('Native foreground placement or process group changed')
             current = process['pid']
+            direct_child = False
             for _ in range(8):
                 if current == server['pid']:
+                    direct_child = True
+                    break
+                if current <= 1:
                     break
                 current = observer.native_info(current).ppid
-            else:
-                raise ValueError('Terminal program is not a child of the original server')
+            if not direct_child:
+                needs_handoff = True
             terminals.append(native_terminal_name(observer, process))
         if len(set(terminals)) != 1:
             raise ValueError('Foreground programs disagree on the controlling terminal')
+        handoff_proof = None
+        if needs_handoff:
+            handoff_proof = _verify_handoff_terminal_ancestry(
+                observer, endpoint, server, first['shell_pid'],
+                first['foreground_process_group_id'], processes, terminals[0],
+            )
         second = read_view()
         if (first['shell_pid'] != second['shell_pid']
                 or first['foreground_process_group_id'] != second['foreground_process_group_id']
@@ -878,6 +999,8 @@ def terminal_program_observation(observer, endpoint, pane, server):
             shell_pid=first['shell_pid'], foreground_pgid=first['foreground_process_group_id'],
             reason='shell_foreground_original_resume_not_authorized' if shell else
                    'program_observation_is_not_current_thread_proof')
+        if handoff_proof is not None:
+            result['server_handoff'] = handoff_proof
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError,
             subprocess.SubprocessError) as error:
         result.update(phase='unknown', reason=str(error)[:160])
