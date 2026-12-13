@@ -23,7 +23,7 @@ import time
 sys.dont_write_bytecode = True
 ROLE = 'ccc-herdr-paired-original-store-service-v187'
 MEMBERS = frozenset({'ccc_public_protection.py', 'ccc_herdr_production187.py', 'ccc_herdr_guard.py',
-    'ccc_herdr_codex.py', 'ccc_herdr_lifecycle.py', 'ccc_herdr_selection187.py',
+    'ccc_herdr_codex.py', 'ccc_herdr_agy.py', 'ccc_herdr_lifecycle.py', 'ccc_herdr_selection187.py',
     'ccc_herdr_paired_guard187.py', 'ccc_herdr_paired_observer187.py',
     'SOURCE-ORIGINS.json', 'guard-config.json', 'ccc_herdr_native_query.py', 'ccc_herdr_exit_context.py',
     'ccc_resume_capture.py', 'ccc_resume_metadata.py', 'ccc_thread_settings_evidence.py',
@@ -160,6 +160,10 @@ def verify_store_locations(config):
         'panel_repairs': str(state / 'codex-panels'),
         'provider_db': str(control.parent / 'codex-provider-retry.sqlite3'),
         'claude_journal': str(control.parent / 'claude-events.jsonl')}
+    if type(config.get('agy_524', False)) is not bool:
+        raise ValueError('Invalid AGY policy')
+    if config.get('agy_524'):
+        expected['agy_ledger'] = str(state / 'herdr-agy-input-ledger.json')
     if {key: stores.get(key) for key in expected} != expected:
         raise ValueError('Original ledger, provider or journal namespace was forked')
     parents = {}
@@ -256,7 +260,10 @@ def verify_activation(config, manifest_pin, path, pin, birth):
             or value.get('budget_reset') is not False
             or value.get('authorized_action') != f"replace_only_guard_{config['old_guard']['pid']}"):
         raise ValueError('Exact original-state handoff is not proved')
-    if set(value.get('ledger_preimages', {})) != {'herdr-input-ledger.json', 'herdr-codex-input-ledger.json'}:
+    ledgers = {'herdr-input-ledger.json', 'herdr-codex-input-ledger.json'}
+    if config.get('agy_524'):
+        ledgers.add('herdr-agy-input-ledger.json')
+    if set(value.get('ledger_preimages', {})) != ledgers:
         raise ValueError('Complete original ledger preimages are required')
     old = config['old_guard']
     if birth(old['pid']) == old['birth']:
@@ -325,7 +332,7 @@ def load_dependencies(root, config, manifest):
     importlib.import_module('cmux_codex_watch').validate_runtime_release(runtime)
     # Load the complete new assembly before recording origins. These modules
     # have no start/registration side effects at import time.
-    for name in ('ccc_original_host_service', 'ccc_original_host_entry',
+    for name in ('ccc_herdr_agy', 'ccc_original_host_service', 'ccc_original_host_entry',
                  'ccc_original_child_host', 'ccc_hosted_resume_validation',
                  'ccc_host_lifetime_gate', 'ccc_host_claim_freeze', 'ccc_recovery_progress_runtime'):
         importlib.import_module(name)
@@ -419,6 +426,12 @@ def serve(root, config_path, manifest_pin, activation_path, activation_pin, once
                 owner.recheck()
                 timer.enter('codex')
                 codex.step(guard, snapshot, state)
+                if config.get('agy_524'):
+                    timer.enter('owner_before_agy')
+                    owner.recheck()
+                    timer.enter('agy')
+                    import ccc_herdr_agy as agy
+                    agy.step(guard, snapshot, state, transport)
                 timer.enter('owner_before_exit_context')
                 owner.recheck()
                 timer.enter('exit_context')
