@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.11
+
+- Fix three live AGY recovery edge cases in `ccc_herdr_agy`:
+  - Handle Ink word-wrap space drops across multi-line red error cards (`_match_wrapped_card`, e.g. `protocol\n(_ssl.c:1129)` or space-wrapped 524/502 cards) while preserving exact full-string `match_allowed()`.
+  - Safely dismiss AGY's exact 2-line CLI experience survey (`How's the CLI experience so far? Help us improve:` / `[1] Good  [2] Fine  [3] Bad  [0] Skip`) via a single `0` key ONLY when immediately preceded by a proven allowlisted error card (`survey_dismissed`), so the next cycle recovers on the normal empty composer while all other prompts/dialogs remain fail-closed.
+  - Scan past earlier queued human `USER_INPUT` turns in `receipt()` when confirming `任务请继续`, and retire superseded pending attempts (`superseded()`) to `native_observed` once a newer human turn and completed model turn advance the same conversation, preventing permanent `pending_no_replay` wedges.
+
 ## 0.3.10
 
 - Support opt-in config-pinned `Error 502` SSL EOF (`EOF occurred in violation of protocol (_ssl.c:<digits>), Status: UNAVAILABLE, Details: []`) on `generating and executing` in `ccc_herdr_agy` (`kind="generation_502_eof"` via local `guard_config["agy_502_eof_prefixes"]`), defaulting to empty so public installs remain restricted to the two built-in `Error 524` entries and unrelated services' 502/503/429/403 errors remain fail-closed.

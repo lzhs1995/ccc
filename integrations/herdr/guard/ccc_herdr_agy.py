@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -60,6 +61,8 @@ EMPTY_PROMPT_RAW = '\x1b[0m\x1b[38;5;12m>\x1b[0m'
 ARTIFACT_BANNER_RAW = re.compile(
     r' +\x1b\[0m\x1b\[1m\x1b\[38;5;3m[1-9][0-9]* artifacts? · /artifact to review\x1b\[0m'
 )
+SURVEY_LINE1_RAW = " \x1b[0m\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m"
+SURVEY_LINE2_RAW = ' \x1b[0m\x1b[38;5;12m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[0m'
 STATUS_TRAY_TIMER_PREFIXES = (
     '  \x1b[0m\x1b[38;5;3m●\x1b[0m [',
     '  \x1b[0m\x1b[38;5;2m●\x1b[0m [',
@@ -104,6 +107,65 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _match_wrapped_card(raw_seg, clean_seg, extra_502_eof_prefixes=()):
+    """Match an allowlisted error card across hard column wraps ('') and Ink word wraps (' ')."""
+    joined = ''.join(clean_seg)[2:]
+    kind = match_allowed(joined, extra_502_eof_prefixes)
+    if kind is not None:
+        return kind
+    if len(clean_seg) > 1:
+        kind = match_allowed(''.join(SGR.sub('', x) for x in raw_seg)[2:], extra_502_eof_prefixes)
+        if kind is not None:
+            return kind
+        if len(clean_seg) <= 7:
+            for seps in itertools.product(('', ' '), repeat=len(clean_seg) - 1):
+                if not any(seps):
+                    continue
+                parts = [clean_seg[0]]
+                for sep, chunk in zip(seps, clean_seg[1:]):
+                    parts.append(sep)
+                    parts.append(chunk)
+                kind = match_allowed(''.join(parts)[2:], extra_502_eof_prefixes)
+                if kind is not None:
+                    return kind
+    return None
+
+
+def _parse_error_card_above(raw, lines, end_idx, extra_502_eof_prefixes=()):
+    i = end_idx
+    if i >= 0 and ARTIFACT_BANNER_RAW.fullmatch(raw[i]):
+        i -= 1
+    while i >= 0 and not lines[i]:
+        i -= 1
+    m = ID.fullmatch(lines[i]) if i >= 1 else None
+    require(m and raw[i].startswith('\x1b[0m\x1b[38;5;8mError ID: '), 'no_latest_error_id')
+    for j in range(i - 1, max(-1, i - 9), -1):
+        require(raw[j].startswith('\x1b[0m\x1b[38;5;1m'), 'untrusted_error_card')
+        if lines[j].startswith('⚠ '):
+            kind = _match_wrapped_card(raw[j:i], lines[j:i], extra_502_eof_prefixes)
+            if kind is not None:
+                return kind, m[1], int(m[2])
+            break
+    raise Hold('outside_524_allowlist')
+
+
+def screen_survey(text, extra_502_eof_prefixes=()):
+    """Match AGY's exact 2-line CLI experience survey directly below an allowlisted error card."""
+    raw = text.replace('\r\n', '\n').rstrip('\n').split('\n')
+    lines = [SGR.sub('', line).rstrip(' ') for line in raw]
+    if len(lines) < 6 or not FOOTER.fullmatch(lines[-1]):
+        return None
+    k = len(lines) - 2
+    while k >= 0 and not lines[k]:
+        k -= 1
+    if k < 2 or raw[k] != SURVEY_LINE2_RAW or raw[k - 1] != SURVEY_LINE1_RAW:
+        return None
+    try:
+        return _parse_error_card_above(raw, lines, k - 2, extra_502_eof_prefixes)
+    except Hold:
+        return None
+
+
 def screen(text, extra_502_eof_prefixes=()):
     """Only the last complete red card immediately before an empty idle editor."""
     raw = text.replace('\r\n', '\n').rstrip('\n').split('\n')
@@ -129,24 +191,7 @@ def screen(text, extra_502_eof_prefixes=()):
                 top_rule = mid_rule - 2
                 break
         require(top_rule is not None, 'draft_or_unknown')
-    i = top_rule - 1
-    if i >= 0 and ARTIFACT_BANNER_RAW.fullmatch(raw[i]):
-        i -= 1
-    while i >= 0 and not lines[i]:
-        i -= 1
-    m = ID.fullmatch(lines[i]) if i >= 1 else None
-    require(m and raw[i].startswith('\x1b[0m\x1b[38;5;8mError ID: '), 'no_latest_error_id')
-    for j in range(i - 1, max(-1, i - 9), -1):
-        require(raw[j].startswith('\x1b[0m\x1b[38;5;1m'), 'untrusted_error_card')
-        if lines[j].startswith('⚠ '):
-            joined = ''.join(lines[j:i])[2:]
-            kind = match_allowed(joined, extra_502_eof_prefixes)
-            if kind is None and len(lines[j:i]) > 1:
-                kind = match_allowed(''.join(SGR.sub('', x) for x in raw[j:i])[2:], extra_502_eof_prefixes)
-            if kind is not None:
-                return kind, m[1], int(m[2])
-            break
-    raise Hold('outside_524_allowlist')
+    return _parse_error_card_above(raw, lines, top_rule - 1, extra_502_eof_prefixes)
 
 
 def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
@@ -448,34 +493,76 @@ def receipt(attempt, proof, extra_502_eof_prefixes=()):
     if not prior or digest(prior[-1]) != attempt['position']['last']:
         return False
     prefix = '<USER_REQUEST>\n' + PROMPT + '\n</USER_REQUEST>'
+    matched_first = False
+    matched_queued = False
+    seen_other_user = False
     for raw in data[pos0:].splitlines():
         item = json.loads(raw)
-        if item.get('type') == 'SYSTEM_MESSAGE':
+        if item.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT'):
             continue
         text = item.get('content')
-        if (item.get('type') != 'USER_INPUT' or item.get('source') != 'USER_EXPLICIT'
-                or item.get('status') != 'DONE' or item['step_index'] <= attempt['index']
-                or not isinstance(text, str) or not (text == prefix or
-                text.startswith(prefix + '\n<ADDITIONAL_METADATA>\n'))):
+        is_explicit = (item.get('type') == 'USER_INPUT' and item.get('source') == 'USER_EXPLICIT'
+                       and item.get('status') == 'DONE' and item['step_index'] > attempt['index']
+                       and isinstance(text, str))
+        if is_explicit and (text == prefix or text.startswith(prefix + '\n<ADDITIONAL_METADATA>\n')):
+            if not seen_other_user:
+                matched_first = True
+            else:
+                matched_queued = True
+            break
+        if is_explicit:
+            seen_other_user = True
+            continue
+        if not seen_other_user:
             return False
-        _, off, log_bytes = log
-        if off >= attempt['log_end']:
-            return False
-        events = list(log_events(log_bytes, off, extra_502_eof_prefixes))
-        if not any(end == attempt['log_end'] and h == attempt['failure_hash']
-                   for end, _, _, h in events):
-            return False
-        prefixes = []
-        for end, kind, value, _ in events:
-            if end <= attempt['log_end']:
-                continue
-            if kind == 'prefix' and value[1] == identity['sid']:
-                prefixes.append(value[0])
-                if prefixes not in (['Forwarding'], ['Forwarding', 'Sending'], ['Sending']):
-                    return False
-                continue
-            return kind == 'submit' and value == (identity['sid'], attempt['trajectory'])
+    if not (matched_first or matched_queued):
         return False
+    _, off, log_bytes = log
+    if off >= attempt['log_end']:
+        return False
+    events = list(log_events(log_bytes, off, extra_502_eof_prefixes))
+    if not any(end == attempt['log_end'] and h == attempt['failure_hash']
+               for end, _, _, h in events):
+        return False
+    if matched_queued:
+        return any(end > attempt['log_end'] and kind == 'submit'
+                   and value == (identity['sid'], attempt['trajectory'])
+                   for end, kind, value, _ in events)
+    prefixes = []
+    for end, kind, value, _ in events:
+        if end <= attempt['log_end']:
+            continue
+        if kind == 'prefix' and value[1] == identity['sid']:
+            prefixes.append(value[0])
+            if prefixes not in (['Forwarding'], ['Forwarding', 'Sending'], ['Sending']):
+                return False
+            continue
+        return kind == 'submit' and value == (identity['sid'], attempt['trajectory'])
+    return False
+
+
+def superseded(attempt, proof):
+    """Return True if a newer explicit human turn + completed model turn superseded this pending attempt."""
+    identity, pos, _, transcript = proof
+    if identity != attempt['native'] or pos['end'] <= attempt['position']['end']:
+        return False
+    _, offset, data = transcript
+    pos0 = attempt['position']['end'] - offset
+    if pos0 <= 0 or data[pos0-1:pos0] != b'\n':
+        return False
+    prior = data[:pos0].splitlines()
+    if not prior or digest(prior[-1]) != attempt['position']['last']:
+        return False
+    seen_user = False
+    for raw in data[pos0:].splitlines():
+        item = json.loads(raw)
+        if (item.get('type') == 'USER_INPUT' and item.get('source') == 'USER_EXPLICIT'
+                and item.get('status') == 'DONE' and item['step_index'] > attempt['index']):
+            seen_user = True
+        elif (seen_user and item.get('source') == 'MODEL'
+                and item.get('type') in ('PLANNER_RESPONSE', 'GENERIC')
+                and item.get('status') == 'DONE'):
+            return True
     return False
 
 
@@ -496,14 +583,37 @@ def policy(guard, endpoint):
                     'surface_excluded')
 
 
-def card_read(guard, endpoint, row, wire):
+def _raw_pane_read(guard, endpoint, row, wire):
     params = dict(pane_id=row['pane_id'], source='recent', lines=32, format='ansi', strip_ansi=False)
     response = wire.request(endpoint, row['server'], 'pane.read', params, guard.scope)
     data = response['result']['read']
     require('error' not in response and data['pane_id'] == row['pane_id']
             and data['tab_id'] == row['inner_tab_id'] and data['workspace_id'] == row['inner_workspace_id']
             and data['source'] == 'recent' and data['format'] == 'ansi', 'pane_read_changed')
-    return screen(data['text'], _extra_502_eof_prefixes(guard.guard_config))
+    return data['text']
+
+
+def card_read(guard, endpoint, row, wire):
+    return screen(_raw_pane_read(guard, endpoint, row, wire), _extra_502_eof_prefixes(guard.guard_config))
+
+
+def _try_dismiss_survey(guard, endpoint, row, wire):
+    """Safely skip AGY's exact 2-line CLI experience survey when blocking an allowlisted error."""
+    extra = _extra_502_eof_prefixes(guard.guard_config)
+    text = _raw_pane_read(guard, endpoint, row, wire)
+    card = screen_survey(text, extra)
+    if card is None:
+        return False
+    policy(guard, endpoint)
+    identity, position, log, transcript = observation(guard, endpoint, row, wire)
+    event = provenance(log, identity['sid'], card, transcript, extra)
+    if position['step'] + 1 != event['index']:
+        return False
+    if screen_survey(_raw_pane_read(guard, endpoint, row, wire), extra) != card:
+        return False
+    wire.request(endpoint, row['server'], 'pane.send_input',
+                 {'pane_id': row['pane_id'], 'text': '0', 'keys': []}, guard.scope)
+    return True
 
 
 def _fd_inventory(native, pid):
@@ -858,17 +968,27 @@ def panel(guard, row, wire, ledger, save):
             return 'recovered_before_write'
         if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
                 and previous['binding'] == dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
-                and previous['processes'] == [leader]
-                and receipt(previous, observed, _extra_502_eof_prefixes(guard.guard_config))):
-            accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
-            # The CLI transcript does not echo the sender's request ID. An identical
-            # manual reply after a disconnect is an observation, never delivery proof.
-            previous.update(phase='native_received' if accepted else 'native_observed',
-                            received_at=time.time(), sender_proven=False)
-            save()
-            return previous['phase']
+                and previous['processes'] == [leader]):
+            if receipt(previous, observed, _extra_502_eof_prefixes(guard.guard_config)):
+                accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
+                # The CLI transcript does not echo the sender's request ID. An identical
+                # manual reply after a disconnect is an observation, never delivery proof.
+                previous.update(phase='native_received' if accepted else 'native_observed',
+                                received_at=time.time(), sender_proven=False)
+                save()
+                return previous['phase']
+            if superseded(previous, observed):
+                previous.update(phase='native_observed', received_at=time.time(),
+                                sender_proven=False, superseded_by_human=True)
+                save()
+                return 'native_observed'
         return 'pending_no_replay'
-    ev, transcript = _candidate_with_transcript(guard, ep, row, wire)
+    try:
+        ev, transcript = _candidate_with_transcript(guard, ep, row, wire)
+    except Hold as exc:
+        if str(exc) == 'draft_or_unknown' and _try_dismiss_survey(guard, ep, row, wire):
+            return 'survey_dismissed'
+        raise
     key = event_key(ev)
     policy(guard, ep)
     previous = attempts.get(key)

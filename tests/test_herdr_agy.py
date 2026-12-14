@@ -1259,5 +1259,104 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'native_received')
         self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
 
+    def test_word_wrap_space_drop_on_502_and_524_cards(self):
+        prefix = 'relay-proxy: cannot reach upstream.example: '
+        rule = '─' * 60
+        footer = '? for shortcuts                 Gemini 4 Neon · medium'
+        # Exact Ink word-wrap where trailing space between "protocol" and "(_ssl.c:1129)" is dropped
+        frame_502 = '\r\n'.join([
+            color(1, f'⚠ agent executor error: generating and executing: Error 502, Message: {prefix}EOF occurred in violation of protocol'),
+            color(1, '(_ssl.c:1129), Status: UNAVAILABLE, Details: []'),
+            color(8, f'Error ID: {self.tid}-10'),
+            '',
+            rule,
+            color(12, '>'),
+            rule,
+            footer,
+        ])
+        self.assertEqual(
+            self.m.screen(frame_502, (prefix,)),
+            ('generation_502_eof', self.tid, 10),
+        )
+        # Mixed word-wrap (' ') + hard-wrap ('') on 524 card
+        frame_524 = '\r\n'.join([
+            color(1, '⚠ agent executor error: generating and'),
+            color(1, 'executing: Error 524, Message: , Status: 524 Origin Time-'),
+            color(1, 'out, Details: []'),
+            color(8, f'Error ID: {self.tid}-10'),
+            '',
+            rule,
+            color(12, '>'),
+            rule,
+            footer,
+        ])
+        self.assertEqual(self.m.screen(frame_524), ('generation', self.tid, 10))
+
+    def test_feedback_survey_dismissal_and_negative_dialogs(self):
+        prefix = 'relay-proxy: cannot reach upstream.example: '
+        msg = (
+            'agent executor error: generating and executing: Error 502, '
+            f'Message: {prefix}EOF occurred in violation of protocol (_ssl.c:1129), '
+            'Status: UNAVAILABLE, Details: []'
+        )
+        footer = '? for shortcuts                 Gemini 4 Neon · medium'
+        survey_frame = '\r\n'.join([
+            color(1, f'⚠ agent executor error: generating and executing: Error 502, Message: {prefix}EOF occurred in violation of protocol'),
+            color(1, '(_ssl.c:1129), Status: UNAVAILABLE, Details: []'),
+            color(8, f'Error ID: {self.tid}-10'),
+            '',
+            self.m.SURVEY_LINE1_RAW,
+            self.m.SURVEY_LINE2_RAW,
+            '',
+            footer,
+        ])
+        self.assertEqual(
+            self.m.screen_survey(survey_frame, (prefix,)),
+            ('generation_502_eof', self.tid, 10),
+        )
+        # Unstyled survey or non-allowlisted error MUST NOT match
+        bad_survey = survey_frame.replace(self.m.SURVEY_LINE2_RAW, ' [1] Good  [2] Fine  [3] Bad  [0] Skip')
+        self.assertIsNone(self.m.screen_survey(bad_survey, (prefix,)))
+        self.assertIsNone(self.m.screen_survey(survey_frame))  # default empty prefix rejects 502
+        # End-to-end panel() dismisses survey via single '0' key when allowlisted 502 is proven
+        self.g.guard_config['agy_502_eof_prefixes'] = [prefix]
+        self.frame = survey_frame
+        self.log.write_text(
+            self.submit
+            + 'E0101 12:02:03.123456    100 errorreport.go:282] ' + msg + '\n'
+        )
+        sent_inputs = []
+        orig_req = self.w.request
+        def spy_req(ep, srv, method, params, scope):
+            if method == 'pane.send_input':
+                sent_inputs.append(params)
+                return {'result': {'type': 'ok'}}
+            return orig_req(ep, srv, method, params, scope)
+        self.w.request = spy_req
+        self.assertEqual(self.tick(), 'survey_dismissed')
+        self.assertEqual(sent_inputs, [{'pane_id': 'p3', 'text': '0', 'keys': []}])
+
+    def test_receipt_queued_human_turns_and_supersession(self):
+        # 1. Queued human USER_INPUT before '任务请继续' still confirms native_received
+        self.assertEqual(self.tick(), 'submitted')
+        with self.transcript.open('a') as f:
+            f.write(json.dumps({'step_index': 11, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                                'status': 'DONE', 'content': '<USER_REQUEST>\nhuman msg\n</USER_REQUEST>'}) + '\n')
+            f.write(json.dumps({'step_index': 12, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                                'status': 'DONE', 'content': '<USER_REQUEST>\n任务请继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>'}) + '\n')
+        with self.log.open('a') as f:
+            f.write(self.submit)
+        self.assertEqual(self.tick(), 'native_received')
+
+    def test_pending_attempt_superseded_by_human_and_model_turn(self):
+        # 2. Human turn + completed MODEL turn without '任务请继续' retires pending_no_replay -> native_observed
+        self.assertEqual(self.tick(), 'submitted')
+        with self.transcript.open('a') as f:
+            f.write(json.dumps({'step_index': 11, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                                'status': 'DONE', 'content': '<USER_REQUEST>\nmanual reply\n</USER_REQUEST>'}) + '\n')
+            f.write(json.dumps({'step_index': 12, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                                'status': 'DONE', 'content': 'done'}) + '\n')
+        self.assertEqual(self.tick(), 'native_observed')
+
 if __name__ == '__main__':
     unittest.main()
