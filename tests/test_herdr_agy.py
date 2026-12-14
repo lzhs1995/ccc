@@ -62,6 +62,7 @@ class Agy524(unittest.TestCase):
         stack.enter_context(patch.object(self.queue,'process_writable_files',return_value=self.files))
         stack.enter_context(patch.object(self.w,'verify_membership',return_value=None))
         stack.enter_context(patch.object(self.w,'terminal_program_observation',return_value=self.terminal))
+        self.transport = self.w.request
         stack.enter_context(patch.object(self.w,'request',self.request))
         self.sends = []
         self.fallback = self.disconnect = self.late = False
@@ -99,12 +100,21 @@ class Agy524(unittest.TestCase):
         self.m.step(self.g,s,self.home,self.w)
         return s['agy_524']['panels'][0]['status']
 
-    def confirm(self, text='任务请继续'):
+    def confirm(self, text='任务请继续', *, step=None):
+        from datetime import datetime, timezone
+        attempts = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        latest = max(attempts, key=lambda a: a.get('write_started_at', 0), default={})
+        when = latest.get('write_started_at', 1) + .25
+        if step is None:
+            step = latest.get('index', 10) + 1
+        self.receipt_clock = datetime.fromtimestamp(when).strftime('%m%d %H:%M:%S.%f')
+        self.receipt_submit = self.submit.replace('0101 12:00:00.010000', self.receipt_clock)
         with self.transcript.open('a') as f:
-            f.write(json.dumps(dict(step_index=11,type='USER_INPUT',source='USER_EXPLICIT',status='DONE',
-                                    content='<USER_REQUEST>\n'+text+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n'))+'\n')
+            f.write(json.dumps(dict(step_index=step,type='USER_INPUT',source='USER_EXPLICIT',status='DONE',
+                                    created_at=datetime.fromtimestamp(when, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                    content='<USER_REQUEST>\n'+text+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>'))+'\n')
         with self.log.open('a') as f:
-            f.write(self.submit)
+            f.write(self.receipt_submit)
 
     def test_once_then_receipt(self):
         self.assertEqual(self.tick(),'submitted')
@@ -370,9 +380,8 @@ class Agy524(unittest.TestCase):
             self.assertEqual(self.tick(), 'submitted')
         for delay in expected_delays:
             step += 1
+            self.confirm(step=step)
             with self.transcript.open('a') as f:
-                f.write(json.dumps(dict(step_index=step, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
-                                        content='<USER_REQUEST>\n任务请继续\n</USER_REQUEST>')) + '\n')
                 # SYSTEM_MESSAGE and RUNNING model step MUST NOT reset consecutive backoff
                 step += 1
                 f.write(json.dumps(dict(step_index=step, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE',
@@ -380,8 +389,6 @@ class Agy524(unittest.TestCase):
                 step += 1
                 f.write(json.dumps(dict(step_index=step, type='GENERIC', source='MODEL', status='RUNNING',
                                         content='bg task')) + '\n')
-            with self.log.open('a') as f:
-                f.write(self.submit)
             with patch.object(self.m.time, 'time', return_value=now + 1):
                 self.assertEqual(self.tick(), 'native_received')
             step += 1
@@ -393,11 +400,7 @@ class Agy524(unittest.TestCase):
                 self.assertEqual(self.tick(), 'submitted')
         # Now append real progress (MODEL PLANNER_RESPONSE DONE) and verify streak resets to 0
         step += 1
-        with self.transcript.open('a') as f:
-            f.write(json.dumps(dict(step_index=step, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
-                                    content='<USER_REQUEST>\n任务请继续\n</USER_REQUEST>')) + '\n')
-        with self.log.open('a') as f:
-            f.write(self.submit)
+        self.confirm(step=step)
         with patch.object(self.m.time, 'time', return_value=now + 1):
             self.assertEqual(self.tick(), 'native_received')
         step += 1
@@ -854,15 +857,15 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'submitted')
         prefix = self.log.read_text()
         self.confirm()
-        fwd = ('I0101 12:02:05.000000  100 conversation_manager.go:19] Forwarding user message to '
+        fwd = ('I' + self.receipt_clock + '  100 conversation_manager.go:19] Forwarding user message to '
                'conversation ' + self.sid + ' (items=1, media=0)\n')
         send = fwd.replace('conversation_manager.go', 'server.go').replace('Forwarding', 'Sending')
         for intervening in (self.submit.replace('status:OK', 'status:FAILED'),
                             'E0101 12:02:04.000000  100 errorreport.go:1] other error\n',
                             send.replace(self.sid, str(uuid.uuid4())), send + fwd, fwd + fwd):
-            self.log.write_text(prefix + intervening + self.submit)
+            self.log.write_text(prefix + intervening + self.receipt_submit)
             self.assertEqual(self.tick(), 'pending_no_replay')
-        self.log.write_text(prefix + fwd + send + self.submit)
+        self.log.write_text(prefix + fwd + send + self.receipt_submit)
         self.assertEqual(self.tick(), 'native_received')
         self.assertEqual(len(self.sends), 1)
 
@@ -1259,6 +1262,7 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'native_received')
         self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
 
+
     def test_word_wrap_space_drop_on_502_and_524_cards(self):
         prefix = 'relay-proxy: cannot reach upstream.example: '
         rule = '─' * 60
@@ -1325,38 +1329,487 @@ class Agy524(unittest.TestCase):
             self.submit
             + 'E0101 12:02:03.123456    100 errorreport.go:282] ' + msg + '\n'
         )
-        sent_inputs = []
-        orig_req = self.w.request
-        def spy_req(ep, srv, method, params, scope):
+        self._survey_transport()
+        self.assertEqual(self.tick(), 'survey_submitted')
+        self.assertEqual(self.sent_keys, [{'pane_id': 'p3', 'text': '0', 'keys': []}])
+        self.assertEqual(self.tick(), 'survey_pending_no_replay')
+        self.assertEqual(len(self.sent_keys), 1)
+        self.assertFalse(self.sends)
+
+    def _survey_transport(self, *, on_key=None):
+        """Keep real request/admission for writes. The peer and the terminal are synthetic."""
+        import os
+        import stat
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.sent_keys = []
+        self.g.scope = SimpleNamespace(birth=lambda pid: [7, 8])
+        self.row['server'].update(socket_device=10, socket_inode=20, birth=[7, 8])
+        factory = stack.enter_context(patch.object(self.w.socket, 'socket'))
+        peer = factory.return_value.__enter__.return_value
+        peer.getsockopt.return_value = (123).to_bytes(4, sys.byteorder, signed=True)
+        def send(raw):
+            envelope = json.loads(raw)
+            self.assertEqual(envelope['method'], 'pane.send_input')
+            self.sent_keys.append(envelope['params'])
+            ledger = self.m.load(self.home / self.m.LEDGER)
+            self.assertFalse(ledger['attempts'])
+            item, = ledger['surveys'].values()
+            self.assertEqual((item['phase'], item['input_operations'], item['wire_requests']),
+                             ('write_unknown', 1, 1))
+            self.assertEqual(item['params'], envelope['params'])
+            peer.recv.return_value = (json.dumps(dict(id=envelope['id'], result={})) + '\n').encode()
+            if on_key:
+                on_key()
+        peer.sendall.side_effect = send
+        fixture = SimpleNamespace(st_mode=stat.S_IFSOCK, st_uid=os.getuid(), st_dev=10, st_ino=20)
+        real_lstat = Path.lstat
+        stack.enter_context(patch.object(Path, 'lstat', lambda path: fixture if str(path) == '/fixture.sock'
+                                         else real_lstat(path)))
+        def route(ep, srv, method, params, scope, **kwargs):
             if method == 'pane.send_input':
-                sent_inputs.append(params)
-                return {'result': {'type': 'ok'}}
-            return orig_req(ep, srv, method, params, scope)
-        self.w.request = spy_req
-        self.assertEqual(self.tick(), 'survey_dismissed')
-        self.assertEqual(sent_inputs, [{'pane_id': 'p3', 'text': '0', 'keys': []}])
+                return self.transport(ep, srv, method, params, scope, **kwargs)
+            return self.request(ep, srv, method, params, scope, **kwargs)
+        self.w.request = route
+        self.empty_frame = self.frame
+
+    def _survey_524(self, **kwargs):
+        self._survey_transport(**kwargs)
+        lines = self.frame.split('\r\n')
+        self.frame = '\r\n'.join(lines[:3] + [self.m.SURVEY_LINE1_RAW, self.m.SURVEY_LINE2_RAW, '', lines[-1]])
+
+    def test_survey_unknown_restart_and_next_cycle_empty_only(self):
+        def disconnect():
+            raise ConnectionError('lost reply')
+        self._survey_524(on_key=disconnect)
+        self.assertEqual(self.tick(), 'evidence_unavailable_ConnectionError')
+        self.g = SimpleNamespace(**vars(self.g))
+        self.assertEqual(self.tick(), 'survey_pending_no_replay')
+        self.assertEqual(len(self.sent_keys), 1)
+        self.frame = self.empty_frame.replace('>', '> 0')
+        self.assertEqual(self.tick(), 'draft_or_unknown')
+        self.assertFalse(self.sends)
+        self.frame = self.empty_frame
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(self.sends, [('agent.prompt', self.m.PROMPT)])
+        self.assertEqual(len(self.sent_keys), 1)
+
+    def test_survey_never_continue_in_same_cycle(self):
+        self._survey_524(on_key=lambda: setattr(self, 'frame', self.empty_frame))
+        snap = dict(panel_inventory=[self.row, self.row])
+        self.m.step(self.g, snap, self.home, self.w)
+        self.assertEqual([r['status'] for r in snap['agy_524']['panels']],
+                         ['survey_submitted', 'survey_wait_next_cycle'])
+        self.assertEqual((snap['input_operations'], snap['agy_524']['native_receipts']), (1, 0))
+        self.assertFalse(self.sends)
+        self.assertEqual(self.tick(), 'submitted')
+        self.assertEqual(self.sends, [('agent.prompt', self.m.PROMPT)])
+
+    def test_survey_pause_during_durable_reservation(self):
+        self._survey_524()
+        original = self.w.atomic
+        def pause(path, value):
+            original(path, value)
+            if any(s['phase'] == 'write_unknown' for s in value['surveys'].values()):
+                self.control.write_text(json.dumps(dict(self.policy, global_paused=True)))
+        with patch.object(self.w, 'atomic', pause):
+            self.assertEqual(self.tick(), 'disabled_or_paused')
+        self.assertFalse(self.sent_keys)
+        self.assertFalse(self.sends)
+
+    def test_survey_changed_native_progress_before_write(self):
+        self._survey_524()
+        original = self.w.atomic
+        def advance(path, value):
+            original(path, value)
+            self.transcript.write_text(json.dumps(dict(step_index=10, type='USER_INPUT')) + '\n')
+        with patch.object(self.w, 'atomic', advance):
+            self.assertEqual(self.tick(), 'old_error_or_native_progress')
+        self.assertFalse(self.sent_keys)
+
+    def test_survey_changed_frame_before_write(self):
+        self._survey_524()
+        original = self.w.atomic
+        def draft(path, value):
+            original(path, value)
+            self.frame = self.empty_frame.replace('>', '> draft')
+        with patch.object(self.w, 'atomic', draft):
+            self.assertEqual(self.tick(), 'screen_changed')
+        self.assertFalse(self.sent_keys)
+        self.assertFalse(self.sends)
+
+    def test_survey_changed_pane_before_write(self):
+        self._survey_524()
+        original = self.w.atomic
+        def replace_pane(path, value):
+            original(path, value)
+            self.pane['terminal_id'] = 'different'
+        with patch.object(self.w, 'atomic', replace_pane):
+            self.assertEqual(self.tick(), 'pane_changed')
+        self.assertFalse(self.sent_keys)
+
+    def _pending_eof(self, disconnect=False):
+        self.g.guard_config['agy_502_eof_prefixes'] = ['relay.example: ']
+        self.error = ('agent executor error: generating and executing: Error 502, Message: '
+                      'relay.example: EOF occurred in violation of protocol (_ssl.c:1129), '
+                      'Status: UNAVAILABLE, Details: []')
+        self.paint()
+        with self.log.open('a') as stream:
+            stream.write('E0101 12:02:03.123500    100 errorreport.go:283] '
+                         + self.error[len(self.m.PREFIX):] + '\n')
+        self.disconnect = disconnect
+        self.tick()
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+        self.g.guard_config.pop('agy_502_eof_prefixes')
+        self.assertEqual(self.tick(), 'pending_no_replay')
+
+    def test_removed_eof_prefix_can_reconcile_only(self):
+        self._pending_eof()
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.paint(12)
+        self.assertEqual(self.tick(), 'outside_524_allowlist')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_changed_eof_prefix_disconnect_stays_observation(self):
+        self._pending_eof(disconnect=True)
+        self.g.guard_config['agy_502_eof_prefixes'] = ['different.example: ']
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_observed')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_removed_eof_prefix_still_requires_original_and_no_intervening_error(self):
+        self._pending_eof()
+        original = self.log.read_text()
+        self.confirm()
+        for changed in (original.replace('1129', '1130'), original + original.splitlines(True)[1],
+                        original + original.splitlines(True)[2], original.replace('282]', '281]')):
+            self.log.write_text(changed + self.receipt_submit)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_text(original + self.receipt_submit)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+
+    def _queued_fixture(self, *, disconnected=False):
+        from datetime import datetime, timezone
+        base = datetime(2026, 1, 10, 12, tzinfo=timezone.utc).timestamp()
+
+        def row(step, sec, text):
+            return json.dumps(dict(step_index=step, type='USER_INPUT', source='USER_EXPLICIT',
+                status='DONE', created_at=datetime.fromtimestamp(base+sec, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                content='<USER_REQUEST>\n'+text+'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>'))+'\n'
+
+        def entry(sec, message, level='I'):
+            ts = datetime.fromtimestamp(base+sec).strftime('%m%d %H:%M:%S.%f')
+            return f'{level}{ts}  100 {message}\n'
+
+        def submit(sec):
+            return entry(sec, self.submit.split('  100 ')[1].rstrip())
+
+        def prefix(sec, forward=False):
+            name = 'conversation_manager.go:19] Forwarding' if forward else 'server.go:22] Sending'
+            return entry(sec, name+' user message to conversation '+self.sid+' (items=1, media=0)')
+
+        self.error = self.error.replace('generating and executing', 'pre-invocation hook: context summarization')
+        self.paint()
+        self.transcript.write_text(row(9, 0, 'begin'))
+        self.log.write_text(submit(.1)+prefix(45.1)+submit(45.2)+prefix(188.1)+submit(188.2)
+                            +entry(305.1, 'errorreport.go:282] '+self.error, 'E'))
+        self.disconnect = disconnected
+        with patch.object(self.m.time, 'time', return_value=base+312.5):
+            self.tick()
+        self.assertEqual(len(self.sends), 1)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        with self.log.open('a') as stream:
+            stream.write(prefix(313.1, True)+prefix(313.2)+submit(313.3))
+        with self.transcript.open('a') as stream:
+            stream.write(row(11, 45, 'earlier one')+row(12, 188, 'earlier two')+row(13, 313, self.m.PROMPT))
+        return row, prefix, submit
+
+    def test_queued_prior_inputs_reconcile_after_restart_once(self):
+        self._queued_fixture()
+        del sys.modules['ccc_herdr_agy']
+        self.m = importlib.import_module('ccc_herdr_agy')
+        self.assertEqual(self.tick(), 'native_received')
+        previous, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        self.assertIs(previous['sender_proven'], False)
+        self.tick()
+        self.assertEqual(self.sends, [('agent.prompt', self.m.PROMPT)])
+
+    def test_queued_unknown_write_kept(self):
+        self._queued_fixture(disconnected=True)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_queued_intervening_rows_never_skipped(self):
+        row, prefix, submit = self._queued_fixture()
+        before = self.transcript.read_text()
+        log = self.log.read_text()
+        for replacement in (row(11, 45, self.m.PROMPT), row(11, 46, 'late'), row(11, 313, 'different'),
+                            row(11, 45, 'first').replace('DONE', 'RUNNING'),
+                            row(11, 45, 'first').replace('USER_INPUT', 'SYSTEM_MESSAGE'),
+                            row(11, 45, 'first').replace('USER_EXPLICIT', 'MODEL'),
+                            row(11, 45, 'first').replace('created_at', 'no_clock'),
+                            row(10, 45, 'duplicate'), '', row(11, 45, 'one')+row(12, 47, 'two')):
+            self.transcript.write_text(before.replace(row(11, 45, 'earlier one'), replacement))
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        for sec in (188, 312, 314):
+            self.transcript.write_text(before.replace(row(13, 313, self.m.PROMPT), row(13, sec, self.m.PROMPT)))
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_text(before)
+        for other in (log.replace(prefix(45.1), prefix(45.1, True)),
+                      log.replace(submit(45.2), submit(45.2).replace(self.tid, str(uuid.uuid4()))),
+                      log.replace(submit(45.2), submit(45.2).replace('status:OK', 'status:NO')),
+                      log.replace(submit(188.2), submit(188.3)),
+                      log.replace(prefix(313.1, True), prefix(313.1, True)+submit(313.15)),
+                      log.replace(submit(313.3), submit(314.3)), log.replace(submit(313.3), submit(313.3)*2)):
+            self.log.write_text(other)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_text(log)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_exact_log_and_transcript_cut(self):
+        data = self.log.read_bytes()
+        self.log.write_bytes(b'other\n'+data)
+        self.assertEqual(self.m.tail(self.log, limit=len(data))[1:], (6, data))
+        self.assertEqual(self.m.tail(self.log, limit=len(data)+1)[1:], (6, data))
+        self.assertNotIn(self.submit.encode(), self.m.tail(self.log, limit=len(data)-1)[2])
+        with patch.object(self.m, 'LOG_TAIL_LIMIT', len(data)), patch.object(self.m, 'LOG_MAX_TAIL_LIMIT', len(data)):
+            self.assertEqual(self.tick(), 'submitted')
+            self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_late_preexisting_inputs_are_not_claimed_as_receipt(self):
+        from datetime import datetime, timezone
+        start = datetime(2026, 1, 1, 12, 2, 5, tzinfo=timezone.utc).timestamp()
+        with patch.object(self.m.time, 'time', return_value=start):
+            self.assertEqual(self.tick(), 'submitted')
+        attempt, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        boundary = self.transcript.read_bytes()
+        self.assertEqual(len(boundary), attempt['position']['end'])
+        self.assertEqual(self.m.digest(boundary.splitlines()[-1]), attempt['position']['last'])
+        self.confirm()
+        with self.log.open('rb') as stream:
+            original = stream.read()[:attempt['log_end']]
+        def submitted(when):
+            local = datetime.fromtimestamp(when).strftime('%m%d %H:%M:%S.%f')
+            return self.submit.replace('0101 12:00:00.010000', local).encode()
+        self.log.write_bytes(original + submitted(start + 1.1))
+        item = json.loads(self.transcript.read_bytes()[len(boundary):])
+        for seconds, result in ((-60, False), (1, True)):
+            item['created_at'] = datetime.fromtimestamp(start+seconds, timezone.utc).isoformat().replace('+00:00', 'Z')
+            self.transcript.write_bytes(boundary + json.dumps(item).encode() + b'\n')
+            proof = self.m.native(self.g.process(731), self.files)
+            self.assertIs(self.m.receipt(attempt, proof), result)
+        for suffix in (submitted(start-0.5), submitted(start+1.1)*2, submitted(start+5)):
+            self.log.write_bytes(original + suffix)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_bytes(original + submitted(start+1.1))
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_queued_end_to_end_clock_conflicts(self):
+        row, prefix, submit = self._queued_fixture()
+        initial = self.transcript.read_text()
+        log = self.log.read_text()
+        for content in (initial + row(14, 313, 'competing'),
+                        initial + row(14, 320, 'other') + row(15, 313, 'out of order'),
+                        initial.replace(row(11, 45, 'earlier one'),
+                            row(11, 314, '').replace('USER_INPUT','SYSTEM_MESSAGE') + row(11, 45, 'earlier one')),
+                        initial.replace('earlier one', 'earlier one\n</USER_REQUEST>'.replace('\n','\\n')),
+                        initial.replace('</ADDITIONAL_METADATA>', '</ADDITIONAL_METADATA>extra')):
+            self.transcript.write_text(content)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_text(initial)
+        for content in (log + submit(314.1) + submit(313.8), log + submit(313.8), submit(.01) + log,
+                        log + prefix(315.1) + submit(314.1)):
+            self.log.write_text(content)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_text(log)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_queued_requires_original_wire_and_hashes(self):
+        self._queued_fixture()
+        attempt, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        proof = self.m.native(self.g.process(731), self.files)
+        wire, = attempt['wire_subattempts']
+        for name in ('params_sha256', 'binding_sha256', 'parent_intent_id', 'pane_id', 'socket',
+                     'phase', 'method', 'schema', 'wire_intent_id', 'ordinal'):
+            with self.subTest(name=name):
+                changed = dict(attempt, wire_subattempts=[dict(wire, **{name:'invalid'})])
+                self.assertFalse(self.m.receipt(changed, proof))
+        for change in (dict(wire_subattempts=[]), dict(submit_hash='a'*64), dict(failure_hash='b'*64),
+                       dict(trajectory=str(uuid.uuid4())), dict(last_wire_method='pane.send_input'),
+                       dict(native=dict(attempt['native'],sid=str(uuid.uuid4())))):
+            self.assertFalse(self.m.receipt(dict(attempt, **change), proof))
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_queued_expand_when_anchor_outside_window(self):
+        self._queued_fixture()
+        size = len(self.log.read_bytes())
+        limit = size - len(self.log.read_bytes().splitlines(True)[0])
+        with patch.object(self.m, 'LOG_TAIL_LIMIT', limit), patch.object(self.m, 'LOG_MAX_TAIL_LIMIT', limit):
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        with patch.object(self.m, 'LOG_TAIL_LIMIT', limit), patch.object(self.m, 'LOG_MAX_TAIL_LIMIT', size):
+            self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_direct_receipt_requires_one_complete_timed_request(self):
+        from datetime import datetime, timezone
+        start = datetime(2026, 1, 10, 12, tzinfo=timezone.utc).timestamp() + .5
+        with patch.object(self.m.time, 'time', return_value=start):
+            self.assertEqual(self.tick(), 'submitted')
+        a, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        t0, l0 = self.transcript.read_bytes(), self.log.read_bytes()
+        self.confirm()
+        msg = json.loads(self.transcript.read_bytes()[len(t0):])
+        def sample(before, after, *, extra='', missing=False, duplicate=False, direct=a):
+            item = dict(msg, content=msg['content']+extra)
+            item.pop('created_at', None)
+            if not missing:
+                item['created_at'] = datetime.fromtimestamp(start+before, timezone.utc).isoformat().replace('+00:00','Z')
+            self.transcript.write_bytes(t0 + json.dumps(item).encode() + b'\n')
+            timecode = datetime.fromtimestamp(start+after).strftime('%m%d %H:%M:%S.%f')
+            entry = self.submit.replace('0101 12:00:00.010000', timecode).encode()
+            self.log.write_bytes(l0 + entry * (2 if duplicate else 1))
+            return self.m.receipt(direct, self.m.native(self.g.process(731), self.files))
+        for scenario in [dict(missing=True), dict(duplicate=True,missing=True),
+                         dict(extra='\n<USER_REQUEST>\nother\n</USER_REQUEST>'),
+                         dict(extra='\nmore'),dict(duplicate=True)]:
+            with self.subTest(case=scenario):
+                self.assertFalse(sample(.1, .2, **scenario))
+        for left, right in ((-.4,.2),(.2,-.1),(3600,3600)):
+            with self.subTest(offset=(left,right)):
+                self.assertFalse(sample(left, right))
+        wire, = a['wire_subattempts']
+        for field in ('binding_sha256','params_sha256'):
+            other = dict(a, wire_subattempts=[dict(wire, **{field:'a'*64})])
+            self.assertFalse(sample(.1,.2,direct=other))
+        self.assertTrue(sample(.1,.2))
+        self.assertEqual(self.tick(),'native_received')
+        self.assertEqual(len(self.sends),1)
+
+    def test_queued_extra_request_after_metadata_held(self):
+        self._queued_fixture()
+        before = self.transcript.read_text().splitlines(True)
+        row = json.loads(before[-1])
+        row['content'] += '\n<USER_REQUEST>\nother\n</USER_REQUEST>'
+        self.transcript.write_text(''.join(before[:-1]) + json.dumps(row) + '\n')
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_text(''.join(before))
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_no_pending_expand_for_direct_input(self):
+        log = self.log.read_bytes()
+        self.log.write_bytes(b'header\n' + log)
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        size = self.log.stat().st_size - 7
+        with patch.object(self.m, 'LOG_TAIL_LIMIT', size), patch.object(self.m, 'tail', wraps=self.m.tail) as calls:
+            self.assertEqual(self.tick(), 'native_received')
+            self.assertEqual([c.kwargs['limit'] for c in calls.call_args_list if c.args[0]==self.log], [size])
+
+    def test_direct_and_queued_integer_second_utc_boundary(self):
+        # Received at whole-second precision, after a fractional write in the previous second.
+        for stamp, start, response, delta in [
+                ('2026-01-10T12:00:07Z', .886924, 1.303548, 1.310206),
+                ('2026-01-10T12:00:07Z', .525001, 1.041585, 1.060000)]:
+            from datetime import datetime, timezone
+            base = datetime(2026, 1, 10, 12, 0, 6, tzinfo=timezone.utc).timestamp()
+            window = (base + start, base + response + 2)
+            self.assertTrue(self.m._receipt_timing(dict(created_at=stamp), [base+delta], window))
+            self.assertFalse(self.m._receipt_timing(dict(created_at=stamp), [base+.1], window))
+            self.assertFalse(self.m._receipt_timing(dict(created_at=stamp), [base+delta+3600], window))
+
+    def test_direct_system_wake_and_duplicate_steps(self):
+        self.assertEqual(self.tick(), 'submitted')
+        before = self.transcript.read_text()
+        self.confirm(step=12)
+        row = self.transcript.read_text()[len(before):]
+        wake = dict(step_index=11, type='SYSTEM_MESSAGE', source='SYSTEM', status='DONE')
+        for fields in (dict(step_index=12), dict(source='USER_EXPLICIT'), dict(status='RUNNING')):
+            self.transcript.write_text(before+json.dumps(dict(wake, **fields))+'\n'+row)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_text(before+json.dumps(wake)+'\n'+row)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_direct_complete_tags_and_wire_fields(self):
+        self.assertEqual(self.tick(), 'submitted')
+        before = self.transcript.read_bytes()
+        self.confirm()
+        item = json.loads(self.transcript.read_bytes()[len(before):])
+        for content in (item['content'].replace('</ADDITIONAL_METADATA>', ''),
+                        item['content']+'\n<ADDITIONAL_METADATA>\n</ADDITIONAL_METADATA>',
+                        item['content'].replace('</USER_REQUEST>', '</USER_REQUEST></USER_REQUEST>'),
+                        item['content']+'\n<USER_REQUEST>\nsecond\n</USER_REQUEST>'):
+            self.transcript.write_bytes(before+json.dumps(dict(item, content=content)).encode()+b'\n')
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_bytes(before+json.dumps(item).encode()+b'\n')
+        proof = self.m.native(self.g.process(731), self.files)
+        attempt, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        wire, = attempt['wire_subattempts']
+        for name in ('binding_sha256','params_sha256','pane_id','socket','schema','ordinal',
+                     'method','phase','parent_intent_id','created_at','response_at'):
+            with self.subTest(name=name):
+                bad = dict(attempt, wire_subattempts=[dict(wire, **{name:'invalid'})])
+                self.assertFalse(self.m.receipt(bad, proof))
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
 
     def test_receipt_queued_human_turns_and_supersession(self):
-        # 1. Queued human USER_INPUT before '任务请继续' still confirms native_received
+        # A later prompt alone cannot account for a preceding human input.
         self.assertEqual(self.tick(), 'submitted')
-        with self.transcript.open('a') as f:
-            f.write(json.dumps({'step_index': 11, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
-                                'status': 'DONE', 'content': '<USER_REQUEST>\nhuman msg\n</USER_REQUEST>'}) + '\n')
-            f.write(json.dumps({'step_index': 12, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
-                                'status': 'DONE', 'content': '<USER_REQUEST>\n任务请继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>'}) + '\n')
-        with self.log.open('a') as f:
-            f.write(self.submit)
-        self.assertEqual(self.tick(), 'native_received')
+        self.confirm('manual reply')
+        self.confirm(step=12)
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertEqual(len(self.sends), 1)
 
     def test_pending_attempt_superseded_by_human_and_model_turn(self):
-        # 2. Human turn + completed MODEL turn without '任务请继续' retires pending_no_replay -> native_observed
-        self.assertEqual(self.tick(), 'submitted')
-        with self.transcript.open('a') as f:
-            f.write(json.dumps({'step_index': 11, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
-                                'status': 'DONE', 'content': '<USER_REQUEST>\nmanual reply\n</USER_REQUEST>'}) + '\n')
-            f.write(json.dumps({'step_index': 12, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
-                                'status': 'DONE', 'content': 'done'}) + '\n')
-        self.assertEqual(self.tick(), 'native_observed')
+        from datetime import datetime, timezone
+        start = datetime(2026, 1, 10, 12, tzinfo=timezone.utc).timestamp()
+        with patch.object(self.m.time, 'time', return_value=start):
+            self.assertEqual(self.tick(), 'submitted')
+        original, log = self.transcript.read_text(), self.log.read_text()
+        def utc(seconds):
+            return datetime.fromtimestamp(start+seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        def submitted(seconds):
+            local = datetime.fromtimestamp(start+seconds).strftime('%m%d %H:%M:%S.%f')
+            return self.submit.replace('0101 12:00:00.010000', local)
+        reply = dict(step_index=11, type='USER_INPUT', source='USER_EXPLICIT', status='DONE',
+                     content='<USER_REQUEST>\nmanual reply\n</USER_REQUEST>', created_at=utc(30))
+        model = dict(step_index=12, type='PLANNER_RESPONSE', source='MODEL', status='DONE', created_at=utc(31))
+        def exercise(rows, suffix):
+            self.transcript.write_text(original+''.join(json.dumps(r)+'\n' for r in rows))
+            self.log.write_text(log+suffix)
+            return self.tick()
+        valid = submitted(30.1)
+        for later in ['', submitted(1), valid.replace(self.tid, str(uuid.uuid4())), valid*2,
+                      valid.replace('status:OK', 'status:FAILED') + valid]:
+            self.assertEqual(exercise([reply,model],later), 'pending_no_replay')
+        for rows in ([reply], [dict(reply, created_at=utc(1)),model], [reply,dict(model, created_at=utc(25))],
+                     [reply,dict(model, status='RUNNING')], [reply,dict(model, step_index=11)],
+                     [dict(reply,content='<USER_REQUEST>\n任务请继续\n</USER_REQUEST>'),model],
+                     [dict(reply,content='<USER_REQUEST>\nmanual reply'),model],
+                     [reply,model,dict(reply,step_index=13)]):
+            self.assertEqual(exercise(rows, valid),'pending_no_replay')
+        self.assertEqual(exercise([reply,model],valid),'native_observed')
+        record, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        self.assertTrue(record['superseded_by_human'])
+        self.assertFalse(record['sender_proven'])
+        snapshot = dict(panel_inventory=[self.row])
+        self.m.step(self.g, snapshot, self.home, self.w)
+        self.assertEqual(snapshot['agy_524']['native_receipts'], 0)
+        self.assertEqual(snapshot['agy_524']['native_observations_without_ack'], 1)
+        self.assertEqual(len(self.sends), 1)
 
 if __name__ == '__main__':
     unittest.main()
