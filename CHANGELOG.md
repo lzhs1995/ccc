@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.12
+
+- Extend AGY `Error 524` / config-pinned `Error 502` SSL EOF continuation in `ccc_herdr_agy`:
+  - Prove exhausted `generation_502_eof` retry chains after a closed, independently paired historical non-EOF 502 error (`_eof_retry_evidence`, verifying paired errorreport records, subsequent `SYSTEM_MESSAGE` + `MODEL DONE` progress, and all 8 retry checkpoints), plus aligned 32 MiB `tail()` boundary preservation and `_recorded_502` receipt reconciliation.
+  - Add pure `cmux` (non-Herdr) AGY pane continuation (`screen_plain`, `screen_survey_plain`, `_step_cmux_agy`), strictly excluding `discovery_excluded_surface_ids` (zero overlap with Herdr), verifying exact `agy_binary` + `agy_pin` + kernel `presence/<sid>.lock` + `cli-*.log` + `transcript.jsonl`, and sharing `herdr-agy-input-ledger.json` single-shot dedup & backoff.
+
 ## 0.3.11
 
 - Fix three live AGY recovery edge cases in `ccc_herdr_agy`:

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import time
 import uuid
 
@@ -61,8 +62,11 @@ EMPTY_PROMPT_RAW = '\x1b[0m\x1b[38;5;12m>\x1b[0m'
 ARTIFACT_BANNER_RAW = re.compile(
     r' +\x1b\[0m\x1b\[1m\x1b\[38;5;3m[1-9][0-9]* artifacts? · /artifact to review\x1b\[0m'
 )
+ARTIFACT_BANNER_PLAIN = re.compile(r' +[1-9][0-9]* artifacts? · /artifact to review')
 SURVEY_LINE1_RAW = " \x1b[0m\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m"
 SURVEY_LINE2_RAW = ' \x1b[0m\x1b[38;5;12m[1] Good  [2] Fine  [3] Bad  [0] Skip\x1b[0m'
+SURVEY_LINE1_PLAIN = " How's the CLI experience so far? Help us improve:"
+SURVEY_LINE2_PLAIN = ' [1] Good  [2] Fine  [3] Bad  [0] Skip'
 STATUS_TRAY_TIMER_PREFIXES = (
     '  \x1b[0m\x1b[38;5;3m●\x1b[0m [',
     '  \x1b[0m\x1b[38;5;2m●\x1b[0m [',
@@ -107,28 +111,29 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+MAX_CARD_ROWS = 8
+
+
 def _match_wrapped_card(raw_seg, clean_seg, extra_502_eof_prefixes=()):
-    """Match an allowlisted error card across hard column wraps ('') and Ink word wraps (' ')."""
-    joined = ''.join(clean_seg)[2:]
-    kind = match_allowed(joined, extra_502_eof_prefixes)
-    if kind is not None:
-        return kind
-    if len(clean_seg) > 1:
-        kind = match_allowed(''.join(SGR.sub('', x) for x in raw_seg)[2:], extra_502_eof_prefixes)
-        if kind is not None:
-            return kind
-        if len(clean_seg) <= 7:
-            for seps in itertools.product(('', ' '), repeat=len(clean_seg) - 1):
-                if not any(seps):
-                    continue
-                parts = [clean_seg[0]]
-                for sep, chunk in zip(seps, clean_seg[1:]):
-                    parts.append(sep)
-                    parts.append(chunk)
-                kind = match_allowed(''.join(parts)[2:], extra_502_eof_prefixes)
-                if kind is not None:
-                    return kind
-    return None
+    """Require a unique full allowlisted message across at most seven physical breaks."""
+    if not 1 <= len(clean_seg) <= MAX_CARD_ROWS or not all(clean_seg):
+        return None
+
+    def messages():
+        if len(clean_seg) > 1:
+            yield ''.join(SGR.sub('', x) for x in raw_seg)[2:]
+        for seps in itertools.product(('', ' '), repeat=len(clean_seg) - 1):
+            yield clean_seg[0][2:] + ''.join(sep + part for sep, part in zip(seps, clean_seg[1:]))
+
+    matched = kind = None
+    for message in messages():
+        candidate = match_allowed(message, extra_502_eof_prefixes)
+        if candidate is not None:
+            # Different pinned relay strings can map to the same 502 kind.
+            if matched is not None and matched != message:
+                return None
+            matched, kind = message, candidate
+    return kind
 
 
 def _parse_error_card_above(raw, lines, end_idx, extra_502_eof_prefixes=()):
@@ -139,7 +144,7 @@ def _parse_error_card_above(raw, lines, end_idx, extra_502_eof_prefixes=()):
         i -= 1
     m = ID.fullmatch(lines[i]) if i >= 1 else None
     require(m and raw[i].startswith('\x1b[0m\x1b[38;5;8mError ID: '), 'no_latest_error_id')
-    for j in range(i - 1, max(-1, i - 9), -1):
+    for j in range(i - 1, max(-1, i - MAX_CARD_ROWS - 1), -1):
         require(raw[j].startswith('\x1b[0m\x1b[38;5;1m'), 'untrusted_error_card')
         if lines[j].startswith('⚠ '):
             kind = _match_wrapped_card(raw[j:i], lines[j:i], extra_502_eof_prefixes)
@@ -194,6 +199,70 @@ def screen(text, extra_502_eof_prefixes=()):
     return _parse_error_card_above(raw, lines, top_rule - 1, extra_502_eof_prefixes)
 
 
+def _valid_status_tray_plain(clean_line):
+    return bool(STATUS_TRAY_TIMER_CLEAN.fullmatch(clean_line)
+                or STATUS_TRAY_AGENT_CLEAN.fullmatch(clean_line)
+                or STATUS_TRAY_SWARM_CLEAN.fullmatch(clean_line))
+
+
+def _parse_error_card_above_plain(lines, end_idx, extra_502_eof_prefixes=()):
+    i = end_idx
+    if i >= 0 and ARTIFACT_BANNER_PLAIN.fullmatch(lines[i]):
+        i -= 1
+    while i >= 0 and not lines[i]:
+        i -= 1
+    m = ID.fullmatch(lines[i]) if i >= 1 else None
+    require(m, 'no_latest_error_id')
+    for j in range(i - 1, max(-1, i - MAX_CARD_ROWS - 1), -1):
+        require(bool(lines[j]), 'untrusted_error_card')
+        if lines[j].startswith('⚠ '):
+            kind = _match_wrapped_card(lines[j:i], lines[j:i], extra_502_eof_prefixes)
+            if kind is not None:
+                return kind, m[1], int(m[2])
+            break
+    raise Hold('outside_524_allowlist')
+
+
+def screen_plain(text, extra_502_eof_prefixes=()):
+    """Plain-text equivalent of screen() for pure cmux surfaces (always paired with kernel native proof)."""
+    lines = [SGR.sub('', line).rstrip(' ') for line in text.replace('\r\n', '\n').rstrip('\n').split('\n')]
+    require(len(lines) >= 6 and FOOTER.fullmatch(lines[-1]), 'busy_or_dialog')
+    bottom_rule = len(lines) - 2
+    rule = lines[bottom_rule]
+    require(RULE.fullmatch(rule), 'draft_or_unknown')
+    if bottom_rule >= 2 and lines[bottom_rule - 2] == rule and lines[bottom_rule - 1] == '>':
+        top_rule = bottom_rule - 2
+    else:
+        top_rule = None
+        for tray_len in range(1, 9):
+            mid_rule = bottom_rule - tray_len - 1
+            if mid_rule < 2:
+                break
+            if (lines[mid_rule] == rule and lines[mid_rule - 2] == rule
+                    and lines[mid_rule - 1] == '>'
+                    and all(_valid_status_tray_plain(lines[k]) for k in range(mid_rule + 1, bottom_rule))):
+                top_rule = mid_rule - 2
+                break
+        require(top_rule is not None, 'draft_or_unknown')
+    return _parse_error_card_above_plain(lines, top_rule - 1, extra_502_eof_prefixes)
+
+
+def screen_survey_plain(text, extra_502_eof_prefixes=()):
+    """Plain-text AGY CLI feedback survey detector for pure cmux surfaces."""
+    lines = [SGR.sub('', line).rstrip(' ') for line in text.replace('\r\n', '\n').rstrip('\n').split('\n')]
+    if len(lines) < 6 or not FOOTER.fullmatch(lines[-1]):
+        return None
+    k = len(lines) - 2
+    while k >= 0 and not lines[k]:
+        k -= 1
+    if k < 2 or lines[k] != SURVEY_LINE2_PLAIN or lines[k - 1] != SURVEY_LINE1_PLAIN:
+        return None
+    try:
+        return _parse_error_card_above_plain(lines, k - 2, extra_502_eof_prefixes)
+    except Hold:
+        return None
+
+
 def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
@@ -204,7 +273,9 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
     with path.open('rb') as f:
         require(os.path.samestat(os.fstat(f.fileno()), before), 'descriptor_changed')
         offset = max(0, before.st_size - limit)
-        f.seek(offset)
+        # A bounded window may start exactly on a record boundary.
+        f.seek(offset - 1 if offset else 0)
+        partial = offset > 0 and f.read(1) != b'\n'
         want = before.st_size - offset
         data = f.read(want)
         after = path.lstat()
@@ -238,7 +309,7 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
                       and before.st_mtime_ns == after.st_mtime_ns
                       and len(data) == want and data.endswith(b'\n'))
             require(stable, 'unstable_tail')
-    if offset:
+    if partial:
         require(b'\n' in data, 'unstable_tail')
         pos = data.index(b'\n') + 1
         offset += pos
@@ -246,7 +317,18 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
     return (before.st_dev, before.st_ino), offset, data
 
 
-def log_events(data, offset=0, extra_502_eof_prefixes=()):
+def _recorded_502(attempt, offset, line, msg):
+    """Recognize one already written failure for reconciliation only."""
+    return (attempt is not None and attempt.get('kind') == 'generation_502_eof'
+            and attempt.get('phase') in ('submitted', 'write_unknown')
+            and attempt.get('input_operations') == 1 and offset == attempt.get('log_end')
+            and line.endswith(b'\n') and digest(line) == attempt.get('failure_hash')
+            and re.fullmatch(r'agent executor error: generating and executing: Error 502, Message: '
+                             r'[^,\r\n]+EOF occurred in violation of protocol \(_ssl\.c:[0-9]+\), '
+                             r'Status: UNAVAILABLE, Details: \[\]', msg) is not None)
+
+
+def log_events(data, offset=0, extra_502_eof_prefixes=(), *, receipt_attempt=None):
     duplicate = None
     for line in data.splitlines(keepends=True):
         offset += len(line)
@@ -273,6 +355,9 @@ def log_events(data, offset=0, extra_502_eof_prefixes=()):
                 yield offset, 'veto', None, None
         elif msg.startswith('agent executor error'):
             kind = match_allowed(msg, extra_502_eof_prefixes) if (level == 'E' and where == 'errorreport.go') else None
+            if (kind is None and level == 'E' and where == 'errorreport.go'
+                    and _recorded_502(receipt_attempt, offset, line, msg)):
+                kind = 'generation_502_eof'
             if kind is not None:
                 duplicate = msg[len(PREFIX):]
                 yield offset, 'error', kind, digest(line)
@@ -416,6 +501,123 @@ def _progress_between_failures(log, transcript, chain, index, extra_502_eof_pref
     return digest(history + b''.join(h.encode('ascii') for _, _, _, h in chain))
 
 
+def _eof_retry_evidence(log, transcript, events, sid, trajectory, index, pins):
+    """Prove an exhausted EOF run after a closed, independently paired historical 502."""
+    why = 'unproven_eof_history'
+    require(transcript and events[-1][1:3] == ('error', 'generation_502_eof'), why)
+    submit = max((i for i, e in enumerate(events) if e[1] == 'submit'), default=-1)
+    require(submit >= 2 and events[submit][2] == (sid, trajectory)
+            and events[submit-2][1:3] == ('prefix', ('Forwarding', sid))
+            and events[submit-1][1:3] == ('prefix', ('Sending', sid)), why)
+    turn = events[submit+1:]
+    require(4 <= len(turn) <= 32 and [e[1] for e in turn].count('veto') == 2, why)
+    rows = []
+    for raw in reversed(transcript[2].splitlines()):
+        row = json.loads(raw)
+        require(isinstance(row, dict) and type(row.get('step_index')) is int, why)
+        rows.append(row)
+        if row.get('type') == 'USER_INPUT':
+            break
+    rows.reverse()
+    require(len(rows) >= 12 and rows[0].get('type') == 'USER_INPUT'
+            and rows[0].get('source') == 'USER_EXPLICIT' and rows[0].get('status') == 'DONE'
+            and rows[-1]['step_index'] == index - 1, why)
+    times = [_input_time(r) for r in rows]
+    stamps = [_logged_at(log, e, times[0]) for e in events[submit-2:submit+1]]
+    require(stamps == sorted(stamps) and all(abs(t-times[0]) <= 2 for t in stamps), why)
+    _, base, data = log
+
+    def record(end):
+        start = data.rfind(b'\n', 0, end-1) + 1
+        line = data[start:end-1].decode('utf-8')
+        h = HEADER.fullmatch(line)
+        require(h and h[1] == 'E' and h[2] == 'errorreport.go', why)
+        return start, line[21:].split()[0], h[3]
+
+    history = []
+    retired = None
+    for n, ev in enumerate(turn):
+        if n and retired == n-1:
+            continue
+        require(ev[1] in ('error', 'veto'), why)
+        end = ev[0] - base
+        start, worker, msg = record(end)
+        next_end = data.find(b'\n', end) + 1
+        require(next_end > end and msg.startswith(PREFIX), why)
+        near, mirror_worker, mirror = record(next_end)
+        require(near == end and worker == mirror_worker and mirror == msg[len(PREFIX):], why)
+        if ev[1] == 'veto':
+            require(retired is None and n+2 < len(turn) and turn[n+1][:2] == (base+next_end, 'veto')
+                    and turn[n+2][1:3] in (('error', 'generation'), ('error', 'summary'))
+                    and re.fullmatch(re.escape(EOF_502_PREFIX) + r'[^,\r\n]{1,512}, Status: UNAVAILABLE, Details: \[\]', msg)
+                    and 'EOF occurred' not in msg, why)
+            retired = n
+        history.append((ev, start, worker, msg, next_end))
+    require(retired is not None, why)
+    previous = stamps[-1]
+    gap_count = 0
+    progressed = False
+    for k, r in enumerate(rows[1:-8], 1):
+        require(times[k] >= times[k-1] and r.get('source') in ('SYSTEM', 'MODEL')
+                and r.get('type') in ('PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE')
+                and PREFIX not in str(r.get('content', '')), why)
+        delta = r['step_index'] - rows[k-1]['step_index']
+        require(delta in (1, 2), why)
+        if delta == 2:
+            require(gap_count < len(history)-1 and r['type'] == 'SYSTEM_MESSAGE'
+                    and r['source'] == 'SYSTEM' and r.get('status') == 'DONE', why)
+            prior, _, _, _, mirror_end = history[gap_count]
+            stamp = _logged_at(log, prior, times[k])
+            require(previous < stamp and times[k-1] <= stamp and int(stamp) == int(times[k])
+                    and 0 <= _logged_at(log, (base+mirror_end,), times[k]) - stamp < 1, why)
+            if gap_count and history[gap_count-1][0][1] == 'veto':
+                require(progressed, why)
+            previous, progressed = stamp, False
+            gap_count += 1
+        if (r['source'] == 'MODEL' and r['type'] in ('GENERIC', 'PLANNER_RESPONSE')
+                and r.get('status') == 'DONE' and times[k] > previous):
+            progressed = True
+    require(progressed and gap_count == len(history)-1 and rows[-9]['type'] == 'SYSTEM_MESSAGE'
+            and rows[-9]['source'] == 'SYSTEM' and rows[-9].get('status') == 'DONE'
+            and rows[-10]['source'] == 'MODEL' and rows[-10].get('status') == 'DONE'
+            and rows[-10]['type'] in ('GENERIC', 'PLANNER_RESPONSE'), why)
+    failure, stop, worker, message, mirror_end = history[-1]
+    require(match_allowed(message, pins) == 'generation_502_eof', why)
+    detail = message[len(PREFIX + 'generating and executing: '):]
+    start = history[-2][4]
+    checkpoints = []
+    end = start
+    for line in data[start:].splitlines(keepends=True):
+        end += len(line)
+        if b'machine_generate.go:' not in line:
+            continue
+        h = HEADER.fullmatch(line[:-1].decode('utf-8'))
+        require(h and h[1] == 'I' and h[2] == 'machine_generate.go', why)
+        if end < stop and _logged_at(log, (base+end,), times[-10]) < times[-10]:
+            continue
+        require(end <= stop and line[21:].split()[0].decode() == worker, why)
+        checkpoints.append((end, h[3]))
+    require(len(checkpoints) == 8, why)
+    due = None
+    for n, (end, text) in enumerate(checkpoints, 1):
+        r = rows[n-9]
+        msg = re.fullmatch(r'Run: attempt ' + str(n) + r' failed \(' + re.escape(detail)
+                           + r'\), retrying in ([0-9]{1,3}(?:\.[0-9]{1,9})?)s', text)
+        stamp = _logged_at(log, (base+end,), times[n-9])
+        require(msg and 0 < float(msg[1]) <= 120 and stamp > previous
+                and times[n-10] <= times[n-9] and int(stamp) == int(times[n-9])
+                and (due is None or abs(stamp-due) <= 2)
+                and r['step_index'] == index - 9 + n and r['step_index'] == rows[n-10]['step_index'] + 1
+                and r.get('type') == 'ERROR_MESSAGE' and r.get('source') == 'SYSTEM'
+                and r.get('status') == 'DONE' and r.get('error') == f'API error (attempt {n}): ' + detail, why)
+        previous, due = stamp, stamp + float(msg[1])
+    final = _logged_at(log, failure, times[-1])
+    require(previous < final <= time.time()+2 and abs(final-due) <= 2
+            and 0 <= _logged_at(log, (base+mirror_end,), times[-1]) - final < 1, why)
+    stable_rows = b'\n'.join(transcript[2].splitlines()[-len(rows):])
+    return submit, digest(stable_rows + data[events[submit-2][0]-base:mirror_end])
+
+
 def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
     kind, trajectory, index = card
     _, offset, data = log
@@ -425,11 +627,20 @@ def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
     submit = latest - 1
     while submit >= 0 and events[submit][1] == 'error':
         submit -= 1
+    eof_hash = None
+    if kind == 'generation_502_eof' and submit >= 0 and events[submit][1] == 'veto':
+        try:
+            submit, eof_hash = _eof_retry_evidence(
+                log, transcript, events, sid, trajectory, index, extra_502_eof_prefixes)
+        except (ValueError, KeyError, IndexError, TypeError, OverflowError, OSError) as exc:
+            raise Hold('no_current_native_524') from exc
     require(submit >= 0 and events[submit][1:3] == ('submit', (sid, trajectory)),
             'no_current_native_524')
     proof = dict(trajectory=trajectory, index=index, kind=kind, log_end=events[-1][0],
                  failure_hash=events[-1][3], submit_hash=events[submit][3])
-    if latest > submit + 1:
+    if eof_hash is not None:
+        proof['sequence_hash'] = eof_hash
+    elif latest > submit + 1:
         try:
             proof['sequence_hash'] = _progress_between_failures(
                 log, transcript, events[submit:], index, extra_502_eof_prefixes)
@@ -440,7 +651,7 @@ def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
     return proof
 
 
-def native(process, files, *, min_offset=None, extra_502_eof_prefixes=()):
+def native(process, files, *, min_offset=None, pending=(), extra_502_eof_prefixes=()):
     """Resolve AGY's current store via kernel-held files, including profile homes."""
     locks = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
     logs = [p for p in files if p.parent.name == 'log' and re.fullmatch(r'cli-[0-9_]+\.log', p.name)]
@@ -461,6 +672,7 @@ def native(process, files, *, min_offset=None, extra_502_eof_prefixes=()):
     require(not choices or choices == [sid], 'process_conversation_conflict')
     transcript = root / 'brain' / sid / '.system_generated/logs/transcript.jsonl'
     log_pin, off, log_data = tail(log, files[log], limit=LOG_TAIL_LIMIT, allow_append=True)
+    need_expand = False
     if off > 0:
         # Telemetry spam can push either the preceding submit, the 524 error
         # itself, or a pending attempt's log_end behind the 4 MiB tail. Expand
@@ -469,10 +681,37 @@ def native(process, files, *, min_offset=None, extra_502_eof_prefixes=()):
         if not need_expand and min_offset is None:
             tail_events = list(log_events(log_data, off, extra_502_eof_prefixes))
             need_expand = not any(k == 'submit' for _, k, _, _ in tail_events)
-        if need_expand:
+        if need_expand and LOG_TAIL_LIMIT < LOG_MAX_TAIL_LIMIT:
             exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
             require(exp_pin == log_pin, 'writer_replaced')
     pin, start, data = tail(transcript)
+    if off and min_offset is not None and not need_expand and LOG_TAIL_LIMIT < LOG_MAX_TAIL_LIMIT:
+        # Only queued receipts need a pre-error submit chain. Never widen a
+        # direct receipt merely because there are fewer than nine submits.
+        for attempt in pending:
+            if (attempt['phase'] != 'submitted' or attempt['native']['sid'] != sid
+                    or attempt['native']['transcript'] != list(pin) or attempt['native']['log'] != list(log_pin)):
+                continue
+            cursor = attempt['position']['end'] - start
+            if not 0 < cursor < len(data) or data[cursor-1:cursor] != b'\n':
+                continue
+            rows = data[cursor:].splitlines()[:9]
+            for number, raw in enumerate(rows):
+                item = json.loads(raw)
+                if item.get('type') != 'USER_INPUT':
+                    break
+                if _request_text(item.get('content')) == PROMPT:
+                    if number:
+                        needed = 1 + 2 * number
+                        chain = log_events(log_data[:attempt['log_end']-off], off, extra_502_eof_prefixes,
+                                           receipt_attempt=attempt)
+                        if sum(end < attempt['log_end'] for end, *_ in chain) < needed:
+                            exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
+                            require(exp_pin == log_pin, 'writer_replaced')
+                            pin2, start, data = tail(transcript)
+                            require(pin2 == pin, 'writer_replaced')
+                    break
+            break
     item = json.loads(data.splitlines()[-1])
     require(type(item.get('step_index')) is int, 'missing_native_step')
     identity = dict(sid=sid, log=list(log_pin), transcript=list(pin), lock=files[lock])
@@ -480,8 +719,174 @@ def native(process, files, *, min_offset=None, extra_502_eof_prefixes=()):
     return identity, position, (log_pin, off, log_data), (pin, start, data)
 
 
+def _logged_at(log, event, anchor):
+    """Match local month/day and clock to a UTC anchor, rejecting DST ambiguity."""
+    from datetime import datetime, timedelta
+    _, off, data = log
+    end = event[0] - off
+    start = data.rfind(b'\n', 0, end - 1) + 1
+    token = data[start + 1:start + 21].decode('ascii')
+    date = datetime.fromtimestamp(anchor).date()
+    clock = datetime.strptime(token[5:], '%H:%M:%S.%f').time()
+    matches = set()
+    for delta in (-1, 0, 1):
+        local = datetime.combine(date + timedelta(days=delta), clock)
+        if local.strftime('%m%d') != token[:4]:
+            continue
+        for fold in (0, 1):
+            stamp = local.replace(fold=fold).timestamp()
+            if datetime.fromtimestamp(stamp) == local:
+                matches.add(stamp)
+    if len(matches) != 1:
+        raise ValueError('ambiguous_log_clock')
+    return matches.pop()
+
+
+def _input_time(item):
+    from datetime import datetime
+    stamp = item['created_at']
+    if not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z', stamp):
+        raise ValueError('invalid_input_clock')
+    return datetime.fromisoformat(stamp[:-1] + '+00:00').timestamp()
+
+
+def _request_text(text):
+    if not isinstance(text, str):
+        return None
+    # A prefix cannot prove that the transcript contains a single request.
+    if any(text.count(tag) > 1 for tag in ('<USER_REQUEST>', '</USER_REQUEST>',
+                                         '<ADDITIONAL_METADATA>', '</ADDITIONAL_METADATA>')):
+        return None
+    match = re.fullmatch(r'<USER_REQUEST>\n(.+?)\n</USER_REQUEST>'
+                         r'(?:\n<ADDITIONAL_METADATA>\n.*?</ADDITIONAL_METADATA>)?\n?', text, re.S)
+    if not match or any(tag in match[1] for tag in ('<ADDITIONAL_METADATA>', '</ADDITIONAL_METADATA>')):
+        return None
+    return match[1]
+
+
+def _receipt_window(a):
+    """Bind native receipt times to the only wire that could have sent the input."""
+    if a['binding'].get('host') == 'cmux':
+        if (a['phase'] not in ('submitted', 'write_unknown') or a['input_operations'] != 1
+                or a['wire_requests'] != 1):
+            raise ValueError('ambiguous_wire')
+        start = a['write_started_at']
+        end = a.get('response_at', start) if a['phase'] == 'submitted' else start
+        clocks = (a['attempted_at'], start, end)
+        if not all(type(t) in (int, float) and math.isfinite(t) for t in clocks) or tuple(sorted(clocks)) != clocks:
+            raise ValueError('invalid_wire_clock')
+        return start, end + 2
+    from ccc_herdr_lifecycle import canonical
+    wires = a['wire_subattempts']
+    if (a['phase'] not in ('submitted', 'write_unknown') or a['input_operations'] != 1
+            or not isinstance(wires, list) or len(wires) != a['wire_requests'] or len(wires) not in (1, 2)):
+        raise ValueError('ambiguous_wire')
+    wire = wires[-1]
+    target = a['binding']['pane_id']
+    if len(wires) == 2:
+        from ccc_herdr_guard import single_input_wire_proven
+        if a['phase'] != 'submitted' or not single_input_wire_proven(a):
+            raise ValueError('unproven_fallback')
+        method, params = 'pane.send_input', dict(pane_id=target, text=PROMPT, keys=['enter'])
+    else:
+        method, params = 'agent.prompt', dict(target=target, text=PROMPT)
+    if (wire['method'] != method or a['last_wire_method'] != method or wire['params'] != params
+            or wire['schema'] != 'herdr-original-wire-intent-v1' or wire['ordinal'] != len(wires)
+            or not re.fullmatch('[a-f0-9]{32}', wire['wire_intent_id'])
+            or wire['binding_sha256'] != digest(canonical(a['binding']))
+            or wire['params_sha256'] != digest(canonical(params))
+            or wire['parent_intent_id'] != a['intent_id'] or wire['pane_id'] != target
+            or wire['socket'] != a['binding']['socket'] or wire['input_operations'] != 1
+            or wire['wire_requests'] != 1):
+        raise ValueError('unbound_wire')
+    start = wire['write_started_at']
+    if a['phase'] == 'submitted':
+        response = a['host_response']
+        if (wire['phase'] != 'host_accepted' or wire['host_response'] != response
+                or not isinstance(response, dict) or 'result' not in response or 'error' in response):
+            raise ValueError('unconfirmed_wire')
+        end = wire['response_at']
+    else:
+        # A disconnected write can yield a native observation only.
+        if wire['phase'] != 'write_unknown' or 'host_response' in wire or 'host_response' in a:
+            raise ValueError('ambiguous_disconnect')
+        end = start
+    clocks = (a['attempted_at'], wire['created_at'], a['write_started_at'], start, end)
+    if not all(type(t) in (int, float) and math.isfinite(t) for t in clocks) or tuple(sorted(clocks)) != clocks:
+        raise ValueError('invalid_wire_clock')
+    return start, end + 2
+
+
+def _receipt_timing(item, times, window):
+    # Integer-second AGY rows represent a whole second. Preserve precision
+    # when the transcript explicitly supplies a fractional UTC timestamp.
+    start, end = window
+    received = _input_time(item)
+    return (start <= times[0] <= times[-1] <= end and times == sorted(times)
+            and int(times[-1]) == int(received)
+            and ('.' not in item['created_at'] or start <= received <= end))
+
+
+def _queued_receipt(a, log, events, failure, prior, rows):
+    """Reconcile late transcript rows only against the exact pre-error submit chain."""
+    if a['phase'] != 'submitted' or a['wire_requests'] != 1 or a.get('sequence_hash'):
+        return False
+    window = _receipt_window(a)
+    sid = a['native']['sid']
+    start = a['write_started_at']
+    anchor = json.loads(prior)
+    if (anchor.get('step_index') != a['position']['step'] or anchor.get('type') != 'USER_INPUT'
+            or anchor.get('source') != 'USER_EXPLICIT' or anchor.get('status') != 'DONE'):
+        return False
+    first = failure - 2 * (len(rows) - 1) - 1
+    if first < 0 or events[failure-1][3] != a['submit_hash']:
+        return False
+    submit = ('submit', (sid, a['trajectory']))
+    stamp = _input_time(anchor)
+    if events[first][1:3] != submit or int(_logged_at(log, events[first], stamp)) != stamp:
+        return False
+    for earlier in reversed(events[:first]):
+        if earlier[1] == 'prefix':
+            continue
+        if earlier[1] == 'submit' and _logged_at(log, earlier, stamp) >= stamp:
+            return False
+        break
+    for n, row in enumerate(rows[:-1]):
+        stamped = _input_time(row)
+        sending, sent = events[first+1+2*n:first+3+2*n]
+        if (not stamp < stamped or sending[1:3] != ('prefix', ('Sending', sid))
+                or sent[1:3] != submit or int(_logged_at(log, sending, stamped)) != stamped
+                or int(_logged_at(log, sent, stamped)) != stamped
+                or not _logged_at(log, sending, stamped) <= _logged_at(log, sent, stamped)):
+            return False
+        stamp = stamped
+    failed_at = _logged_at(log, events[failure], start)
+    if not stamp + 1 <= failed_at <= a['attempted_at']:
+        return False
+    after = events[failure+1:failure+4]
+    if [e[1:3] for e in after] != [('prefix', ('Forwarding', sid)), ('prefix', ('Sending', sid)), submit]:
+        return False
+    received = _input_time(rows[-1])
+    times = [_logged_at(log, event, start) for event in after]
+    if not _receipt_timing(rows[-1], times, window) or int(times[0]) != int(received):
+        return False
+    return _uncontested(log, events[failure+4:], received)
+
+
+def _uncontested(log, subsequent, received):
+    # A later event cannot hide a second input within the receipt second.
+    last = int(received) + 1
+    for event in subsequent:
+        if event[1] in ('prefix', 'submit', 'veto'):
+            when = _logged_at(log, event, received)
+            if when < last:
+                return False
+            last = when
+    return True
+
+
 def receipt(attempt, proof, extra_502_eof_prefixes=()):
-    """Check the first subsequent typed request and its native trajectory."""
+    """Require the original file and the first post-error request on its trajectory."""
     identity, pos, log, transcript = proof
     if identity != attempt['native'] or pos['end'] <= attempt['position']['end']:
         return False
@@ -492,77 +897,148 @@ def receipt(attempt, proof, extra_502_eof_prefixes=()):
     prior = data[:pos0].splitlines()
     if not prior or digest(prior[-1]) != attempt['position']['last']:
         return False
-    prefix = '<USER_REQUEST>\n' + PROMPT + '\n</USER_REQUEST>'
-    matched_first = False
-    matched_queued = False
-    seen_other_user = False
-    for raw in data[pos0:].splitlines():
+    rows = []
+    remaining = iter(data[pos0:].splitlines())
+    system_count = 0
+    for raw in remaining:
         item = json.loads(raw)
-        if item.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT'):
+        if not isinstance(item, dict):
+            return False
+        if item.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT') and not rows:
+            system_count += 1
+            if (item.get('source') != 'SYSTEM' or item.get('status') != 'DONE'
+                    or item.get('step_index') != attempt['index'] + system_count):
+                return False
             continue
         text = item.get('content')
-        is_explicit = (item.get('type') == 'USER_INPUT' and item.get('source') == 'USER_EXPLICIT'
-                       and item.get('status') == 'DONE' and item['step_index'] > attempt['index']
-                       and isinstance(text, str))
-        if is_explicit and (text == prefix or text.startswith(prefix + '\n<ADDITIONAL_METADATA>\n')):
-            if not seen_other_user:
-                matched_first = True
-            else:
-                matched_queued = True
-            break
-        if is_explicit:
-            seen_other_user = True
-            continue
-        if not seen_other_user:
+        if (item.get('type') != 'USER_INPUT' or item.get('source') != 'USER_EXPLICIT'
+                or item.get('status') != 'DONE' or type(item.get('step_index')) is not int
+                or item['step_index'] != attempt['index'] + system_count + len(rows) + 1
+                or not isinstance(text, str)):
             return False
-    if not (matched_first or matched_queued):
+        rows.append(item)
+        request = _request_text(text)
+        if request == PROMPT:
+            break
+        if len(rows) > 8 or request is None:
+            return False
+    else:
         return False
     _, off, log_bytes = log
     if off >= attempt['log_end']:
         return False
-    events = list(log_events(log_bytes, off, extra_502_eof_prefixes))
-    if not any(end == attempt['log_end'] and h == attempt['failure_hash']
-               for end, _, _, h in events):
+    events = list(log_events(log_bytes, off, extra_502_eof_prefixes, receipt_attempt=attempt))
+    failure = next((i for i, e in enumerate(events) if e == (
+        attempt['log_end'], 'error', attempt['kind'], attempt['failure_hash'])), None)
+    if failure is None:
         return False
-    if matched_queued:
-        return any(end > attempt['log_end'] and kind == 'submit'
-                   and value == (identity['sid'], attempt['trajectory'])
-                   for end, kind, value, _ in events)
-    prefixes = []
-    for end, kind, value, _ in events:
-        if end <= attempt['log_end']:
-            continue
-        if kind == 'prefix' and value[1] == identity['sid']:
-            prefixes.append(value[0])
-            if prefixes not in (['Forwarding'], ['Forwarding', 'Sending'], ['Sending']):
+    try:
+        received = _input_time(rows[-1])
+        last = int(received) + 1
+        step = rows[-1]['step_index']
+        for raw in remaining:
+            other = json.loads(raw)
+            if other.get('type') == 'USER_INPUT' or other.get('source') == 'USER_EXPLICIT':
+                stamp = _input_time(other)
+                if stamp < last or other['step_index'] <= step:
+                    return False
+                last, step = stamp, other['step_index']
+        if len(rows) > 1:
+            if system_count:
                 return False
-            continue
-        return kind == 'submit' and value == (identity['sid'], attempt['trajectory'])
+            return _queued_receipt(attempt, log, events, failure, prior[-1], rows)
+        prefixes = []
+        for n, event in enumerate(events[failure+1:], failure+1):
+            _, kind, value, _ = event
+            if kind == 'prefix' and value[1] == identity['sid']:
+                prefixes.append(value[0])
+                if prefixes not in (['Forwarding'], ['Forwarding', 'Sending'], ['Sending']):
+                    return False
+                continue
+            if kind != 'submit' or value != (identity['sid'], attempt['trajectory']):
+                return False
+            window = _receipt_window(attempt)
+            times = [_logged_at(log, e, window[0]) for e in events[failure+1:n+1]]
+            return (_receipt_timing(rows[0], times, window)
+                    and _uncontested(log, events[n+1:], received))
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return False
     return False
 
 
-def superseded(attempt, proof):
-    """Return True if a newer explicit human turn + completed model turn superseded this pending attempt."""
-    identity, pos, _, transcript = proof
-    if identity != attempt['native'] or pos['end'] <= attempt['position']['end']:
-        return False
+def superseded(attempt, proof, extra_502_eof_prefixes=()):
+    """A later independent human request plus model work is observation only."""
+    identity, pos, log, transcript = proof
     _, offset, data = transcript
-    pos0 = attempt['position']['end'] - offset
-    if pos0 <= 0 or data[pos0-1:pos0] != b'\n':
+    cursor = attempt['position']['end'] - offset
+    if (identity != attempt['native'] or not 0 < cursor < len(data)
+            or pos['end'] != offset + len(data) or data[cursor-1:cursor] != b'\n'):
         return False
-    prior = data[:pos0].splitlines()
+    prior = data[:cursor].splitlines()
     if not prior or digest(prior[-1]) != attempt['position']['last']:
         return False
-    seen_user = False
-    for raw in data[pos0:].splitlines():
-        item = json.loads(raw)
-        if (item.get('type') == 'USER_INPUT' and item.get('source') == 'USER_EXPLICIT'
-                and item.get('status') == 'DONE' and item['step_index'] > attempt['index']):
-            seen_user = True
-        elif (seen_user and item.get('source') == 'MODEL'
-                and item.get('type') in ('PLANNER_RESPONSE', 'GENERIC')
-                and item.get('status') == 'DONE'):
+    try:
+        _, deadline = _receipt_window(attempt)
+        _, off, raw_log = log
+        events = list(log_events(raw_log, off, extra_502_eof_prefixes, receipt_attempt=attempt))
+        failure = next((i for i, event in enumerate(events) if event == (
+            attempt['log_end'], 'error', attempt['kind'], attempt['failure_hash'])), None)
+        if failure is None:
+            return False
+        # A late queued row, a disputed continuation, or a different native
+        # trajectory cannot retire the outstanding attempt via this fallback.
+        rows = iter(data[cursor:].splitlines())
+        for step, raw in enumerate(rows, attempt['index'] + 1):
+            item = json.loads(raw)
+            if (type(item.get('step_index')) is not int or item['step_index'] != step
+                    or item.get('status') != 'DONE'):
+                return False
+            if item.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT') and item.get('source') == 'SYSTEM':
+                continue
+            text = _request_text(item.get('content'))
+            if (item.get('type') != 'USER_INPUT' or item.get('source') != 'USER_EXPLICIT'
+                    or not text or not text.strip() or text.strip() == PROMPT):
+                return False
+            user_time = _input_time(item)
+            break
+        else:
+            return False
+        if user_time <= deadline:
+            return False
+        suffix = events[failure + 1:]
+        prefixes = []
+        for n, event in enumerate(suffix):
+            if event[1] == 'prefix' and event[2][1] == identity['sid']:
+                prefixes.append(event[2][0])
+                continue
+            if (prefixes not in ([], ['Sending'], ['Forwarding'], ['Forwarding', 'Sending'])
+                    or event[1:3] != ('submit', (identity['sid'], attempt['trajectory']))):
+                return False
+            times = [_logged_at(log, e, user_time) for e in suffix[:n+1]]
+            if (times[0] <= deadline or times != sorted(times) or int(times[-1]) != int(user_time)
+                    or not _uncontested(log, suffix[n+1:], user_time)):
+                return False
+            break
+        else:
+            return False
+        for index, raw in enumerate(rows, step + 1):
+            model = json.loads(raw)
+            if (type(model.get('step_index')) is not int or model['step_index'] != index
+                    or model.get('status') != 'DONE'):
+                return False
+            if model.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT') and model.get('source') == 'SYSTEM':
+                continue
+            if (model.get('source') != 'MODEL' or model.get('type') not in ('PLANNER_RESPONSE', 'GENERIC')
+                    or _input_time(model) < user_time):
+                return False
+            for rest in rows:
+                later = json.loads(rest)
+                if later.get('type') == 'USER_INPUT' or later.get('source') == 'USER_EXPLICIT':
+                    if _input_time(later) < int(user_time) + 1 or later['step_index'] <= index:
+                        return False
             return True
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
+        return False
     return False
 
 
@@ -597,23 +1073,66 @@ def card_read(guard, endpoint, row, wire):
     return screen(_raw_pane_read(guard, endpoint, row, wire), _extra_502_eof_prefixes(guard.guard_config))
 
 
-def _try_dismiss_survey(guard, endpoint, row, wire):
-    """Safely skip AGY's exact 2-line CLI experience survey when blocking an allowlisted error."""
-    extra = _extra_502_eof_prefixes(guard.guard_config)
+def _survey_target(guard, endpoint, row, wire):
+    terminal = row['native_terminal_observation']
+    leader = _snapshot_leader(terminal, guard.guard_config.get('agy_binary'))
+    target = dict(generation=wire.generation(endpoint, row, leader, row['server']),
+                  binding=terminal['binding'], workspace=row['inner_workspace_id'], tab=row['inner_tab_id'])
+    return digest(json.dumps(target, sort_keys=True).encode())
+
+
+def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
+    """Only skip a proven survey. Never combine the key and a continuation in one cycle."""
     text = _raw_pane_read(guard, endpoint, row, wire)
+    extra = _extra_502_eof_prefixes(guard.guard_config)
     card = screen_survey(text, extra)
     if card is None:
-        return False
-    policy(guard, endpoint)
-    identity, position, log, transcript = observation(guard, endpoint, row, wire)
-    event = provenance(log, identity['sid'], card, transcript, extra)
-    if position['step'] + 1 != event['index']:
-        return False
-    if screen_survey(_raw_pane_read(guard, endpoint, row, wire), extra) != card:
-        return False
-    wire.request(endpoint, row['server'], 'pane.send_input',
-                 {'pane_id': row['pane_id'], 'text': '0', 'keys': []}, guard.scope)
-    return True
+        return None
+    target = _survey_target(guard, endpoint, row, wire)
+
+    def verify():
+        require(_extra_502_eof_prefixes(guard.guard_config) == extra
+                and _raw_pane_read(guard, endpoint, row, wire) == text, 'screen_changed')
+        identity, position, log, transcript = observation(guard, endpoint, row, wire)
+        event = provenance(log, identity['sid'], card, transcript, extra)
+        require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
+        require(_survey_target(guard, endpoint, row, wire) == target, 'placement_changed')
+        require(_raw_pane_read(guard, endpoint, row, wire) == text, 'screen_changed')
+        policy(guard, endpoint)
+        return dict(event, native=identity, position=position)
+
+    ev = verify()
+    key = event_key(ev)
+    surveys = ledger.setdefault('surveys', {})
+    if key in surveys:
+        return 'survey_pending_no_replay'
+    attempts = ledger['attempts']
+    require(key not in attempts, 'already_recorded')
+    require(not any(a['native']['sid'] == ev['native']['sid'] and a['phase'] in
+                    ('intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
+    require(len(attempts) < 2048 and len(surveys) < 2048, 'ledger_full')
+    params = dict(pane_id=row['pane_id'], text='0', keys=[])
+    item = surveys[key] = dict(event=ev, target=target, frame=digest(text.encode()), params=params,
+                               phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
+                               input_operations=0, wire_requests=0)
+    this_cycle.add(key)
+    save()
+
+    def before_write():
+        require(item['phase'] == 'intent' and verify() == ev, 'changed_before_write')
+        item.update(phase='write_unknown', input_operations=1, wire_requests=1, write_started_at=time.time())
+        save()
+        # Recheck pauses, native progress and the two frames after durable reservation.
+        require(verify() == ev, 'changed_before_write')
+
+    response = wire.request(endpoint, row['server'], 'pane.send_input', params,
+                            guard.scope, before_write=before_write)
+    require(item['phase'] == 'write_unknown', 'survey_missing_admission')
+    if not isinstance(response, dict) or 'error' in response or not isinstance(response.get('result'), dict):
+        return 'survey_write_unknown'
+    item.update(phase='submitted', response_at=time.time())
+    save()
+    return 'survey_submitted'
 
 
 def _fd_inventory(native, pid):
@@ -760,7 +1279,7 @@ def select_agy_process(guard, terminal, agy_binary, wire=None):
     return leader
 
 
-def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset=None):
+def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset=None, pending=()):
     import ccc_codex_queue as queue
     require(row['cmux_surface_id'] == endpoint['cmux_surface_id']
             and row['cmux_workspace_id'] == endpoint['cmux_workspace_id']
@@ -795,7 +1314,7 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
             and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
             'binary_changed')
     proof = native(real, queue.process_writable_files(proc['pid'], identities=True),
-                   min_offset=min_log_offset,
+                   min_offset=min_log_offset, pending=pending,
                    extra_502_eof_prefixes=_extra_502_eof_prefixes(guard.guard_config))
     require(real == guard.process(proc['pid']), 'generation_changed')
     # A stale Herdr display SID can outlive a CLI. Only the unique current
@@ -890,6 +1409,23 @@ def load(path):
         return out
     value = json.loads(path.read_bytes(), object_pairs_hook=unique)
     require(value.get('schema') == 'ccc-agy-524-v1' and isinstance(value['attempts'], dict), 'invalid_ledger')
+    surveys = value.get('surveys', {})
+    require(isinstance(surveys, dict) and len(surveys) <= 2048, 'invalid_surveys')
+    for key, item in surveys.items():
+        event = item['event']
+        started = item['phase'] != 'intent'
+        require(item['phase'] in ('intent', 'write_unknown', 'submitted')
+                and event_key(event) == key and event['kind'] in ALLOWED_KINDS
+                and re.fullmatch(UUID, event['native']['sid']) and re.fullmatch(UUID, event['trajectory'])
+                and type(event['index']) is int and event['index'] == event['position']['step'] + 1
+                and re.fullmatch('[a-f0-9]{32}', item['intent_id'])
+                and all(re.fullmatch('[a-f0-9]{64}', h) for h in (item['frame'], item['target'],
+                        event['failure_hash'], event['submit_hash'], event['position']['last']))
+                and isinstance(item['params']['pane_id'], str)
+                and item['params'] == dict(pane_id=item['params']['pane_id'], text='0', keys=[])
+                and type(item['input_operations']) is int and type(item['wire_requests']) is int
+                and item['input_operations'] == item['wire_requests'] == int(started)
+                and ('write_started_at' in item) == started, 'invalid_survey')
     for key, attempt in value['attempts'].items():
         validate_attempt(attempt, key)
         history = attempt.get('refusals', [])
@@ -935,7 +1471,7 @@ def proven_unwritten(attempt):
             and 'host_response' not in attempt and 'received_at' not in attempt)
 
 
-def panel(guard, row, wire, ledger, save):
+def panel(guard, row, wire, ledger, save, this_cycle):
     ep = wire.endpoint_for(guard.config, row['session'])
     leader = _snapshot_leader(row['native_terminal_observation'], guard.guard_config.get('agy_binary'))
     attempts = ledger['attempts']
@@ -948,7 +1484,7 @@ def panel(guard, row, wire, ledger, save):
                              if a.get('key') == row['key'] and isinstance(a.get('log_end'), int)),
                             default=None)
         observed = observation(guard, ep, row, wire, reconciling=True,
-                               min_log_offset=pending_floor)
+                               min_log_offset=pending_floor, pending=pending)
         # A reused pane cannot acknowledge a different conversation. Its old
         # attempt remains in the ledger and still blocks the original SID.
         pending = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
@@ -977,7 +1513,7 @@ def panel(guard, row, wire, ledger, save):
                                 received_at=time.time(), sender_proven=False)
                 save()
                 return previous['phase']
-            if superseded(previous, observed):
+            if superseded(previous, observed, _extra_502_eof_prefixes(guard.guard_config)):
                 previous.update(phase='native_observed', received_at=time.time(),
                                 sender_proven=False, superseded_by_human=True)
                 save()
@@ -986,11 +1522,19 @@ def panel(guard, row, wire, ledger, save):
     try:
         ev, transcript = _candidate_with_transcript(guard, ep, row, wire)
     except Hold as exc:
-        if str(exc) == 'draft_or_unknown' and _try_dismiss_survey(guard, ep, row, wire):
-            return 'survey_dismissed'
+        if str(exc) == 'draft_or_unknown':
+            status = _try_dismiss_survey(guard, ep, row, wire, ledger, save, this_cycle)
+            if status is not None:
+                return status
         raise
     key = event_key(ev)
     policy(guard, ep)
+    survey = ledger.get('surveys', {}).get(key)
+    if survey is not None:
+        # The normal candidate path just proved the original failure and an empty editor twice.
+        require(key not in this_cycle, 'survey_wait_next_cycle')
+        require(survey['event'] == ev and survey['target'] == _survey_target(guard, ep, row, wire),
+                'different_original')
     previous = attempts.get(key)
     history = []
     if previous is not None:
@@ -1057,9 +1601,10 @@ def step(guard, snapshot, state, wire):
                     and marker.stat().st_size <= 128 and marker.read_bytes() == b'ccc-agy-524-v1\n',
                     'missing_or_invalid_ledger')
         ledger = load(path)
+        has_entries = bool(ledger['attempts'] or ledger.get('surveys'))
         if initialized or getattr(guard, 'agy_ledger_required', False):
-            require(bool(ledger['attempts']), 'missing_attempts')
-        if ledger['attempts']:
+            require(has_entries, 'missing_attempts')
+        if has_entries:
             guard.agy_ledger_required = True
     except Exception:
         report['hold'] = 'ledger_unavailable'
@@ -1082,12 +1627,13 @@ def step(guard, snapshot, state, wire):
         guard.agy_ledger_required = True
         mark_initialized()
 
-    if ledger['attempts'] and not marker.exists():
+    if has_entries and not marker.exists():
         try:
             mark_initialized()
         except OSError:
             report['hold'] = 'ledger_unavailable'
             return
+    this_cycle = set()
     for row in snapshot.get('panel_inventory', []):
         if not isinstance(row, dict):
             continue
@@ -1103,13 +1649,236 @@ def step(guard, snapshot, state, wire):
             continue
         report['panels'].append(result)
         try:
-            result['status'] = panel(guard, row, wire, ledger, save)
+            result['status'] = panel(guard, row, wire, ledger, save, this_cycle)
         except Hold as exc:
             result['status'] = str(exc)
         except Exception as exc:
             result['status'] = 'evidence_unavailable_' + type(exc).__name__
+    _step_cmux_agy(guard, report, wire, ledger, save, this_cycle)
     rows = ledger['attempts'].values()
-    report['input_operations'] = sum(a['input_operations'] for a in rows)
+    report['survey_input_operations'] = sum(a['input_operations'] for a in ledger.get('surveys', {}).values())
+    report['input_operations'] = sum(a['input_operations'] for a in rows) + report['survey_input_operations']
     report['native_receipts'] = sum(a['phase'] == 'native_received' for a in rows)
     report['native_observations_without_ack'] = sum(a['phase'] == 'native_observed' for a in rows)
     snapshot['input_operations'] = snapshot.get('input_operations', 0) + report['input_operations']
+
+
+def _cmux_policy_ok(guard, ccc_config, ws_id, sf_id, wire):
+    if not (guard.guard_config.get('armed') is True and guard.guard_config.get('agy_524') is True
+            and ccc_config.get('mode') == 'armed' and ccc_config.get('global_paused') is False
+            and ccc_config.get('agy_enabled', True) is True):
+        return False
+    if sf_id == wire.PROTECTED_SURFACE:
+        return False
+    # Never touch Herdr-hosted surfaces from the pure-cmux path.
+    if sf_id in ccc_config.get('discovery_excluded_surface_ids', []):
+        return False
+    if ws_id in ccc_config.get('agy_excluded_workspace_ids', []):
+        return False
+    for rule in ccc_config.get('workspace_rules', []):
+        if rule.get('workspace_id') == ws_id:
+            if rule.get('paused', False) is not False or rule.get('enabled', True) is not True:
+                return False
+            if sf_id in rule.get('excluded_surface_ids', []):
+                return False
+    return True
+
+
+def _cmux_run(cmux_bin, args, timeout=6):
+    return subprocess.run(
+        [str(cmux_bin), *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire):
+    res = _cmux_run(cmux_bin, ['--json', '--id-format', 'both', 'top', '--all', '--processes'], timeout=8)
+    if res.returncode != 0:
+        return []
+    top = json.loads(res.stdout)
+    excluded = set(ccc_config.get('discovery_excluded_surface_ids', []))
+    out = []
+    for win in top.get('windows') or []:
+        for ws in win.get('workspaces') or []:
+            ws_id = ws.get('id')
+            if not ws_id:
+                continue
+            for pane in ws.get('panes') or []:
+                for sf in pane.get('surfaces') or []:
+                    sf_id = sf.get('id')
+                    if not sf_id or sf_id in excluded or sf_id == wire.PROTECTED_SURFACE:
+                        continue
+                    fg = sf.get('foreground_pgids') or []
+                    if len(fg) != 1 or not isinstance(fg[0], int):
+                        continue
+                    fg_pid = fg[0]
+                    agys = [p for p in (sf.get('processes') or [])
+                            if p.get('pid') == fg_pid and p.get('pgid') == fg_pid
+                            and p.get('path') == agy_binary]
+                    if len(agys) == 1:
+                        out.append({'workspace_id': ws_id, 'surface_id': sf_id, 'pid': fg_pid})
+    return out
+
+
+def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle):
+    import ccc_codex_queue as queue
+    ws_id, sf_id, pid = item['workspace_id'], item['surface_id'], item['pid']
+    require(pid != wire.PROTECTED_PID and sf_id != wire.PROTECTED_SURFACE, 'protected_or_ambiguous')
+    key = f'cmux:{ws_id}#{sf_id}'
+    binding = {'key': key, 'host': 'cmux', 'cmux_workspace_id': ws_id, 'cmux_surface_id': sf_id}
+    extra = _extra_502_eof_prefixes(guard.guard_config)
+
+    real = guard.process(pid)
+    exe = Path(real['executable'])
+    argv0 = real['argv'][0]
+    require(exe == Path(guard.guard_config['agy_binary']) and exe.resolve(strict=True) == exe
+            and (argv0 in ('agy', 'agy.real')
+                 or (Path(argv0).is_absolute() and Path(argv0).resolve(strict=True) == exe)),
+            'other_executable')
+    info = exe.stat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid in (os.geteuid(), 0) and not info.st_mode & 0o022
+            and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
+            'binary_changed')
+    leader = {'pid': pid, 'birth': real['birth'], 'executable': str(exe), 'agent_kind': None}
+
+    attempts = ledger['attempts']
+    pending = [a for a in attempts.values() if a['phase'] == 'intent' or (
+        a['key'] == key and a['phase'] in ('submitted', 'write_unknown'))]
+    if pending:
+        pending_floor = min((a['log_end'] for a in pending
+                             if a.get('key') == key and isinstance(a.get('log_end'), int)), default=None)
+        observed = native(real, queue.process_writable_files(pid, identities=True),
+                          min_offset=pending_floor, pending=pending, extra_502_eof_prefixes=extra)
+        require(real == guard.process(pid), 'generation_changed')
+        pending = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
+    if pending:
+        require(len(pending) == 1, 'ambiguous_pending')
+        previous = pending[0]
+        if proven_unwritten(previous):
+            previous['phase'] = 'prewrite_refused'
+            save()
+            return 'recovered_before_write'
+        if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
+                and previous['binding'] == binding and previous['processes'] == [leader]):
+            if receipt(previous, observed, extra):
+                accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
+                previous.update(phase='native_received' if accepted else 'native_observed',
+                                received_at=time.time(), sender_proven=False)
+                save()
+                return previous['phase']
+            if superseded(previous, observed):
+                previous.update(phase='native_observed', received_at=time.time(),
+                                sender_proven=False, superseded_by_human=True)
+                save()
+                return 'native_observed'
+        return 'pending_no_replay'
+
+    def read_text():
+        r = _cmux_run(cmux_bin, ['read-screen', '--workspace', ws_id, '--surface', sf_id, '--lines', '32'], timeout=5)
+        require(r.returncode == 0, 'cmux_read_failed')
+        return r.stdout
+
+    text1 = read_text()
+    survey_mode = False
+    try:
+        card = screen_plain(text1, extra)
+    except Hold as exc:
+        if str(exc) == 'draft_or_unknown':
+            card = screen_survey_plain(text1, extra)
+            if card is not None:
+                survey_mode = True
+            else:
+                raise
+        else:
+            raise
+
+    require(_cmux_policy_ok(guard, ccc_config, ws_id, sf_id, wire), 'disabled_or_paused')
+    identity, position, log, transcript = native(
+        real, queue.process_writable_files(pid, identities=True), extra_502_eof_prefixes=extra)
+    require(real == guard.process(pid), 'generation_changed')
+    event = provenance(log, identity['sid'], card, transcript, extra)
+    require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
+    text2 = read_text()
+    require(text2 == text1, 'screen_changed')
+    ev = dict(event, native=identity, position=position)
+    ev_key = event_key(ev)
+
+    if survey_mode:
+        surveys = ledger.setdefault('surveys', {})
+        if ev_key in surveys:
+            return 'survey_already_sent'
+        require(len(surveys) < 2048, 'ledger_full')
+        target_hash = digest(json.dumps(binding, sort_keys=True).encode())
+        entry = {
+            'phase': 'intent', 'intent_id': uuid.uuid4().hex, 'event': ev,
+            'frame': digest(text1.encode()), 'target': target_hash,
+            'params': {'pane_id': sf_id, 'text': '0', 'keys': []},
+            'input_operations': 0, 'wire_requests': 0,
+        }
+        surveys[ev_key] = entry
+        save()
+        entry.update(phase='write_unknown', input_operations=1, wire_requests=1, write_started_at=time.time())
+        save()
+        r = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, '0'], timeout=5)
+        if r.returncode == 0:
+            entry['phase'] = 'submitted'
+            save()
+            return 'survey_dismissed'
+        save()
+        return 'write_unknown'
+
+    if ev_key in attempts:
+        require(wire.retryable_zero_input(attempts[ev_key]), 'already_recorded')
+    delay, last_at = consecutive_backoff_seconds(attempts, identity['sid'], transcript, position)
+    if delay > 0:
+        require(time.time() >= last_at + delay, 'consecutive_524_backoff')
+    require(not any(a['native']['sid'] == identity['sid'] and a['phase'] in (
+        'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
+    require(identity['sid'] not in this_cycle, 'session_pending')
+    require(len(attempts) < 2048, 'ledger_full')
+    this_cycle.add(identity['sid'])
+    a = dict(ev, key=key, binding=binding, processes=[leader], message=PROMPT, refusals=[],
+             phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
+             input_operations=0, wire_requests=0, input_cas_available=False)
+    attempts[ev_key] = a
+    save()
+    require(read_text() == text1, 'changed_before_write')
+    a.update(input_operations=1, wire_requests=1, phase='write_unknown', write_started_at=time.time())
+    save()
+    r1 = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, PROMPT], timeout=5)
+    if r1.returncode != 0:
+        a['host_response'] = {'error': r1.stderr[:120]}
+        save()
+        return 'write_unknown'
+    r2 = _cmux_run(cmux_bin, ['send-key', '--workspace', ws_id, '--surface', sf_id, 'enter'], timeout=5)
+    a['response_at'] = time.time()
+    a['host_response'] = {'type': 'cmux_ok'} if r2.returncode == 0 else {'error': r2.stderr[:120]}
+    a['phase'] = 'submitted' if r2.returncode == 0 else 'write_unknown'
+    save()
+    return a['phase']
+
+
+def _step_cmux_agy(guard, report, wire, ledger, save, this_cycle):
+    cmux_bin = (guard.guard_config.get('observer') or {}).get('cmux_binary')
+    agy_binary = guard.guard_config.get('agy_binary')
+    ccc_cfg_path = guard.guard_config.get('ccc_config')
+    if not (cmux_bin and agy_binary and ccc_cfg_path and Path(cmux_bin).is_file() and Path(ccc_cfg_path).is_file()):
+        return
+    try:
+        ccc_config = json.loads(Path(ccc_cfg_path).read_bytes())
+        items = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire)
+    except Exception:
+        return
+    for item in items:
+        result = {'session': 'cmux', 'pane': f"{item['workspace_id']}#{item['surface_id']}"}
+        report['panels'].append(result)
+        try:
+            result['status'] = _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle)
+        except Hold as exc:
+            result['status'] = str(exc)
+        except Exception as exc:
+            result['status'] = 'evidence_unavailable_' + type(exc).__name__
