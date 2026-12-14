@@ -22,6 +22,35 @@ SUFFIX = ': Error 524, Message: , Status: 524 Origin Time-out, Details: []'
 ALLOWED = {PREFIX + stage + SUFFIX: name for name, stage in (
     ('summary', 'pre-invocation hook: context summarization'),
     ('generation', 'generating and executing'))}
+ALLOWED_KINDS = frozenset(ALLOWED.values()) | {'generation_502_eof'}
+EOF_502_PREFIX = PREFIX + 'generating and executing: Error 502, Message: '
+EOF_502_TAIL = re.compile(
+    r'EOF occurred in violation of protocol \(_ssl\.c:[0-9]+\), Status: UNAVAILABLE, Details: \[\]'
+)
+
+
+def _extra_502_eof_prefixes(guard_config):
+    raw = (guard_config or {}).get('agy_502_eof_prefixes')
+    if not raw:
+        return ()
+    require(isinstance(raw, (list, tuple)), 'invalid_agy_502_eof_prefixes')
+    out = []
+    for item in raw:
+        require(isinstance(item, str) and item and '\n' not in item
+                and '\r' not in item and ',' not in item, 'invalid_agy_502_eof_prefixes')
+        out.append(item)
+    return tuple(out)
+
+
+def match_allowed(text, extra_502_eof_prefixes=()):
+    if text in ALLOWED:
+        return ALLOWED[text]
+    if extra_502_eof_prefixes and text.startswith(EOF_502_PREFIX):
+        rest = text[len(EOF_502_PREFIX):]
+        for prefix in extra_502_eof_prefixes:
+            if prefix and rest.startswith(prefix) and EOF_502_TAIL.fullmatch(rest[len(prefix):]):
+                return 'generation_502_eof'
+    return None
 SGR = re.compile(r'\x1b\[[0-9;]*m')
 UUID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
 HEADER = re.compile(r'([IEWF])\d{4} \d\d:\d\d:\d\d\.\d{6}\s+\d+ ([a-z_]+\.go):\d+\] (.*)')
@@ -75,7 +104,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def screen(text):
+def screen(text, extra_502_eof_prefixes=()):
     """Only the last complete red card immediately before an empty idle editor."""
     raw = text.replace('\r\n', '\n').rstrip('\n').split('\n')
     lines = [SGR.sub('', line).rstrip(' ') for line in raw]
@@ -111,10 +140,11 @@ def screen(text):
         require(raw[j].startswith('\x1b[0m\x1b[38;5;1m'), 'untrusted_error_card')
         if lines[j].startswith('⚠ '):
             joined = ''.join(lines[j:i])[2:]
-            for literal, kind in ALLOWED.items():
-                if joined == literal or (len(lines[j:i]) > 1 and
-                        ''.join(SGR.sub('', x) for x in raw[j:i])[2:] == literal):
-                    return kind, m[1], int(m[2])
+            kind = match_allowed(joined, extra_502_eof_prefixes)
+            if kind is None and len(lines[j:i]) > 1:
+                kind = match_allowed(''.join(SGR.sub('', x) for x in raw[j:i])[2:], extra_502_eof_prefixes)
+            if kind is not None:
+                return kind, m[1], int(m[2])
             break
     raise Hold('outside_524_allowlist')
 
@@ -171,7 +201,7 @@ def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
     return (before.st_dev, before.st_ino), offset, data
 
 
-def log_events(data, offset=0):
+def log_events(data, offset=0, extra_502_eof_prefixes=()):
     duplicate = None
     for line in data.splitlines(keepends=True):
         offset += len(line)
@@ -197,9 +227,10 @@ def log_events(data, offset=0):
             else:
                 yield offset, 'veto', None, None
         elif msg.startswith('agent executor error'):
-            if level == 'E' and where == 'errorreport.go' and msg in ALLOWED:
+            kind = match_allowed(msg, extra_502_eof_prefixes) if (level == 'E' and where == 'errorreport.go') else None
+            if kind is not None:
                 duplicate = msg[len(PREFIX):]
-                yield offset, 'error', ALLOWED[msg], digest(line)
+                yield offset, 'error', kind, digest(line)
             else:
                 yield offset, 'veto', None, None
         elif where == 'errorreport.go' and level in ('E', 'F'):
@@ -208,7 +239,7 @@ def log_events(data, offset=0):
                 yield offset, 'veto', None, None
 
 
-def _progress_between_failures(log, transcript, chain, index):
+def _progress_between_failures(log, transcript, chain, index, extra_502_eof_prefixes=()):
     """Require evidence of resumed model work after earlier 524s.
 
     An AGY CLI log has local month/day and no year. Bind each event to the
@@ -281,10 +312,11 @@ def _progress_between_failures(log, transcript, chain, index):
                 r'priority=MESSAGE_PRIORITY_HIGH content=The subagent [^\n]{1,256} with id "'
                 + UUID + r'" encountered an error and has either stopped or failed to start execution: '
                 r'([^\n]+)\n</SYSTEM_MESSAGE>\s*', text)
-            require(notice and notice[2] in ALLOWED, reason)
+            notice_kind = match_allowed(notice[2], extra_502_eof_prefixes) if notice else None
+            require(notice_kind is not None, reason)
             at = wall_time({'created_at': notice[1]})
             accounted.add(j)
-            notices.append((int(at.timestamp()), ALLOWED[notice[2]]))
+            notices.append((int(at.timestamp()), notice_kind))
         return notices
 
     matched = 1
@@ -339,10 +371,10 @@ def _progress_between_failures(log, transcript, chain, index):
     return digest(history + b''.join(h.encode('ascii') for _, _, _, h in chain))
 
 
-def provenance(log, sid, card, transcript=None):
+def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
     kind, trajectory, index = card
     _, offset, data = log
-    events = list(log_events(data, offset))
+    events = list(log_events(data, offset, extra_502_eof_prefixes))
     latest = len(events) - 1
     require(latest > 0 and events[latest][1:3] == ('error', kind), 'no_current_native_524')
     submit = latest - 1
@@ -354,7 +386,8 @@ def provenance(log, sid, card, transcript=None):
                  failure_hash=events[-1][3], submit_hash=events[submit][3])
     if latest > submit + 1:
         try:
-            proof['sequence_hash'] = _progress_between_failures(log, transcript, events[submit:], index)
+            proof['sequence_hash'] = _progress_between_failures(
+                log, transcript, events[submit:], index, extra_502_eof_prefixes)
         except Hold:
             raise
         except (TypeError, ValueError, OverflowError, OSError) as exc:
@@ -362,7 +395,7 @@ def provenance(log, sid, card, transcript=None):
     return proof
 
 
-def native(process, files, *, min_offset=None):
+def native(process, files, *, min_offset=None, extra_502_eof_prefixes=()):
     """Resolve AGY's current store via kernel-held files, including profile homes."""
     locks = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
     logs = [p for p in files if p.parent.name == 'log' and re.fullmatch(r'cli-[0-9_]+\.log', p.name)]
@@ -389,7 +422,7 @@ def native(process, files, *, min_offset=None):
         # once up to 32 MiB when needed; native() only runs on active 524/pending panes.
         need_expand = (min_offset is not None and off >= min_offset)
         if not need_expand and min_offset is None:
-            tail_events = list(log_events(log_data, off))
+            tail_events = list(log_events(log_data, off, extra_502_eof_prefixes))
             need_expand = not any(k == 'submit' for _, k, _, _ in tail_events)
         if need_expand:
             exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
@@ -402,7 +435,7 @@ def native(process, files, *, min_offset=None):
     return identity, position, (log_pin, off, log_data), (pin, start, data)
 
 
-def receipt(attempt, proof):
+def receipt(attempt, proof, extra_502_eof_prefixes=()):
     """Check the first subsequent typed request and its native trajectory."""
     identity, pos, log, transcript = proof
     if identity != attempt['native'] or pos['end'] <= attempt['position']['end']:
@@ -428,7 +461,7 @@ def receipt(attempt, proof):
         _, off, log_bytes = log
         if off >= attempt['log_end']:
             return False
-        events = list(log_events(log_bytes, off))
+        events = list(log_events(log_bytes, off, extra_502_eof_prefixes))
         if not any(end == attempt['log_end'] and h == attempt['failure_hash']
                    for end, _, _, h in events):
             return False
@@ -470,7 +503,7 @@ def card_read(guard, endpoint, row, wire):
     require('error' not in response and data['pane_id'] == row['pane_id']
             and data['tab_id'] == row['inner_tab_id'] and data['workspace_id'] == row['inner_workspace_id']
             and data['source'] == 'recent' and data['format'] == 'ansi', 'pane_read_changed')
-    return screen(data['text'])
+    return screen(data['text'], _extra_502_eof_prefixes(guard.guard_config))
 
 
 def _fd_inventory(native, pid):
@@ -652,7 +685,8 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
             and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
             'binary_changed')
     proof = native(real, queue.process_writable_files(proc['pid'], identities=True),
-                   min_offset=min_log_offset)
+                   min_offset=min_log_offset,
+                   extra_502_eof_prefixes=_extra_502_eof_prefixes(guard.guard_config))
     require(real == guard.process(proc['pid']), 'generation_changed')
     # A stale Herdr display SID can outlive a CLI. Only the unique current
     # presence lock, active log, argv and foreground process may establish identity.
@@ -664,7 +698,8 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
 def _candidate_with_transcript(guard, endpoint, row, wire):
     card = card_read(guard, endpoint, row, wire)
     identity, position, log, transcript = observation(guard, endpoint, row, wire)
-    event = provenance(log, identity['sid'], card, transcript)
+    event = provenance(log, identity['sid'], card, transcript,
+                       _extra_502_eof_prefixes(guard.guard_config))
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     require(card_read(guard, endpoint, row, wire) == card, 'screen_changed')
     return dict(event, native=identity, position=position), transcript
@@ -771,7 +806,7 @@ def validate_attempt(a, key):
             and isinstance(a['processes'], list) and len(a['processes']) == 1
             and re.fullmatch(UUID, a['native']['sid']) and re.fullmatch(UUID, a['trajectory'])
             and type(a['index']) is int and a['index'] == a['position']['step'] + 1
-            and a['kind'] in ALLOWED.values() and a['log_end'] > 0 and a['position']['end'] > 0
+            and a['kind'] in ALLOWED_KINDS and a['log_end'] > 0 and a['position']['end'] > 0
             and all(re.fullmatch('[a-f0-9]{64}', x) for x in
                     (a['submit_hash'], a['failure_hash'], a['position']['last']))
             and event_key(a) == key, 'invalid_attempt')
@@ -824,7 +859,7 @@ def panel(guard, row, wire, ledger, save):
         if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
                 and previous['binding'] == dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
                 and previous['processes'] == [leader]
-                and receipt(previous, observed)):
+                and receipt(previous, observed, _extra_502_eof_prefixes(guard.guard_config))):
             accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
             # The CLI transcript does not echo the sender's request ID. An identical
             # manual reply after a disconnect is an observation, never delivery proof.

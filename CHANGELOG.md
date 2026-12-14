@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.10
+
+- Support opt-in config-pinned `Error 502` SSL EOF (`EOF occurred in violation of protocol (_ssl.c:<digits>), Status: UNAVAILABLE, Details: []`) on `generating and executing` in `ccc_herdr_agy` (`kind="generation_502_eof"` via local `guard_config["agy_502_eof_prefixes"]`), defaulting to empty so public installs remain restricted to the two built-in `Error 524` entries and unrelated services' 502/503/429/403 errors remain fail-closed.
+
 ## 0.3.9
 
 - Fix AGY 524 recall gaps discovered during live multi-hour production runs (`ccc_herdr_agy`, `ccc_herdr_guard`, `ccc_herdr_production187`):

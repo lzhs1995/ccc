@@ -1199,5 +1199,65 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'submitted')
         self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
 
+    def test_config_pinned_502_ssl_eof_allowlist(self):
+        prefix = 'relay-proxy: cannot reach upstream.example: '
+        msg = (
+            'agent executor error: generating and executing: Error 502, '
+            f'Message: {prefix}EOF occurred in violation of protocol (_ssl.c:1129), '
+            'Status: UNAVAILABLE, Details: []'
+        )
+        # Wrapped across 3 lines like an 80-col terminal
+        rule = '─' * 60
+        footer = '? for shortcuts                 Gemini 3.1 Pro · medium'
+        card = [
+            color(1, '⚠ ' + msg[:70]),
+            color(1, msg[70:140]),
+            color(1, msg[140:]),
+            color(8, f'Error ID: {self.tid}-10'),
+            '',
+            rule,
+            color(12, '>'),
+            rule,
+            footer,
+        ]
+        wrapped_frame = '\r\n'.join(card)
+        # 1. Default empty config MUST reject 502 SSL EOF
+        with self.assertRaisesRegex(self.m.Hold, '^outside_524_allowlist$'):
+            self.m.screen(wrapped_frame)
+        # 2. Pinned prefix accepts wrapped screen()
+        self.assertEqual(
+            self.m.screen(wrapped_frame, (prefix,)),
+            ('generation_502_eof', self.tid, 10),
+        )
+        # 3. Different prefix, summary stage, or non-EOF 502 MUST still be rejected
+        for bad_msg in (
+            'agent executor error: generating and executing: Error 502, Message: other-relay: EOF occurred in violation of protocol (_ssl.c:1129), Status: UNAVAILABLE, Details: []',
+            f'agent executor error: pre-invocation hook: context summarization: Error 502, Message: {prefix}EOF occurred in violation of protocol (_ssl.c:1129), Status: UNAVAILABLE, Details: []',
+            f'agent executor error: generating and executing: Error 502, Message: {prefix}connection reset by peer, Status: UNAVAILABLE, Details: []',
+        ):
+            bad_frame = '\r\n'.join([
+                color(1, '⚠ ' + bad_msg),
+                color(8, f'Error ID: {self.tid}-10'),
+                '',
+                rule,
+                color(12, '>'),
+                rule,
+                footer,
+            ])
+            with self.assertRaisesRegex(self.m.Hold, '^outside_524_allowlist$'):
+                self.m.screen(bad_frame, (prefix,))
+        # 4. End-to-end submission + native receipt with guard_config["agy_502_eof_prefixes"]
+        self.g.guard_config['agy_502_eof_prefixes'] = [prefix]
+        self.frame = wrapped_frame
+        self.log.write_text(
+            self.submit
+            + 'E0101 12:02:03.123456    100 errorreport.go:282] ' + msg + '\n'
+            + 'E0101 12:02:03.123500    100 errorreport.go:283] ' + msg[len(self.m.PREFIX):] + '\n'
+        )
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(self.sends, [('agent.prompt', '任务请继续')])
+
 if __name__ == '__main__':
     unittest.main()
