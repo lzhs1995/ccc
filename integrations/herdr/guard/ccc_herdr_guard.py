@@ -870,7 +870,16 @@ def _verify_handoff_terminal_ancestry(observer, endpoint, server, shell, fg_pgid
             # Only the pinned AGY binary redirects fd 1/2 to cli-*.log; every
             # other foreground leader (Codex, Claude, shells) must prove fd 0/1.
             agy_binary = (getattr(observer, 'guard_config', None) or {}).get('agy_binary')
-            is_pinned_agy = bool(agy_binary and process.get('executable') == agy_binary)
+            proc_exe = process.get('executable')
+            is_pinned_agy = bool(
+                agy_binary and isinstance(proc_exe, str) and (
+                    proc_exe == agy_binary or (
+                        Path(proc_exe).parent == Path(agy_binary).parent
+                        and re.fullmatch(re.escape(Path(agy_binary).name) + r'\.[0-9]{10,20}\.old',
+                                         Path(proc_exe).name) is not None
+                    )
+                )
+            )
             leader_fds = (0,) if is_pinned_agy else (0, 1)
             for fd in leader_fds:
                 if _pty_node(native, pid, fd) != ('/dev/' + tty, 3, True, slave):

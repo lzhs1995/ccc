@@ -200,6 +200,30 @@ class CmuxAgyTest(unittest.TestCase):
             agy.step(guard, snapshot3, state, wire)
             self.assertEqual(snapshot3['agy_524']['panels'][0]['status'], 'native_received')
 
+    def test_agy_autoupdate_old_binary_and_codesign_verification(self):
+        agy_bin = str(self.exe)
+        old_exe = self.root / 'agy.real.1797309668041428000.old'
+        old_exe.write_text('#!/bin/sh\n')
+        os.chmod(old_exe, 0o755)
+        self.assertTrue(agy.is_agy_executable_path(agy_bin, agy_bin))
+        self.assertTrue(agy.is_agy_executable_path(str(old_exe), agy_bin))
+        # Different directory or non-numeric suffix MUST be rejected
+        self.assertFalse(agy.is_agy_executable_path(str(self.root / 'agy.real.evil'), agy_bin))
+        self.assertFalse(agy.is_agy_executable_path('/tmp/agy.real.1797309668041428000.old', agy_bin))
+        # argv0 equal to agy_binary while exe is renamed .old MUST be accepted
+        self.assertTrue(agy._valid_agy_argv0(agy_bin, old_exe, agy_bin))
+        # Pin mismatch with unsigned binary -> binary_changed
+        agy._VERIFIED_AGY_SIGNATURES.clear()
+        with mock.patch.object(agy, '_verify_codesign_identity', return_value=False):
+            with self.assertRaisesRegex(agy.Hold, '^binary_changed$'):
+                agy._verify_agy_binary(old_exe, {'agy_pin': [0, 0, 0, 0]})
+        # Pin mismatch with valid Google LLC codesign -> accepted and cached
+        agy._VERIFIED_AGY_SIGNATURES.clear()
+        with mock.patch.object(agy, '_verify_codesign_identity', return_value=True) as spy:
+            agy._verify_agy_binary(old_exe, {'agy_pin': [0, 0, 0, 0]})
+            agy._verify_agy_binary(old_exe, {'agy_pin': [0, 0, 0, 0]})
+            self.assertEqual(spy.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()
