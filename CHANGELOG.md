@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.13
+
+- Make AGY continuation resilient to in-place Antigravity CLI self-updates (`ccc_herdr_agy`, `ccc_herdr_guard`):
+  - Recognize running pre-update AGY binaries renamed in-place to `<agy_binary>.<10-20digits>.old` inside the exact same directory (`is_agy_executable_path`, across both Herdr/handoff-import and pure `cmux` discovery) while accepting `argv[0] == agy_binary`.
+  - Authenticate auto-updated AGY binaries whose inode/size differs from static `agy_pin` via cached macOS `codesign --verify --strict` + `TeamIdentifier=EQHXZ8M8AV` / `Identifier=cli` verification (`_verify_agy_binary`), rejecting unsigned or tampered executables while preventing total AGY coverage blackouts after CLI self-updates.
+
 ## 0.3.12
 
 - Extend AGY `Error 524` / config-pinned `Error 502` SSL EOF continuation in `ccc_herdr_agy`:

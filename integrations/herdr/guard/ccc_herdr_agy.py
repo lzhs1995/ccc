@@ -1206,6 +1206,69 @@ def _child_reads_tty(guard, wire, pid, tty, slave):
     return tty_reader
 
 
+_VERIFIED_AGY_SIGNATURES = {}
+
+
+def is_agy_executable_path(exe_path, agy_binary):
+    """Match pinned agy_binary or its in-place auto-update backup (<name>.<digits>.old)."""
+    if not (isinstance(exe_path, str) and isinstance(agy_binary, str) and exe_path and agy_binary):
+        return False
+    if exe_path == agy_binary:
+        return True
+    exe_p, pin_p = Path(exe_path), Path(agy_binary)
+    return (exe_p.parent == pin_p.parent
+            and re.fullmatch(re.escape(pin_p.name) + r'\.[0-9]{10,20}\.old', exe_p.name) is not None)
+
+
+def _verify_codesign_identity(exe, expected_team, expected_identifier):
+    try:
+        v = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(exe)],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
+        if v.returncode != 0:
+            return False
+        d = subprocess.run(['/usr/bin/codesign', '-dv', '--verbose=2', str(exe)],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=False)
+        if d.returncode != 0:
+            return False
+    except OSError:
+        return False
+    lines = set(((d.stdout or '') + '\n' + (d.stderr or '')).splitlines())
+    return (f'TeamIdentifier={expected_team}' in lines and f'Identifier={expected_identifier}' in lines)
+
+
+def _verify_agy_binary(exe, guard_config):
+    info = exe.stat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid in (os.geteuid(), 0)
+            and not info.st_mode & 0o022, 'binary_changed')
+    stat_pin = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    if stat_pin == guard_config.get('agy_pin'):
+        return
+    key = tuple(stat_pin)
+    verified = _VERIFIED_AGY_SIGNATURES.get(key)
+    if verified is None:
+        team = guard_config.get('agy_codesign_team_id', 'EQHXZ8M8AV')
+        ident = guard_config.get('agy_codesign_identifier', 'cli')
+        verified = bool(team and ident and _verify_codesign_identity(exe, team, ident))
+        if len(_VERIFIED_AGY_SIGNATURES) >= 64:
+            _VERIFIED_AGY_SIGNATURES.clear()
+        _VERIFIED_AGY_SIGNATURES[key] = verified
+    require(verified, 'binary_changed')
+
+
+def _valid_agy_argv0(argv0, exe, agy_binary):
+    if argv0 in ('agy', 'agy.real'):
+        return True
+    p = Path(argv0)
+    if not p.is_absolute():
+        return False
+    if str(p) == agy_binary:
+        return True
+    try:
+        return p.resolve(strict=True) == exe
+    except OSError:
+        return False
+
+
 def _snapshot_leader(terminal, agy_binary):
     """Pin the historical leader only. Disappeared helpers have no current authority."""
     if not (isinstance(terminal, dict) and agy_binary and terminal.get('phase') == 'program_foreground'):
@@ -1217,7 +1280,7 @@ def _snapshot_leader(terminal, agy_binary):
     require(len(processes) <= 64 and all(isinstance(p, dict) and type(p.get('pid')) is int
             and p['pid'] > 1 and p.get('agent_kind') not in ('codex', 'claude') for p in processes)
             and len({p['pid'] for p in processes}) == len(processes), 'ambiguous_foreground_group')
-    agys = [p for p in processes if p.get('executable') == agy_binary]
+    agys = [p for p in processes if is_agy_executable_path(p.get('executable'), agy_binary)]
     require(len(agys) == 1, 'no_verified_foreground')
     leader = agys[0]
     require(leader['pid'] == fg_pgid, 'protected_or_ambiguous')
@@ -1248,7 +1311,7 @@ def select_agy_process(guard, terminal, agy_binary, wire=None):
             if pid == leader_pid:
                 continue
             require(type(pid) is int and pid > 1 and other.get('agent_kind') not in ('codex', 'claude')
-                    and other.get('executable') != agy_binary, 'ambiguous_foreground_group')
+                    and not is_agy_executable_path(other.get('executable'), agy_binary), 'ambiguous_foreground_group')
             child_info = native_info(pid)
             child_birth = [child_info.start_sec, child_info.start_usec]
             require(child_info.pid == pid and child_info.ids[0] == uid
@@ -1304,15 +1367,11 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
     real = guard.process(proc['pid'])
     exe = Path(real['executable'])
     argv0 = real['argv'][0]
-    require(exe == Path(guard.guard_config['agy_binary']) and exe.resolve(strict=True) == exe
+    require(is_agy_executable_path(str(exe), agy_binary) and exe.resolve(strict=True) == exe
             and real['birth'] == proc['birth'] and str(exe) == proc['executable']
-            and (argv0 in ('agy', 'agy.real') or
-                 (Path(argv0).is_absolute() and Path(argv0).resolve(strict=True) == exe)),
+            and _valid_agy_argv0(argv0, exe, agy_binary),
             'other_executable')
-    info = exe.stat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid in (os.geteuid(), 0) and not info.st_mode & 0o022
-            and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
-            'binary_changed')
+    _verify_agy_binary(exe, guard.guard_config)
     proof = native(real, queue.process_writable_files(proc['pid'], identities=True),
                    min_offset=min_log_offset, pending=pending,
                    extra_502_eof_prefixes=_extra_502_eof_prefixes(guard.guard_config))
@@ -1642,7 +1701,7 @@ def step(guard, snapshot, state, wire):
         result = {'session': row.get('session'), 'pane': row.get('pane_id')}
         agy_binary = guard.guard_config.get('agy_binary')
         has_agy = (isinstance(processes, list) and bool(agy_binary)
-                   and any(isinstance(p, dict) and p.get('executable') == agy_binary for p in processes))
+                   and any(isinstance(p, dict) and is_agy_executable_path(p.get('executable'), agy_binary) for p in processes))
         if not has_agy:
             if row.get('reported_agent') == 'agy':
                 report['panels'].append(dict(result, status='no_verified_foreground'))
@@ -1718,7 +1777,7 @@ def _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire):
                     fg_pid = fg[0]
                     agys = [p for p in (sf.get('processes') or [])
                             if p.get('pid') == fg_pid and p.get('pgid') == fg_pid
-                            and p.get('path') == agy_binary]
+                            and is_agy_executable_path(p.get('path'), agy_binary)]
                     if len(agys) == 1:
                         out.append({'workspace_id': ws_id, 'surface_id': sf_id, 'pid': fg_pid})
     return out
@@ -1735,14 +1794,11 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     real = guard.process(pid)
     exe = Path(real['executable'])
     argv0 = real['argv'][0]
-    require(exe == Path(guard.guard_config['agy_binary']) and exe.resolve(strict=True) == exe
-            and (argv0 in ('agy', 'agy.real')
-                 or (Path(argv0).is_absolute() and Path(argv0).resolve(strict=True) == exe)),
+    agy_binary = guard.guard_config['agy_binary']
+    require(is_agy_executable_path(str(exe), agy_binary) and exe.resolve(strict=True) == exe
+            and _valid_agy_argv0(argv0, exe, agy_binary),
             'other_executable')
-    info = exe.stat()
-    require(stat.S_ISREG(info.st_mode) and info.st_uid in (os.geteuid(), 0) and not info.st_mode & 0o022
-            and [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] == guard.guard_config['agy_pin'],
-            'binary_changed')
+    _verify_agy_binary(exe, guard.guard_config)
     leader = {'pid': pid, 'birth': real['birth'], 'executable': str(exe), 'agent_kind': None}
 
     attempts = ledger['attempts']
