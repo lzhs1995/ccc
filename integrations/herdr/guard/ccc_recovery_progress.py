@@ -42,8 +42,9 @@ def decode(raw):
 
 # Claude has no Codex session_meta or selection token. Its original guard receipt
 # is bound to the native boundary, endpoint, process birth and native session.
-CLAUDE_BINDING = ('pid', 'birth', 'session', 'pane_id', 'terminal_id', 'server',
+PROCESS_BINDING = ('pid', 'birth', 'session', 'pane_id', 'terminal_id', 'server',
                   'cmux_surface_id', 'cmux_workspace_id')
+CLAUDE_BINDING = PROCESS_BINDING
 CLAUDE_METADATA = {'api-request', 'api-request-blob', 'api-request-shape',
                    'last-prompt', 'ai-title', 'mode', 'permission-mode',
                    'atis-latch', 'pr-link', 'file-history-snapshot',
@@ -507,16 +508,129 @@ def summarize(raw, start):
             'business_success_claimed': False}
 
 
+def goal_event(raw, sid):
+    event = decode(raw)
+    payload = event['payload']
+    if (not isinstance(payload, dict)
+            or any(event.get(k) or payload.get(k) for k in
+                   ('isMeta', 'isSynthetic', 'isSidechain', 'isCompactSummary'))
+            or payload.get('thread_id', sid) != sid or payload.get('threadId', sid) != sid):
+        raise ValueError('unverified Goal event')
+    return event['type'], payload, native_time(event['timestamp'])
+
+
+def verify_goal_start(stream, attempt, current, line):
+    """Check the two native anchors without advancing the input ledger cursor."""
+    receipt, fence = attempt['receipt'], attempt['fence']
+    source, saved = attempt['source']['turn'], attempt['source']['goal']
+    sid, tid, goal = source['session_id'], receipt['turn_id'], current['native_goal']
+    update = receipt['native_goal_update']
+    if (current.get('current_selection_verified') is False
+            or receipt['schema'] != 'herdr-codex-native-goal-start-receipt-r33'
+            or receipt['ordinary_user_receipt'] is not False
+            or attempt['key'] != current['key'] or attempt['message'] != '/goal resume'
+            or attempt['message_sha256'] != sha(b'/goal resume')
+            or not isinstance(tid, str) or not tid or tid == source['turn_id']
+            or not isinstance(sid, str) or not sid
+            or not all(item['session_id'] == sid for item in (receipt, update, saved, goal))
+            or not isinstance(saved['goal_id'], str) or not saved['goal_id']
+            or not saved['goal_id'] == receipt['goal_id'] == goal['goal_id']
+            or goal['status'] not in {'active', 'blocked', 'stalled', 'complete'}
+            or type(goal['updated_at_ms']) is not int or type(saved['updated_at_ms']) is not int
+            or goal['updated_at_ms'] <= saved['updated_at_ms']
+            or source['pid'] != current['pid'] or source['birth'] != current['birth']
+            or any(k not in current or current[k] is None for k in PROCESS_BINDING)
+            or source['signature'][:2] != [fence['inode'], fence['size']]
+            or current['native_signature'][0] != fence['inode']
+            or update != attempt['native_goal_update']
+            or any(type(v) is not int for v in (update['offset'], update['bytes'], fence['tail_start'],
+                                                 fence['size'], receipt['bytes'], receipt['offset']))
+            or not 0 < update['bytes'] <= 256 * 1024
+            or not 0 < fence['header_bytes'] <= fence['size'] <= update['offset']
+            or update['offset'] + update['bytes'] != receipt['offset']
+            or fence['tail_start'] != max(0, fence['size'] - 4096)):
+        raise ValueError('unverified Goal binding or boundary')
+    stream.seek(fence['tail_start'])
+    tail = stream.read(fence['size'] - fence['tail_start'])
+    if not tail.endswith(b'\n') or sha(tail) != fence['tail_sha256']:
+        raise ValueError('Goal input fence changed')
+    stream.seek(update['offset'] - 1)
+    if stream.read(1) != b'\n':
+        raise ValueError('partial Goal update')
+    raw = stream.read(update['bytes'])
+    if not raw.endswith(b'\n') or sha(raw) != update['sha256']:
+        raise ValueError('Goal update changed')
+    kind, up, at = goal_event(raw, sid)
+    start_kind, start, began = goal_event(line, sid)
+    attr = start['turn_attribution']
+    if (kind != 'event_msg' or up['type'] != 'thread_goal_updated' or up['threadId'] != sid
+            or up['goal']['threadId'] != sid or up['goal']['status'] != 'active'
+            or not attempt['write_started_at'] <= at <= began
+            or start_kind != 'event_msg' or start['type'] != 'task_started' or start['turn_id'] != tid
+            or attr['turn_id'] != tid or attr['turn_trigger'] != 'goal' or attr.get('parent_turn_id')
+            or attr.get('root_turn_id', tid) != tid or start.get('root_turn_id', tid) != tid):
+        raise ValueError('Goal receipt attribution changed')
+    return began
+
+
+def summarize_goal(raw, start, receipt, began):
+    """Only the attributed Goal turn's own terminal event can report an outcome."""
+    sid, tid = receipt['session_id'], receipt['turn_id']
+    result = dict(phase='goal_started', errors=[], terminal=False)
+    context = False
+    offset = start
+    for index, line in enumerate(raw.splitlines(keepends=True)):
+        if index >= 4096:
+            result['phase'] = 'scan_limit_unknown'
+            break
+        if not line.endswith(b'\n'):
+            result['phase'] = 'partial_record_unknown'
+            break
+        kind, p, at = goal_event(line, sid)
+        tag = p.get('type')
+        if at < began:
+            raise ValueError('invalid Goal event time')
+        if (p.get('turn_id', tid) != tid or p.get('root_turn_id', tid) != tid
+                or kind == 'event_msg' and tag in {'task_started', 'user_message'}):
+            result['phase'] = 'superseded'
+            break
+        if kind == 'response_item' and p.get('role') == 'user':
+            meta = p.get('internal_chat_message_metadata_passthrough') or {}
+            if (context or tag != 'message' or meta.get('turn_id') != tid
+                    or meta.get('content_item_kinds') != ['goal.internal_context']):
+                result['phase'] = 'superseded'
+                break
+            context = True
+        if kind == 'event_msg' and tag in {'task_complete', 'turn_aborted'}:
+            if p.get('turn_id') != tid:
+                raise ValueError('missing Goal terminal turn')
+            if tag == 'turn_aborted':
+                result['phase'] = 'turn_aborted'
+            elif p.get('error') is not None:
+                if not isinstance(p['error'], dict) or not p['error']:
+                    raise ValueError('invalid Goal terminal error')
+                result.update(phase='failed_again', errors=[dict(offset=offset, sha256=sha(line))])
+            elif isinstance(p.get('last_agent_message'), str) and p['last_agent_message'].strip():
+                result['phase'] = 'goal_turn_answered'
+            else:
+                result['phase'] = 'goal_turn_ended_without_answer'
+            result['terminal'] = True
+            break
+        offset += len(line)
+    return result
+
+
 def inspect(attempt, current, process_birth, *, max_span=MAX_SPAN):
     result = {'schema': 'ccc-original-recovery-progress-r1', 'input_operations': 0,
               'budget_changes': 0, 'business_success_claimed': False}
     try:
         if not 0 < max_span <= MAX_SPAN:
             raise ValueError('invalid scan budget')
-        if attempt.get('phase') != 'native_received' or attempt.get('route') != 'continue':
+        goal = attempt.get('phase') == 'native_goal_resumed' and attempt.get('route') == 'goal_resume'
+        if not goal and (attempt.get('phase') != 'native_received' or attempt.get('route') != 'continue'):
             raise ValueError('no original continue receipt')
         binding, receipt, source = attempt['binding'], attempt['receipt'], attempt['source']['turn']
-        for key in ('pid', 'birth', 'session', 'pane_id', 'terminal_id', 'cmux_surface_id', 'cmux_workspace_id', 'server'):
+        for key in PROCESS_BINDING:
             if binding.get(key) != current.get(key):
                 raise ValueError('current binding changed: ' + key)
         if (not current.get('native_reader_available') or not selection_verified(current)
@@ -532,9 +646,11 @@ def inspect(attempt, current, process_birth, *, max_span=MAX_SPAN):
                 or not 0 < receipt['bytes'] <= 1024 * 1024
                 or not 0 < fence['header_bytes'] <= 1024 * 1024):
             raise ValueError('invalid receipt bounds')
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             st = os.fstat(stream.fileno())
             identity = [st.st_dev, st.st_ino]
+            if goal and (st.st_uid != os.getuid() or st.st_mode & 0o022):
+                raise ValueError('Goal transcript ownership changed')
             if (not stat.S_ISREG(st.st_mode) or identity != [receipt['device'], receipt['inode']]
                     or identity != [fence['device'], fence['inode']]):
                 raise ValueError('receipt inode changed')
@@ -549,16 +665,40 @@ def inspect(attempt, current, process_birth, *, max_span=MAX_SPAN):
             line = stream.read(receipt['bytes'])
             if not line.endswith(b'\n') or sha(line) != receipt['sha256']:
                 raise ValueError('native receipt changed')
-            if (user_text(decode(line)) != attempt['message']
+            if goal:
+                began = verify_goal_start(stream, attempt, current, line)
+            elif (user_text(decode(line)) != attempt['message']
                     or sha(attempt['message'].encode()) != attempt['message_sha256']):
                 raise ValueError('native receipt text mismatch')
             start = receipt['offset'] + receipt['bytes']
             if st.st_size < start:
                 raise ValueError('native transcript truncated')
+            # Large tool output may separate the verified start from its terminal.
+            # Use one bounded suffix only for the selected, already ended turn.
+            # The last record must itself be the exact attributed outcome.
+            suffix = (goal and st.st_size - start > max_span
+                      and current.get('native_turn_id') == receipt['turn_id']
+                      and current.get('native_turn_kind') in {'task_complete', 'turn_aborted'}
+                      and current['native_signature'] == [st.st_ino, st.st_size, st.st_mtime_ns])
+            if suffix:
+                start = st.st_size - max_span
+            stream.seek(start)
             raw = stream.read(min(max_span, st.st_size - start))
             if len(raw) != min(max_span, st.st_size - start):
                 raise ValueError('native transcript shortened during read')
-            observed = summarize(raw, start)
+            if suffix:
+                cut = raw.rfind(b'\n', 0, -1) + 1
+                if not raw.endswith(b'\n') or not (cut or os.pread(stream.fileno(), 1, start - 1) == b'\n'):
+                    observed = dict(phase='scan_limit_unknown', errors=[], terminal=False)
+                else:
+                    end_kind, body, _ = goal_event(raw[cut:], receipt['session_id'])
+                    if end_kind != 'event_msg' or body.get('type') != current['native_turn_kind']:
+                        raise ValueError('Goal terminal changed')
+                    observed = summarize_goal(raw[cut:], start + cut, receipt, began)
+            elif goal:
+                observed = summarize_goal(raw, start, receipt, began)
+            else:
+                observed = summarize(raw, start)
             stream.seek(receipt['offset'])
             if stream.read(receipt['bytes']) != line:
                 raise ValueError('receipt changed during scan')
@@ -571,13 +711,22 @@ def inspect(attempt, current, process_birth, *, max_span=MAX_SPAN):
             now = os.stat(path, follow_symlinks=False)
             if [now.st_dev, now.st_ino] != identity or process_birth(binding['pid']) != binding['birth']:
                 raise ValueError('process or native path changed during scan')
-            limited = start + len(raw) < st.st_size and observed['next_user'] is None and observed['aborted'] is None
+            if goal:
+                if (now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+                    raise ValueError('Goal transcript changed during scan')
+                limited = (not observed['terminal'] and observed['phase'] != 'superseded'
+                           and (start + len(raw) < st.st_size or observed['phase'] == 'scan_limit_unknown'))
+            else:
+                limited = start + len(raw) < st.st_size and observed['next_user'] is None and observed['aborted'] is None
             if limited:
                 observed['phase'] = 'scan_limit_unknown'
             result.update(observed, native_receipt_verified=True, receipt=receipt,
                           fixed_span={'path': str(path), 'device': st.st_dev, 'inode': st.st_ino,
                                       'start': start, 'end': start + len(raw), 'sha256': sha(raw)},
                           scan_limited=limited, observed_file_size=st.st_size)
-    except (OSError, ValueError, KeyError, TypeError, UnicodeError) as error:
-        result.update(phase='evidence_unknown', native_receipt_verified=False, reason=str(error)[:180])
+    except (OSError, ValueError, KeyError, TypeError, UnicodeError, AttributeError, IndexError,
+            OverflowError, RecursionError) as error:
+        reason = ('Goal evidence unavailable' if isinstance(attempt, dict) and attempt.get('route') == 'goal_resume'
+                  else str(error)[:180])
+        result.update(phase='evidence_unknown', native_receipt_verified=False, reason=reason)
     return result

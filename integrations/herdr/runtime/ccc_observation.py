@@ -282,6 +282,24 @@ def summarize_observation(rows, *, now, stale_after):
             "stale_after_sec": stale_after, "counts": counts, "targets": projected}
 
 
+def _goal_outcome(target, runtime, now, cadence):
+    diag = runtime.get('codex_goal_diagnostics')
+    if not isinstance(diag, Mapping):
+        return None
+    item, identity = diag.get('native_outcome'), diag.get('identity')
+    if (not isinstance(item, Mapping) or not isinstance(identity, Mapping)
+            or not runtime.get('send_attempt_id') or item.get('attempt_id') != runtime['send_attempt_id']
+            or any(identity.get(k) != target[k] for k in ('workspace_id', 'surface_id'))
+            or any(identity.get(k) != item.get(k) for k in ('session_id', 'goal_id'))):
+        return None
+    current = runtime.get('codex_goal_observation')
+    if (item.get('outcome') in ('failed_again', 'answered', 'completed_without_answer') and isinstance(current, Mapping)
+            and all(current.get(k) == item.get(k) for k in ('attempt_id', 'turn_id'))
+            and type(current.get('checked_at')) in (float, int) and 0 <= now - current['checked_at'] <= 2 * cadence):
+        return item['outcome']
+    return None
+
+
 def continuation_row(target, runtime, *, now, poll_interval=1.0, observation=None, published_at=None):
     """Current scheduling/delivery health; enabling monitoring is not freshness."""
     checked = float(runtime.get("viewport_checked_at") or 0)
@@ -411,6 +429,12 @@ def continuation_row(target, runtime, *, now, poll_interval=1.0, observation=Non
         status, reason = "waiting", "previous_error_superseded" if phase == "error_superseded" else "followup_queued"
     elif phase in {"unknown", "queue_recovery_submitted"}:
         status, reason = "unknown", "task_progress_unconfirmed"
+    outcome = _goal_outcome(target, runtime, now, cadence)
+    if (status in {'missing', 'inactive', 'unavailable', 'disabled', 'delayed', 'paused'} or target.get('paused')
+            or reason in {'process_inventory_incomplete', 'no_current_observation'}):
+        outcome = None
+    if outcome == 'failed_again' and status == 'ok':
+        status, reason = 'blocked', 'codex_goal_failed_again'
     timings = runtime.get('observation_timings')
     return {
         "surface_id": str(target["surface_id"]), "workspace_id": str(target["workspace_id"]),
@@ -435,7 +459,7 @@ def continuation_row(target, runtime, *, now, poll_interval=1.0, observation=Non
         "send_io_started_at": runtime.get("send_io_started_at", 0),
         "send_completed_at": runtime.get("send_completed_at", 0),
         "last_send_error": runtime.get("last_send_error", ""),
-        "provider_retry_status": provider_retry,
+        "provider_retry_status": provider_retry, "goal_outcome": outcome,
     }
 
 
@@ -449,8 +473,9 @@ def continuation_report(targets, runtime, *, now, poll_interval=1.0, observation
     for row in rows:
         counts[row["status"]] += 1
     bad = sum(counts[key] for key in ("delayed", "delivery_unknown", "send_failed", "unavailable", "blocked"))
-    status = "degraded" if bad else "unknown" if counts["unknown"] else "ok"
-    return {**pause_summary(status, rows),
+    failed_again = sum(row['goal_outcome'] == 'failed_again' for row in rows)
+    status = "degraded" if bad or failed_again else "unknown" if counts["unknown"] else "ok"
+    return {**pause_summary(status, rows), "goal_failed_again": failed_again,
             "observed_at": now, "scope": "authorized_targets", "counts": counts, "targets": rows}
 
 

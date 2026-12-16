@@ -45,6 +45,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from claude_ccc_protocol import (
     EVENT_JOURNAL_PATH, EVENT_SOCKET_PATH, completion_reported, report_ready_task,
     classify_stop_failure, CLAUDE_PROVIDER_RETRY_KINDS, STOP_FAILURE_METADATA,
+    non_retryable_claude_block_reason, explicit_completion_marker_present,
 )
 from claude_ccc_protocol import _digest as claude_protocol_digest
 import claude_dispatch_recovery as dispatch_recovery
@@ -54,7 +55,8 @@ import claude_provider_legacy_migration as provider_migration
 import ccc_observation as observation_health
 import ccc_claude_closeout as supervisor_closeout
 import ccc_network_client as network_health
-from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery
+from ccc_codex_queue import codex_footer_after_prompt
+from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery, native_retry_status_kind
 from ccc_native_processes import (
     NativeProcessIndex, display_identity_matches, display_process,
     display_process_labels, display_surface_records,
@@ -63,10 +65,11 @@ from ccc_scheduling import CoalescingWriter, SnapshotCache, SnapshotClient, Surf
 from ccc_delivery import DeliveryStore
 from ccc_state_snapshot import AtomicJSONSnapshot, RuntimeRecords
 import ccc_jev_unknown as _jev
+from ccc_provider_retry import bind_local_409, local_409_card, local_409_proof
 from ccc_provider_retry import (
     ProviderRetryStore, RETRYABLE as PROVIDER_RETRYABLE,
     BLOCKED as PROVIDER_BLOCKED, BLOCKED_REASONS as PROVIDER_BLOCKED_REASONS,
-    structured_error_type,
+    LOCAL_UPSTREAM_409, native_conflict_kind, native_failure_veto, structured_error_type,
 )
 import sqlite3
 
@@ -315,7 +318,8 @@ PROVIDER_REPEAT_ERROR_TYPES = frozenset({
     "rate_limit",
     "stream",
     "encrypted_function_output",
-    "http_503",
+    "sse_idle_timeout",
+    "http_503", LOCAL_UPSTREAM_409,
     "http_408", "http_500", "http_502", "http_504",
     "http_405",
     "prompt_cache",
@@ -777,6 +781,7 @@ class ScreenState:
     # Reconnect stalls have a 60-second repeat floor even as their timers change.
     allow_repeat: bool = True
     native_goal_stalled: bool = False
+    encrypted_request_id: str = ""
     network_wait_card: bool = False
     # Later transcript may only be an in-flight echo. This candidate needs
     # the original blocked goal; an old failed rollout alone cannot send.
@@ -784,6 +789,10 @@ class ScreenState:
     # An occupied composer may coexist with a failed native Goal. This is
     # observation eligibility only; it never authorizes terminal input.
     native_goal_only: bool = False
+    # Never persist the observed text. Check even the first scheduler frame
+    # before a subsequent replay can replace a conflicting user draft.
+    goal_echo: tuple[int, str] | None = None
+    local_409_card: str = ""
 
 
 def _is_recovery_candidate(state: ScreenState) -> bool:
@@ -856,6 +865,8 @@ class TargetRuntime:
     codex_goal_proof: dict[str, Any] = dataclasses.field(default_factory=dict)
     # Bounded failure evidence only; never input authority or a retry proof.
     codex_goal_diagnostics: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Fresh observation only. Never restored as input authority.
+    codex_goal_observation: dict[str, Any] = dataclasses.field(default_factory=dict)
     codex_compact_guard: dict[str, Any] = dataclasses.field(default_factory=dict)
     codex_input_phase: str = ""
     codex_input_not_sent: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1417,7 +1428,11 @@ def _provider_rate_limit_banner(compact: str) -> bool:
 # 2026-10-20 user rule: an authenticated blocked Goal whose current failure is an
 # Azure "different resource" error is continued with the ordinary Chinese prompt,
 # not /goal resume. Every Goal/native proof is still required; only the route changes.
-ORDINARY_CONTINUE_GOAL_ERRORS = frozenset({'resource_mismatch', 'upstream_invalid', 'budget_pool_exhausted', 'rate_limit', 'invalid_encrypted_content', 'encrypted_function_output', 'sse_idle_timeout', 'session_binding_invalid', 'high_demand'})
+ORDINARY_CONTINUE_GOAL_ERRORS = frozenset({LOCAL_UPSTREAM_409, 'resource_mismatch', 'upstream_invalid', 'budget_pool_exhausted', 'rate_limit', 'invalid_encrypted_content', 'encrypted_function_output', 'sse_idle_timeout', 'session_binding_invalid', 'high_demand'})
+
+
+NATIVE_TRANSIENT_GOAL_ERRORS = frozenset({LOCAL_UPSTREAM_409, 'rate_limit', 'http_503', 'high_demand',
+                                          'sse_idle_timeout', 'encrypted_function_output'})
 
 
 def _match_error_block(block_text: str) -> str | None:
@@ -1478,6 +1493,11 @@ def _match_error_block(block_text: str) -> str | None:
         return "high_demand"
     if RECONNECT_COMPACT_PREFIX_RE.sub("", compact, count=1).lstrip("■⚠└") == "connectionfailed:errorsendingrequest":
         return "stream"
+    header, _, detail = block_text.partition('\n')
+    if RECONNECT_HEADER_RE.fullmatch(header.strip()) and detail.lstrip().startswith('└'):
+        nested = structured_error_type(detail.lstrip()[1:].strip())
+        if nested in {'sse_idle_timeout', 'encrypted_function_output', 'http_503'}:
+            return nested
     if "stream disconnected before completion" in lower:
         return "stream"
     if "error sending request for url" in lower and (
@@ -1545,6 +1565,7 @@ def _row_is_full(grid: Grid, row: int) -> bool:
 
 CONTINUE_ECHO_PHRASES = frozenset({
     MESSAGE,
+    "继续",
     "请继续任务",
     "请继续",
 })
@@ -1708,13 +1729,21 @@ def _codex_status_chrome_rows(grid: Grid, composer_row: int) -> frozenset[int]:
     to four wrapped rows, but require complete grammar, dim spans, indentation
     and wrap geometry.  Unknown or transcript-like rows are never exempted.
     """
-    overlay_rows = _spinner_chrome_rows(grid, composer_row)
+    # Codex 0.177.3 draws two edge-to-edge rules around the live prompt.
+    # An isolated rule, a label or any text above it remains transcript.
+    paired_rules = frozenset()
+    if (0 < composer_row < grid.rows - 1 and grid.columns >= 8
+            and grid.cursor.visible and grid.cursor.row == composer_row
+            and grid.raw.get('full') is True and grid.lines[composer_row].startswith('› ')
+            and grid.lines[composer_row - 1] == grid.lines[composer_row + 1] == '─' * grid.columns):
+        paired_rules = frozenset({composer_row - 1})
+    overlay_rows = _spinner_chrome_rows(grid, composer_row) | paired_rules
     end = composer_row - 1
     while end >= max(0, composer_row - 3) and (
             not grid.lines[end].strip() or end in overlay_rows):
         end -= 1
     if end < max(0, composer_row - 3):
-        return frozenset()
+        return paired_rules
     for start in range(end, max(-1, end - 4), -1):
         line = grid.lines[start]
         if not re.match(r"^  [1-9]\d{0,5} background terminals? running\b", line):
@@ -1734,8 +1763,8 @@ def _codex_status_chrome_rows(grid: Grid, composer_row: int) -> frozenset[int]:
             compact,
         )
         if match and (match[2] == "terminal") == (int(match[1]) == 1):
-            return frozenset(rows)
-    return frozenset()
+            return frozenset(rows) | paired_rules
+    return paired_rules
 
 
 def _codex_hook_failure_rows(grid: Grid, composer_row: int) -> frozenset[int]:
@@ -1912,6 +1941,12 @@ def _composer_status(grid: Grid) -> tuple[str, int] | tuple[str, None]:
         if has_placeholder and _is_spinner_overlay_span(grid, span):
             continue
         if not grid.style(span.style_id).get("faint", False):
+            return "composer_busy", cursor.row
+    # Codex can keep the cursor at an empty prompt while multiline draft text
+    # appears on following rows. Permit only a recognized native footer as the
+    # first nonblank row below a bare prompt. Preserve every other row as input.
+    if not has_placeholder and prompt is not None and prompt.text.strip() in CODEX_PROMPT_GLYPHS:
+        if not codex_footer_after_prompt(grid.lines[cursor.row + 1:]):
             return "composer_busy", cursor.row
     return "empty", cursor.row
 
@@ -2598,7 +2633,8 @@ def _claude_live_error_type(
 _CLAUDE_ERROR_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 _CLAUDE_CURRENT_ERROR_START_RE = re.compile(
     r"^(?:[⏺✻※✶✳✢✽*●◐◑✘✗xX✖]\s+)?(?:(?:Please run /login\s*·\s*)?API\s*Error\b|Connection lost\b|"
-    r"Stream disconnected before completion\b|There's an issue with the selected model\b)",
+    r"Stream disconnected before completion\b|There's an issue with the selected model\b|"
+    r"(?:Opus|Sonnet|Haiku|Claude)[^\r\n]{0,40}safeguards\s+(?:stopped|flagged)\b)",
     re.IGNORECASE,
 )
 
@@ -2687,7 +2723,7 @@ def _claude_completion_fingerprint(
     """
 
     reply = _claude_latest_reply(lines, prompt_row, claude_message)
-    if not completion_reported(reply):
+    if not (completion_reported(reply) or explicit_completion_marker_present(reply)):
         return None
     return _short_hash(reply)
 
@@ -2799,10 +2835,18 @@ def classify_claude_grid(grid: Grid, *, claude_message: str = CLAUDE_MESSAGE) ->
 
     if provider_failure:
         kind = str(provider_failure["error_kind"])
+        reason_code = str(provider_failure.get("error_reason") or kind)
+        if provider_failure.get("provider_blocked") or reason_code in {"safeguard_15363606", "api_key_disabled"}:
+            return ScreenState(
+                "claude_blocked", fingerprint=content_fp or _short_hash(reason_code),
+                error_type=reason_code, screen_signature=signature, message_kind="claude",
+                reason=reason_code, content_fingerprint=content_fp,
+                claude_context=context, claude_provider_failure=provider_failure,
+            )
         return ScreenState(
             "recoverable_error", fingerprint=content_fp or _short_hash(kind),
             error_type=kind, screen_signature=signature, message_kind="claude",
-            reason=str(provider_failure["error_reason"]), content_fingerprint=content_fp,
+            reason=reason_code, content_fingerprint=content_fp,
             claude_context=context, claude_provider_failure=provider_failure,
         )
 
@@ -2844,6 +2888,19 @@ def classify_claude_grid(grid: Grid, *, claude_message: str = CLAUDE_MESSAGE) ->
         any(CLAUDE_COMPLETED_RE.search(text) for text in nearby),
     )
     if composer_kind == "empty":
+        latest_reply_text = _claude_latest_reply(grid.lines, prompt_row, claude_message)
+        non_retryable_reason = non_retryable_claude_block_reason(latest_reply_text)
+        if non_retryable_reason is not None:
+            return ScreenState(
+                "claude_blocked",
+                fingerprint=content_fp or _short_hash(non_retryable_reason),
+                error_type=non_retryable_reason,
+                screen_signature=signature,
+                message_kind="claude",
+                reason=non_retryable_reason,
+                content_fingerprint=content_fp,
+                claude_context=context,
+            )
         completion_fingerprint = _claude_completion_fingerprint(
             grid.lines,
             prompt_row,
@@ -3088,6 +3145,8 @@ def classify_grid(grid: Grid) -> ScreenState:
     evidence_error = RECONNECT_COMPACT_PREFIX_RE.sub(
         "", re.sub(r"\s+", "", error.block.lower()), count=1,
     )
+    encrypted_request = (re.search(r"\(requestid:([a-z0-9_-]{1,160})\)", evidence_error)
+                         if error.error_type == "encrypted_function_output" else None)
     if network_wait_card:
         evidence_error = "connectionfailed:errorsendingrequest"
     return ScreenState(
@@ -3099,7 +3158,9 @@ def classify_grid(grid: Grid) -> ScreenState:
                 if occupied else f"current {error.error_type} error block"),
         message_kind="codex",
         content_fingerprint=_short_hash(evidence_prefix + "\0" + evidence_error),
+        encrypted_request_id=encrypted_request.group(1) if encrypted_request else "",
         network_wait_card=network_wait_card,
+        local_409_card=local_409_card(error.block) if error.error_type == LOCAL_UPSTREAM_409 else "",
         ignored_chrome_rows=tuple(sorted(chrome_rows)),
         allow_repeat=(
             error.error_type in PROVIDER_REPEAT_ERROR_TYPES
@@ -3111,6 +3172,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         requires_goal_proof=(bool(error.superseded) or occupied
                              or bool(_codex_new_activity_rows(grid, composer_row))),
         native_goal_only=occupied,
+        goal_echo=_goal_echo(grid) if occupied else None,
     )
 
 
@@ -4670,7 +4732,10 @@ def _goal_composer_diagnostic(grid: Grid) -> dict[str, Any]:
 
 def _goal_boundary_signature(grid: Grid, *, draft: bool) -> tuple | None:
     """Keep input structure fixed across paste, allowing valid footer updates."""
-    frame = _goal_composer_frame(grid, draft=draft)
+    return _goal_frame_boundary(_goal_composer_frame(grid, draft=draft))
+
+
+def _goal_frame_boundary(frame: tuple | None) -> tuple | None:
     if frame is None:
         return None
     rows, width, row, cells, _footer = frame
@@ -4689,7 +4754,59 @@ def _goal_resume_draft_matches(grid: Grid) -> bool:
     return _goal_composer_frame(grid, draft=True) is not None
 
 
-def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
+def _goal_echo(grid: Grid) -> tuple[int, str] | None:
+    length = grid.cursor.column - 2
+    if not 0 < length <= len('/goal resume'):
+        return None
+    frame = _goal_composer_frame(grid, draft=True, expected_text='/goal resume'[:length])
+    if frame is None:
+        return None
+    return length, hashlib.sha256(repr(_goal_frame_boundary(frame)).encode()).hexdigest()
+
+
+def _goal_paint_prefix(grid: Grid, boundary: tuple, seen: int) -> int | None:
+    """A partial echo can only justify another read, never an Enter."""
+    length = grid.cursor.column - 2
+    if not max(1, seen) <= length < len('/goal resume'):
+        return None
+    frame = _goal_composer_frame(grid, draft=True, expected_text='/goal resume'[:length])
+    return length if frame is not None and _goal_frame_boundary(frame) == boundary else None
+
+
+def _native_ruled_goal(grid, by_row, row, width, *, draft, expected_text):
+    """Verify the default-background layout where rules delimit the composer."""
+    default = grid.raw.get('terminal_background')
+    if not default or grid.rows != row + 4 or row < 3 or grid.lines[row - 3].strip():
+        return False
+    for r in range(row - 2, grid.rows):
+        for item in by_row.get(r, ()):
+            style = grid.style(item.style_id)
+            if (style.get('background_source') != 'default' or style.get('background') != default
+                    or style.get('invisible') or style.get('blink')):
+                return False
+    # This footer is specific to a failed Goal. Other menus or a paused Goal
+    # cannot authorize a paste even if the prompt itself looks identical.
+    status = ' '.join(grid.lines[-1].split())
+    if not re.fullmatch(r'(?:← for agents (?:· \? for shortcuts )?)?Goal stalled \(/goal resume\)'
+                        r'(?: · ⚠ [0-9]+ warnings? · f2 to view)?', status):
+        return False
+    if not draft and grid.lines[row][2:].rstrip(' ') != 'Ask Codex to do anything':
+        return False
+    above = by_row.get(row - 2, ())
+    if not grid.lines[row - 2].strip():
+        return all(not grid.style(s.style_id).get('inverse') and not s.text.strip(' ') for s in above)
+    # Codex shows one inverse completion only after the entire command. A
+    # pre-existing suggestion, other option or nonempty continuation is a veto.
+    if not draft or expected_text != '/goal resume' or len(above) != 1:
+        return False
+    option = above[0]
+    style = grid.style(option.style_id)
+    return bool(option.column == 0 and option.cell_width == width
+                and option.text == '› resume'.ljust(width) and style.get('bold')
+                and style.get('inverse') and not style.get('faint'))
+
+
+def _goal_composer_frame(grid: Grid, *, draft: bool, expected_text='/goal resume') -> tuple | None:
     """Validate the measured single-line composer and its physical footer.
 
     The entire styled input region is required, including both padding rows.
@@ -4702,7 +4819,7 @@ def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
     glyph = grid.lines[row][:1]
     if glyph not in CODEX_PROMPT_GLYPHS:
         return None
-    expected = glyph + ' /goal resume'
+    expected = glyph + ' ' + expected_text
     if (grid.raw.get('full') is not True or grid.raw.get('anchor') != 'screen'
             or not cursor.visible or width < len(expected) or row < 2
             or grid.rows - (row + 2) not in (1, 2)
@@ -4720,6 +4837,9 @@ def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
             if item.column < end:
                 return None
             end = item.column + item.cell_width
+    # The single-line bordered variant has solid rules in place of
+    # padding. Keep both complete rules and their styles in the signature.
+    ruled = grid.lines[row - 1] == grid.lines[row + 1] == '─' * width
     cells = []
     background = None
     for r in range(row - 1, row + 2):
@@ -4730,11 +4850,16 @@ def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
             if (item.column != len(line) or len(item.text) != item.cell_width
                     or not isinstance(bg, str) or not bg
                     or any(style.get(flag, False) for flag in ('invisible', 'inverse', 'blink'))
-                    or any(ch not in CODEX_PROMPT_GLYPHS and not (' ' <= ch <= '~') for ch in item.text)):
+                    or (r == row and any(ch not in CODEX_PROMPT_GLYPHS and not (' ' <= ch <= '~')
+                                         for ch in item.text))):
                 return None
-            background = bg if background is None else background
-            if bg != background or (r != row and any(ch != ' ' for ch in item.text)):
-                return None
+            if r != row and ruled:
+                if item.text != '─' * item.cell_width:
+                    return None
+            else:
+                background = bg if background is None else background
+                if bg != background or (r != row and any(ch != ' ' for ch in item.text)):
+                    return None
             semantic = json.dumps({k: v for k, v in style.items() if k != 'id'}, sort_keys=True)
             if r == row and (draft or item.column < 2) and style.get('faint', False):
                 return None
@@ -4750,14 +4875,18 @@ def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
         return None
     # Another styled input row above our padding is a multiline composer, even
     # when it is separated from the cursor by an entirely blank input row.
-    if any(grid.style(s.style_id).get('background') == background for s in by_row.get(row - 2, ())):
+    native_ruled = ruled and background == grid.raw.get('terminal_background')
+    if native_ruled:
+        if not _native_ruled_goal(grid, by_row, row, width, draft=draft, expected_text=expected_text):
+            return None
+    elif any(grid.style(s.style_id).get('background') == background for s in by_row.get(row - 2, ())):
         return None
     footer = []
     for r in range(row + 2, grid.rows):
         runs = []
         for item in sorted(by_row.get(r, ()), key=lambda s: s.column):
             style = grid.style(item.style_id)
-            if (not style.get('background') or style.get('background') == background
+            if (not style.get('background') or (not native_ruled and style.get('background') == background)
                     or any(style.get(flag, False) for flag in ('invisible', 'inverse', 'blink'))
                     or any(unicodedata.category(ch).startswith('C') for ch in item.text)):
                 return None
@@ -4770,6 +4899,10 @@ def _goal_composer_frame(grid: Grid, *, draft: bool) -> tuple | None:
         footer.append(tuple(runs))
     if not re.match(r'^ {0,2}gpt-[\w.-]+\b', grid.lines[row + 2], re.IGNORECASE):
         return None
+    if native_ruled:
+        # A completion disappearing between matching reads or just before
+        # Enter invalidates the draft proof, but not the pre-paste boundary.
+        footer.append(('resume_option', bool(grid.lines[row - 2].strip())))
     return (grid.rows, width, row, tuple(cells), tuple(footer))
 
 class CmuxViewportSocket:
@@ -5565,20 +5698,31 @@ class CmuxClient:
         started = time.monotonic()
         try:
             deadline = started + 3.0
+            seen = 0
+            continuous = False
             previous = None
             while (remaining := deadline - time.monotonic()) > 0:
-                grid = Grid.from_rpc(self.replay(workspace_id, surface_id,
-                                               live=True, timeout=remaining), surface_id)
+                raw = self.replay(workspace_id, surface_id, live=True, timeout=remaining)
+                continuous = False
+                grid = Grid.from_rpc(raw, surface_id)
                 reads += 1
                 # Diagnostics must never change whether a key may be sent.
                 with contextlib.suppress(Exception):
                     frames.append(_goal_composer_diagnostic(grid))
                     del frames[:-4]
-                if time.monotonic() >= deadline:
-                    break
                 matched = (_goal_boundary_signature(grid, draft=True) == boundary
                            and _goal_resume_draft_matches(grid))
                 signature = _goal_composer_signature(grid) if matched else None
+                if matched:
+                    seen = len('/goal resume')
+                elif seen or _goal_boundary_signature(grid, draft=False) != boundary:
+                    length = _goal_paint_prefix(grid, boundary, seen)
+                    if length is None:
+                        break
+                    seen = length
+                continuous = seen > 0
+                if time.monotonic() >= deadline:
+                    break
                 if matched and signature == previous:
                     # Draft reads must not consume the connected Enter guard's
                     # budget. The guard still rechecks the exact frame and live
@@ -5605,8 +5749,6 @@ class CmuxClient:
                             raise CmuxError('goal terminal Enter unavailable')
                     return
                 previous = signature
-                if not matched and _composer_status(grid)[0] != 'empty':
-                    break
                 time.sleep(min(.025, max(0, deadline - time.monotonic())))
             raise CmuxError('exact goal resume draft not confirmed; Enter withheld')
         except (OSError, CmuxError, RuntimeError) as exc:
@@ -5618,6 +5760,11 @@ class CmuxClient:
             error.goal_diagnostics = dict(command='/goal resume', frames=frames,
                                           frame_reads=reads, enter_rpc_invoked=entered,
                                           elapsed_ms=round((time.monotonic() - started) * 1000, 3))
+            if continuous and (not entered or (isinstance(exc, InputNotSentError) and final_checked)):
+                # Only an uninterrupted echo permits later inspection of a
+                # retained draft. A conflicting frame closes this attempt.
+                error.goal_diagnostics['paint_boundary_sha256'] = hashlib.sha256(repr(boundary).encode()).hexdigest()
+                error.goal_diagnostics['paint_length'] = seen
             if entered and isinstance(exc, InputNotSentError):
                 error.goal_diagnostics['enter_not_sent_proof'] = dict(
                     schema='goal-enter-not-sent-v1', method='surface.send_key',
@@ -7960,6 +8107,12 @@ class WatchDaemon:
         error = proof.get('error') if isinstance(proof, Mapping) else None
         message = error.get('message') if isinstance(error, Mapping) else None
         local = _match_error_block(message) if isinstance(message, str) else None
+        if isinstance(proof, Mapping) and proof.get('kind') == 'task_complete':
+            status = native_retry_status_kind(error)
+            if status is not None:
+                return status
+        if local == LOCAL_UPSTREAM_409:
+            return native_retry_status_kind(error) or local
         if local is not None:
             return local
         classifier = getattr(self, 'jev_classifier', None)
@@ -8042,6 +8195,7 @@ class WatchDaemon:
             return ScreenState('recoverable_error', error_type=error_type,
                 fingerprint=fingerprint, content_fingerprint=fingerprint,
                 screen_signature=state.screen_signature, message_kind='codex',
+                local_409_card=local_409_card(message) if error_type == LOCAL_UPSTREAM_409 else '',
                 reason='authenticated current native failure classified', requires_goal_proof=True)
         goal = self._current_blocked_goal(target)
         if not isinstance(goal, Mapping):
@@ -8067,8 +8221,11 @@ class WatchDaemon:
         error_type = self._resolved_native_error(target, goal, enqueue=True, grid=grid)
         if not error_type or error_type in PROVIDER_BLOCKED:
             return state
+        card = local_409_card(error['message']) if error_type == LOCAL_UPSTREAM_409 else ''
+        if state.local_409_card and state.local_409_card != card:
+            return state
         fingerprint = _short_hash(_stable_error_block(goal['error']['message']))
-        return ScreenState('recoverable_error', error_type=error_type,
+        return ScreenState('recoverable_error', error_type=error_type, local_409_card=card,
             fingerprint=fingerprint, content_fingerprint=fingerprint,
             screen_signature=state.screen_signature, message_kind='codex',
             reason=f'authenticated native Goal failure reconciles visible {state.error_type} card',
@@ -10036,15 +10193,29 @@ class WatchDaemon:
             return False
         if error_type not in PROVIDER_RETRYABLE:
             return True
+        detail = {}
         try:
-            provider = original.get('model_provider') or turn.get('model_provider')
-            if not provider:
-                from ccc_codex_goal import provider_for_turn
-                provider = provider_for_turn(target, original)
-            evidence = self._provider_retry.observe(original.get('session_id'), provider,
-                original.get('turn_id'), error_type, message, original.get('at'))
-            decision = self._provider_retry.evaluate(evidence, attempt,
-                reserve=bool(attempt and not dry_run))
+            floor, structured = 0.0, False
+            if error_type == 'rate_limit':
+                from ccc_provider_retry import cmux_http_retry, cmux_http_observed
+                floor, structured, detail = cmux_http_retry(self, target, original)
+            if floor is None:
+                # An HTTP batch is still being committed, or the binding changed.
+                # Leave the original attempt and the durable budget untouched.
+                decision = ProviderRetryDecision(False, 'provider_retry_http_receipt_pending')
+            else:
+                provider = (original.get('model_provider') or turn.get('model_provider')
+                            or detail.get('model_provider'))
+                if not provider:
+                    from ccc_codex_goal import provider_for_turn
+                    provider = provider_for_turn(target, original)
+                evidence = self._provider_retry.observe(original.get('session_id'), provider,
+                    original.get('turn_id'), error_type, message, detail.get('failure_at', original.get('at')),
+                    server_floor=floor, herdr_429=structured)
+                if evidence and error_type == 'rate_limit':
+                    cmux_http_observed(self, detail)
+                decision = self._provider_retry.evaluate(evidence, attempt,
+                    reserve=bool(attempt and not dry_run))
         except ProviderRetryEvidenceError:
             decision = ProviderRetryDecision(False, 'provider_retry_evidence_missing')
         except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
@@ -10056,6 +10227,8 @@ class WatchDaemon:
                 key = runtime.codex_observed_turn_key
             runtime.provider_retry_status = dict(reason_code=decision.reason_code,
                 retry_at=decision.retry_at, checked_at=time.time(), observed_turn_key=key)
+            if detail.get('reason'):
+                runtime.provider_retry_status['http_reason'] = detail['reason']
             runtime.paused_reason = 'provider retry ' + decision.reason_code + '; session preserved'
         return decision.allowed
 
@@ -10615,12 +10788,16 @@ class WatchDaemon:
             previous.get("status") == "retry_wait"
             or previous.get("release_reason") == "verified_noncompletion_stop") else 0
         retry_count = max(1, previous_count + int(consumed))
+        is_non_retryable = bool(
+            failure.get("provider_blocked")
+            or str(failure.get("error_reason") or "") in {"safeguard_15363606", "api_key_disabled"}
+        )
         row = {
             "surface_id": surface_id, "workspace_id": str(target.get("workspace_id") or ""),
             "session_id": str((event or {}).get("session_id") or runtime.claude_session_id or ""),
             "agent_pid": runtime.claude_process_pid,
             "process_generation": str(runtime.claude_process_generation or ""),
-            "status": "retry_wait", "source_created_at": stamp,
+            "status": "blocked" if is_non_retryable else "retry_wait", "source_created_at": stamp,
             "source_event_id": source_id, "evidence_source": "hook" if event else "screen",
             "error_kind": kind, "error_reason": str(failure.get("error_reason") or kind),
             "stop_failure_error": str(failure.get("stop_failure_error") or "unknown"),
@@ -10631,20 +10808,22 @@ class WatchDaemon:
             "release_created_at": float(previous.get("release_created_at") or 0),
             "release_event_id": str(previous.get("release_event_id") or ""),
         }
-        row["retry_after"] = (float(previous["retry_after"]) if same_retry else now + min(
-            CLAUDE_PROVIDER_RETRY_MAX_SEC, CLAUDE_PROVIDER_RETRY_BASE_SEC * 2 ** min(retry_count - 1, 10)))
-        if previous.get("release_reason") == "verified_noncompletion_stop":
-            # A current screen rejection still backs off. Keep the exact Stop
-            # eligible at its own boundary; a later native event supersedes it.
-            row.update({key: copy.deepcopy(value) for key, value in previous.items()
-                        if key.startswith("release_")})
-        if event:
-            row["retry_event"] = {key: event[key] for key in (
-                "event_id", "event_name", "surface_id", "workspace_id", "session_id", "agent_pid",
-                "created_at", "process_generation", *STOP_FAILURE_METADATA,
-            ) if key in event}
-            row["retry_event"].update(completed=False, provider_blocked=False,
-                                      process_generation=runtime.claude_process_generation)
+        if is_non_retryable:
+            if runtime.claude_deferred_event:
+                self._clear_claude_deferred(runtime, reason=str(failure.get("error_reason") or "provider_blocked"))
+        else:
+            row["retry_after"] = (float(previous["retry_after"]) if same_retry else now + min(
+                CLAUDE_PROVIDER_RETRY_MAX_SEC, CLAUDE_PROVIDER_RETRY_BASE_SEC * 2 ** min(retry_count - 1, 10)))
+            if previous.get("release_reason") == "verified_noncompletion_stop":
+                row.update({key: copy.deepcopy(value) for key, value in previous.items()
+                            if key.startswith("release_")})
+            if event:
+                row["retry_event"] = {key: event[key] for key in (
+                    "event_id", "event_name", "surface_id", "workspace_id", "session_id", "agent_pid",
+                    "created_at", "process_generation", *STOP_FAILURE_METADATA,
+                ) if key in event}
+                row["retry_event"].update(completed=False, provider_blocked=False,
+                                          process_generation=runtime.claude_process_generation)
         guard = self.claude_event_ledger.put_provider_guard(surface_id, row)
         runtime.claude_provider_guard = guard
         return guard
@@ -15484,6 +15663,7 @@ class WatchDaemon:
             fresh = classify_grid(grid)
             return (_composer_status(grid)[0] == "empty" and fresh.kind in SEND_ELIGIBLE_STATES
                     and fresh.message_kind == "codex" and fresh.error_type == state.error_type
+                    and (not state.local_409_card or fresh.local_409_card == state.local_409_card)
                     and not fresh.native_goal_stalled)
 
         if (not self.private_checks.valid(proof, target, read_turn, snapshot=snapshot)
@@ -15539,8 +15719,10 @@ class WatchDaemon:
         if find_main_surface(tree, sid).get('workspace_id') != wid or is_dock_surface(tree, sid):
             return False
         grid = Grid.from_rpc(client.replay(wid, sid), sid)
+        fresh = classify_grid(grid) if draft is None else None
         ready = (self._codex_draft_matches(grid, draft) if draft is not None else
-                 _composer_status(grid)[0] == 'empty' and classify_grid(grid).kind in SEND_ELIGIBLE_STATES)
+                 _composer_status(grid)[0] == 'empty' and fresh.kind in SEND_ELIGIBLE_STATES
+                 and (not state.local_409_card or fresh.local_409_card == state.local_409_card))
         return (ready and self.codex_queue_recovery.current_turn(target) == turn
                 and self._provider_retry_gate(target, runtime, state, attempt=runtime.send_attempt_id)
                 and self._active_send_target(target, is_current) is not None
@@ -15550,7 +15732,7 @@ class WatchDaemon:
                 and self.codex_queue_recovery.current_turn(target) == turn)
 
     def _goal_input_ready(self, target, runtime, state, client, is_current, draft=None, *,
-                          input_identity=None, frame_check=None):
+                          input_identity=None, frame_check=None, inspect_echo=None):
         """Pin the original blocked Goal and recheck the live terminal draft."""
         from ccc_compact_guard import inspect as inspect_compact, status as compact_input_status
         def same_identity():
@@ -15580,11 +15762,14 @@ class WatchDaemon:
         if find_main_surface(tree, sid).get('workspace_id') != wid or is_dock_surface(tree, sid):
             return False
         grid = Grid.from_rpc(base.replay(wid, sid, live=True, timeout=1.0), sid)
+        if inspect_echo is not None and not inspect_echo(grid):
+            return False
         fresh = (self._native_goal_error_state(target, classify_grid(grid), grid)
                  if draft is None else None)
         ready = (draft == '/goal resume' and _goal_resume_draft_matches(grid) if draft is not None else
                  _goal_boundary_signature(grid, draft=False) is not None and fresh.kind == 'recoverable_error'
-                 and fresh.message_kind == 'codex' and fresh.error_type == state.error_type)
+                 and fresh.message_kind == 'codex' and fresh.error_type == state.error_type
+                 and (not state.local_409_card or fresh.local_409_card == state.local_409_card))
         return (ready and self._codex_turn_ready(target, runtime, state, reserved=True)
                 and compact_allowed()
                 and self._provider_retry_gate(target, runtime, state, attempt=runtime.send_attempt_id)
@@ -15852,6 +16037,20 @@ class WatchDaemon:
         if (not identity or self._current_codex_input_identity(target, runtime) != identity
                 or not self._codex_input_matches_key(identity, runtime.codex_sent_turn_key)):
             return False
+        # An occupied composer must never be authorized from its text alone.
+        # Only recheck a known, never-submitted echo under the original proof.
+        # Keep this exception local to the one-shot retained Enter path.
+        paint = None
+        seen = 0
+        goal = runtime.codex_goal_proof
+        if (isinstance(goal, Mapping) and goal.get('proof_source') == 'native_failed_eof_v1'
+                and self._resolved_native_error(target, goal) in NATIVE_TRANSIENT_GOAL_ERRORS):
+            paint = observation.get('paint_boundary_sha256')
+            seen = observation.get('paint_length')
+            if (not paint or type(seen) is not int or not 0 < seen <= len('/goal resume')
+                    or diagnostic.get('echo_revoked')):
+                return False
+            # Reclassify only after checking the original attempt under lock.
         base = client.client if isinstance(client, SnapshotClient) else client
         original = copy.deepcopy(diagnostic)
         def bound():
@@ -15864,6 +16063,31 @@ class WatchDaemon:
         with workspace_input_lock(self.config_path, wid, shared=False):
             if not bound() or runtime.codex_goal_diagnostics != original:
                 return False
+            def revoke():
+                if bound() and runtime.codex_goal_diagnostics == original:
+                    runtime.codex_goal_diagnostics = {**original, 'echo_revoked': True}
+                    self._save_delivery(sid, runtime, True)
+                return False
+            def accept_echo(echo):
+                nonlocal seen
+                if not echo or echo[1] != paint or not seen <= echo[0] <= len('/goal resume'):
+                    return revoke()
+                if echo[0] > seen:
+                    seen = echo[0]
+                    original['observation']['paint_length'] = seen
+                    runtime.codex_goal_diagnostics = copy.deepcopy(original)
+                    self._save_delivery(sid, runtime, True)
+                return True
+            if paint is not None:
+                if (state.kind != 'composer_busy' or not state.native_goal_only
+                        or state.error_type != self._resolved_native_error(target, goal)):
+                    return revoke()
+                if not accept_echo(state.goal_echo):
+                    return False
+                state = dataclasses.replace(state, kind='recoverable_error', native_goal_only=False,
+                                            native_goal_stalled=True, requires_goal_proof=True)
+            def inspect_echo(grid):
+                return accept_echo(_goal_echo(grid)) and seen == len('/goal resume')
             signatures = []
             retained_admission = (runtime.codex_goal_resume,
                                   copy.deepcopy(runtime.codex_goal_proof),
@@ -15878,7 +16102,8 @@ class WatchDaemon:
                         signatures.append(signature)
                         return True
                     if not self._goal_input_ready(target, runtime, state, base, is_current,
-                            draft='/goal resume', input_identity=identity, frame_check=capture):
+                            draft='/goal resume', input_identity=identity, frame_check=capture,
+                            inspect_echo=inspect_echo if paint is not None else None):
                         return False
                 if len(signatures) != 2 or signatures[0] != signatures[1] or not bound():
                     return False
@@ -15918,6 +16143,7 @@ class WatchDaemon:
                         raise UncertainDeliveryError('retained Goal Enter response unavailable')
                 recovery.update(status='enter_acknowledged', completed_at=time.time())
                 runtime.codex_input_phase = 'goal_native_acknowledged'
+                self._pin_goal_observation(runtime, retained_admission[1])
             except (OSError, CmuxError, RuntimeError) as exc:
                 recovery.update(status='outcome_unknown', completed_at=time.time(), error=str(exc))
             # An Enter ACK is transport evidence only, not native recovery.
@@ -15926,7 +16152,102 @@ class WatchDaemon:
             self._save_delivery(sid, runtime, True)
             return True
 
+    @staticmethod
+    def _pin_goal_observation(runtime, proof):
+        # The next scheduler pass may replace the mutable candidate before the
+        # new Goal revision becomes readable. Pin the send, never a later retry.
+        from ccc_codex_goal import observation_source
+        frozen = observation_source(proof)
+        if frozen:
+            runtime.codex_goal_diagnostics['observation_source'] = frozen
+
+    def _observe_goal_outcome(self, surface_id, runtime, state):
+        """Observe a subsequent Goal turn. Never promote or replay the original delivery."""
+        runtime.codex_goal_observation = {}
+        delivery, diag = runtime.delivery_status, runtime.codex_goal_diagnostics
+        if (delivery not in ('accepted', 'confirmed', 'unknown')
+                or runtime.codex_input_phase != 'goal_native_acknowledged'
+                or not isinstance(diag, dict) or diag.get('echo_revoked')
+                or state.kind in {'working', 'queued_followup'} or self._runtime_is_claude(runtime, state)):
+            return
+        attempt, key = runtime.send_attempt_id, runtime.codex_sent_turn_key
+        saved = diag.get('native_outcome')
+        if (not attempt or not key or diag.get('attempt_id') != attempt or diag.get('turn_key') != key
+                or not isinstance(diag.get('identity'), dict) or 'native_completion' in diag
+                or saved is not None and (not isinstance(saved, dict) or saved.get('outcome') != 'failed_again')):
+            return
+        target = self._event_target(surface_id)
+        if not target or target.get('surface_id') != surface_id or target.get('paused') or not target.get('enabled', True):
+            return
+        identity = diag['identity']
+        if (not self._codex_input_matches_key(identity, key)
+                or any(identity.get(k) != target[k] for k in ('workspace_id', 'surface_id'))):
+            return
+        retained = diag.get('retained_submit')
+        intent = runtime.send_io_started_at
+        if delivery == 'unknown':
+            if (not isinstance(retained, dict) or retained.get('status') != 'enter_acknowledged'
+                    or retained.get('version') != 1):
+                return
+            intent = retained.get('intent_at')
+        elif retained is not None:
+            return
+        if (type(intent) not in (float, int) or not 0 < runtime.send_started_at <= intent
+                or retained and (retained.get('attempt_id') != attempt or retained.get('turn_key') != key
+                                 or retained.get('identity') != identity)):
+            return
+        from ccc_codex_goal import completion_record, goal_outcome_observation, goal_state_for_turn
+        turn = self.codex_queue_recovery.current_turn(target)
+        if (not self._codex_terminal_tail_proven(turn) or turn.get('turn_id') == identity['turn_id']
+                or any(turn.get(k) != identity[k] for k in ('session_id', 'pid', 'process_start', 'model_provider'))):
+            return
+        if saved is not None:
+            # The scheduler may already be considering this failure for another
+            # attempt. Its mutable candidate proof no longer identifies our send.
+            if (saved.get('attempt_id') != attempt or saved.get('turn_id') != turn.get('turn_id')
+                    or saved.get('complete') != turn.get('terminal_tail') or not turn.get('error')
+                    or saved.get('signature') != turn.get('signature') or saved.get('birth') != turn.get('birth')):
+                return
+            latest = goal_state_for_turn(target, turn)
+            if (latest.get('status') != 'blocked' or latest.get('goal_id') != saved['goal_id']
+                    or latest.get('session_id') != saved['session_id'] or latest.get('updated_at_ms') != saved['revision_ms']):
+                return
+            observation = saved
+        else:
+            proof = diag.get('observation_source')
+            if proof is None and runtime.codex_goal_resume and key == runtime.codex_observed_turn_key:
+                proof = runtime.codex_goal_proof
+            if (not isinstance(proof, dict) or proof.get('proof_source') != 'native_failed_eof_v1'
+                    or not proof.get('model_provider') or identity != self._codex_input_identity(target, proof, goal=True)):
+                return
+            observation = goal_outcome_observation(target, proof, turn, intent)
+        if (not observation or self.codex_queue_recovery.current_turn(target) != turn
+                or runtime.codex_goal_diagnostics != diag or runtime.send_attempt_id != attempt
+                or runtime.codex_sent_turn_key != key or runtime.delivery_status != delivery
+                or self._event_target(surface_id) != target):
+            return
+        if saved is None:
+            observation['attempt_id'] = attempt
+            if observation['outcome'] == 'failed_again':
+                observation.update(signature=turn['signature'], birth=turn['birth'])
+            updated = dict(diag, native_outcome=observation)
+            updated.pop('observation_source', None)
+            if delivery == 'unknown' and (completed := completion_record(observation)):
+                updated['native_completion'] = completed
+            runtime.codex_goal_diagnostics = updated
+            try:
+                self._save_delivery(surface_id, runtime, True)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                runtime.codex_goal_diagnostics = diag
+                raise
+        runtime.codex_goal_observation = dict(attempt_id=attempt, turn_id=turn['turn_id'], checked_at=time.time())
+
     def _reconcile_codex_delivery(self, surface_id, runtime, state) -> bool:
+        try:
+            self._observe_goal_outcome(surface_id, runtime, state)
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, RuntimeError, OverflowError, sqlite3.Error):
+            # An observation fault cannot authorize a second paste or consume a retry.
+            runtime.codex_goal_observation = {}
         if runtime.delivery_status not in {"sending", "unknown"}:
             return False
         if self._runtime_is_claude(runtime, state):
@@ -16219,6 +16540,10 @@ class WatchDaemon:
                     **{k: turn.get(k) for k in ('session_id', 'turn_id', 'at', 'pid', 'process_start')})
         if goal:
             identity['goal_id'] = turn['goal_id']
+        elif native_conflict_kind(turn.get('error')) == LOCAL_UPSTREAM_409:
+            identity['local_409_proof'] = local_409_proof(turn)
+            if not identity['local_409_proof']:
+                return {}
         return identity
 
     def _current_codex_input_identity(self, target, runtime):
@@ -16740,7 +17065,7 @@ class WatchDaemon:
             # identity and transport gates may prevent reaching it at all.
             runtime.codex_retry_status = {}
             runtime.provider_retry_status = {}
-            if str(runtime.paused_reason or '').startswith('provider retry '):
+            if str(runtime.paused_reason or '').startswith(('provider retry ', 'short check evidence incomplete;')):
                 runtime.paused_reason = ''
         if self._resume_retained_goal_draft(target, runtime, state, client, is_current=is_current):
             return
@@ -16932,6 +17257,14 @@ class WatchDaemon:
                          self.private_checks.select(target, lambda: self.codex_queue_recovery.current_turn(target))
                          if state.message_kind == "codex" and not state.native_goal_stalled
                          and not runtime.codex_goal_resume else None)
+        if (state.message_kind == "codex" and not retry_attempt and not private_check
+                and not runtime.codex_goal_resume
+                and self.private_checks.hold_ordinary(
+                    target, lambda: self.codex_queue_recovery.current_turn(target),
+                    self.config.get("workspace_rules", ()))):
+            runtime.paused_reason = 'short check evidence incomplete; ordinary continuation withheld'
+            self._codex_retry_blocked(runtime, 'private_check_evidence_pending')
+            return
         outgoing_message = private_check["message"] if private_check else None
         runtime.codex_private_check = private_check or {}
         checked_attempt = self._unwritten_codex_attempt(target, runtime, state)
@@ -17113,6 +17446,9 @@ class WatchDaemon:
                             target, runtime, state, client, is_current, draft,
                             input_identity=input_identity, **checks))
                     runtime.codex_input_phase = 'goal_native_acknowledged'
+                    runtime.codex_goal_diagnostics = dict(attempt_id=goal_send_context[0], turn_key=goal_send_context[1],
+                                                         identity=copy.deepcopy(input_identity))
+                    self._pin_goal_observation(runtime, goal_send_context[3])
                 else:
                     input_attempted = True
                     message = outgoing_message if private_check else self._outgoing_message(state)
@@ -17356,6 +17692,18 @@ class WatchDaemon:
             return True
         from ccc_compact_guard import inspect as inspect_compact, status as compact_input_status
         terminal_turn = self.codex_queue_recovery.current_turn(target)
+        if isinstance(terminal_turn, Mapping):
+            if native_failure_veto(terminal_turn.get('error')):
+                return False
+            conflict = native_conflict_kind(terminal_turn.get('error'))
+            if conflict is not None and conflict != state.error_type:
+                return False
+        if state.error_type == LOCAL_UPSTREAM_409 and not (
+                self._codex_terminal_tail_proven(terminal_turn)
+                and terminal_turn.get('session_id') and terminal_turn.get('turn_id')
+                and self._resolved_native_error(target, terminal_turn) == LOCAL_UPSTREAM_409
+                and bind_local_409(runtime, state, terminal_turn, reserved=reserved)):
+            return False
         if state.network_wait_card and not self._network_card_turn_ready(target, runtime, terminal_turn):
             return False
         runtime.codex_compact_guard = inspect_compact(
@@ -17373,7 +17721,13 @@ class WatchDaemon:
             if (isinstance(rechecked, Mapping) and rechecked.get('kind') == 'unknown'
                     and isinstance(terminal_turn, Mapping) and terminal_turn.get('kind') != 'unknown'):
                 rechecked = self.codex_queue_recovery.current_turn(target)
-            if self._canonical_turn_identity(rechecked) != self._canonical_turn_identity(terminal_turn):
+            changed = self._canonical_turn_identity(rechecked) != self._canonical_turn_identity(terminal_turn)
+            if state.error_type == LOCAL_UPSTREAM_409:
+                changed = (changed or not self._codex_terminal_tail_proven(rechecked)
+                           or local_409_proof(rechecked) != runtime._local_409_preview
+                           or rechecked.get('signature') != terminal_turn.get('signature')
+                           or rechecked.get('terminal_tail') != terminal_turn.get('terminal_tail'))
+            if changed:
                 runtime.codex_goal_resume = False
                 self._record_state(str(target['surface_id']), runtime, dataclasses.replace(
                     state, kind='awaiting_transition', reason='native turn changed during terminal input check'))
@@ -17400,7 +17754,27 @@ class WatchDaemon:
             diagnostics = {}
             goal = self._current_blocked_goal(target, diagnostics=diagnostics)
             goal_error = self._resolved_native_error(target, goal) if goal else None
-            ordinary_goal = bool(goal and goal_error == state.error_type
+            # A positive native blocked-Goal proof must still describe this
+            # failure at the write boundary. Never turn drift into plain input.
+            native_resume = bool(goal and goal.get('proof_source') == 'native_failed_eof_v1'
+                                 and goal_error in NATIVE_TRANSIENT_GOAL_ERRORS)
+            if native_resume:
+                evidence = goal.get('native_evidence')
+                snapshot = evidence.get('snapshot') if isinstance(evidence, Mapping) else None
+                if (state.native_goal_only or state.kind == 'composer_busy'
+                        or goal_error != state.error_type or goal.get('goal_status') != 'blocked'
+                        or not goal.get('goal_id') or not self._codex_terminal_tail_proven(terminal_turn)
+                        or not isinstance(snapshot, Mapping)
+                        or any(not goal.get(k) or goal[k] != terminal_turn.get(k)
+                               for k in ('session_id', 'turn_id', 'pid', 'birth', 'error'))
+                        or any(snapshot.get(k) != terminal_turn.get(k) for k in
+                               ('kind', 'turn_id', 'at', 'error', 'signature', 'terminal_tail'))):
+                    runtime.codex_goal_resume = False
+                    self._record_state(str(target['surface_id']), runtime, dataclasses.replace(
+                        state, kind='composer_busy' if state.native_goal_only else 'awaiting_transition',
+                        reason='original Goal draft or failed turn changed; input withheld'))
+                    return False
+            ordinary_goal = bool(goal and not native_resume and goal_error == state.error_type
                                  and goal_error in ORDINARY_CONTINUE_GOAL_ERRORS)
             if goal and goal_error == state.error_type and not ordinary_goal:
                 if not compact_allowed():
@@ -17491,6 +17865,20 @@ class WatchDaemon:
         if turn is None and state.native_goal_stalled:
             turn = {"kind": "unknown"}
         if turn is None:
+            if state.error_type == "encrypted_function_output":
+                prefix = "encrypted-viewport:"
+                key = prefix + state.encrypted_request_id
+                previous = runtime.codex_sent_turn_key
+                if reserved:
+                    return runtime.codex_observed_turn_key == key
+                if runtime.send_attempt_id and runtime.delivery_status not in {"failed", "cancelled"}:
+                    if previous.startswith(prefix):
+                        if (not state.encrypted_request_id or previous == prefix or previous == key):
+                            return False
+                    elif previous or runtime.send_attempt_evidence == state.content_fingerprint:
+                        return False
+                runtime.codex_observed_turn_key = key
+                return True
             if not (reserved and runtime.codex_observed_turn_key):
                 runtime.codex_observed_turn_key = ""
                 return True
@@ -17509,6 +17897,11 @@ class WatchDaemon:
             if self.codex_queue_recovery.blocks_turn(target, turn):
                 return False
             key = f"{turn.get('session_id')}:{turn.get('turn_id')}:{turn.get('at')}"
+            if (state.error_type == "encrypted_function_output" and not reserved
+                    and runtime.codex_sent_turn_key.startswith("encrypted-viewport:")
+                    and runtime.delivery_status not in {"failed", "cancelled"}
+                    and float(turn.get("at") or 0) <= runtime.send_started_at):
+                return False
             # The renderer can retain an old error after accepting input.
             # Only a new failed turn or independently proved non-delivery may
             # authorize another prompt; accepted/unknown are not retry proofs.
@@ -17667,6 +18060,7 @@ class WatchDaemon:
                     return False
                 guard = copy.deepcopy(self.claude_event_ledger.provider_guard(sid))
                 if (not guard or guard.get("status") != "blocked" or guard.get("invalid")
+                        or guard.get("error_reason") in {"safeguard_15363606", "api_key_disabled"}
                         or guard.get("error_kind") not in provider_recovery.PROVIDER_KINDS):
                     return False
                 config, publication = self.config, self._config_mtime_ns
@@ -19214,6 +19608,14 @@ def cli(argv: Sequence[str] | None = None) -> int:
         new_target = _explicit_target_from_record(record, args.name)
 
         def add_target(latest: dict[str, Any]) -> dict[str, Any]:
+            if allow_non_codex:
+                # Confirmation waives process detection only. Resolve the original
+                # UUID again under the config lock, even if its ref was reused.
+                matches = [row for row in main_surface_records(client.tree())
+                           if row["surface_id"] == record["surface_id"]]
+                placement = ("window_id", "workspace_id", "pane_id", "type")
+                if len(matches) != 1 or any(matches[0][key] != record[key] for key in placement):
+                    raise RuntimeError("surface placement changed before registration")
             if registration_proof is not None and not registration_identity_matches(client, record, registration_proof):
                 raise RuntimeError("native agent identity or surface placement changed before registration")
             if any(item.get("surface_id") == record["surface_id"] for item in latest["targets"]):

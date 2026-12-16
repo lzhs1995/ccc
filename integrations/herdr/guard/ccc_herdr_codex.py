@@ -10,7 +10,6 @@ from __future__ import annotations
 import copy
 
 from contextlib import closing, contextmanager, nullcontext
-from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import math
@@ -22,7 +21,6 @@ import stat
 import subprocess
 import time
 import uuid
-from urllib.parse import urlsplit
 
 import ccc_herdr_lifecycle as life
 
@@ -102,10 +100,10 @@ def screen_admission(text):
     # Multiline composer drafts render a bare prompt ('›' / '»') on row i and
     # draft continuation rows immediately below before the blank separator row
     # preceding the statusline (e.g. '›\n  /\n\n  GPT-...'). Preserve any draft.
-    if (prompt in {'›', '»'} and i + 1 < len(lines) and lines[i + 1].strip()
-            and any(not lines[b].strip() and any(lines[c].strip() for c in range(b + 1, len(lines)))
-                    for b in range(i + 2, len(lines)))):
-        return False, 'user_draft_preserved'
+    if prompt in {'›', '»'}:
+        from ccc_codex_queue import codex_footer_after_prompt
+        if not codex_footer_after_prompt(lines[i + 1:]):
+            return False, 'user_draft_preserved'
     footer = '\n'.join(lines[max(0, i - 18):])
     if re.search(r'\[<\d+;\d+;\d+[mM]', footer):
         return False, 'sgr_input_fragment_preserved'
@@ -1959,234 +1957,19 @@ def compact_store(state, row):
     return PanelRecoveryStore(state / 'codex-panels' / life.digest(row['key'].encode()) / 'encrypted.sqlite3')
 
 
-def _response_floor(body, sid, tid, received):
-    """Extract only wire deadlines from the native Responses HTTP debug event."""
-    spans, sep, event = body.rpartition(': Request completed ')
-    if (not sep or '\n' in body or '\r' in body
-            or not spans.startswith('session_loop{thread_id=' + sid + '}:')
-            or ':run_turn{conversation.id=' + sid + ' turn.id=' + tid + '}:' not in spans
-            or not spans.endswith(':endpoint_session.stream_encoded_json_with{http.method=POST api.path="/responses"}')):
-        return None
-    for key, value in re.findall(r'(?:[ {])(thread_id|thread\.id|conversation\.id|turn_id|turn\.id)=("[^"]*"|[^ }]+)', spans):
-        expected = tid if key in ('turn.id', 'turn_id') else sid
-        if value not in (expected, '"' + expected + '"'):
-            return None
-    match = re.fullmatch(r'method=POST url=(\S+) status=429 Too Many Requests headers=(\{.*\}) version=HTTP/(?:1\.[01]|[23](?:\.0)?)', event)
-    if not match:
-        return None
-    try:
-        url = urlsplit(match[1])
-        if (url.scheme not in {'https', 'http'} or not url.hostname or url.fragment
-                or url.username is not None or url.password is not None
-                or not url.path.endswith('/responses')):
-            return None
-        headers = json.loads(match[2], object_pairs_hook=list)
-        floor = 0.0
-        for name, value in headers:
-            if not isinstance(value, str):
-                return None
-            if name.lower() != 'retry-after':
-                continue
-            value = value.strip(' \t')
-            if re.fullmatch(r'[0-9]+', value):
-                try:
-                    deadline = received + int(value)
-                except (OverflowError, ValueError):
-                    continue
-            elif re.fullmatch(r'[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT', value):
-                try:
-                    deadline = parsedate_to_datetime(value).timestamp()
-                except (OverflowError, ValueError, TypeError):
-                    continue
-            else:
-                continue
-            if math.isfinite(deadline):
-                floor = max(floor, deadline)
-        return floor
-    except (OverflowError, ValueError, TypeError, RecursionError):
-        return None
-
-
 def _structured_429(turn):
-    error = turn.get('error') or {}
-    info = error.get('codex_error_info') if isinstance(error, dict) else None
-    status = info.get('response_too_many_failed_attempts') if isinstance(info, dict) else None
-    code = status.get('http_status_code') if isinstance(status, dict) else None
-    return turn.get('kind') == 'task_complete' and type(code) is int and code == 429
+    from ccc_provider_retry import _structured_429 as structured
+    return structured(turn)
 
 
 def _http_retry_probe(guard, process, turn, row):
-    """Keep a known writer bound across rollovers, without storing log bodies."""
-    key = (turn.get('session_id'), turn.get('turn_id'), turn.get('pid'),
-           repr(turn.get('birth')), turn.get('at'))
-    if not hasattr(guard, 'codex_http_pending'):
-        guard.codex_http_pending = {}
-    pending = guard.codex_http_pending
-    detail = {}
-    if row is not None:
-        row['provider_http_receipt'] = detail
-    floor = _native_429_floor(process, turn, detail=detail, known=key in pending)
-    if detail.get('writer_known') and not detail.get('complete'):
-        if key not in pending and len(pending) >= 8192:
-            # Never evict a pending turn to permit a new admission.
-            detail.update(reason='pending_capacity', attention_required=True)
-            return None
-        pending[key] = True
-    elif detail.get('complete'):
-        pending.pop(key, None)
-    return floor
+    from ccc_provider_retry import _http_retry_probe as probe
+    return probe(guard, process, turn, row)
 
 
 def _native_429_floor(process, turn, *, detail=None, known=False):
-    """Publish only bounded diagnostics. A missing writer cannot release a known wait."""
-    if detail is None:
-        detail = {}
-    detail.update(reason='identity_unavailable', writer_known=known, complete=False,
-                  attention_required=known)
-    def unavailable(reason):
-        detail.update(reason=reason, attention_required=detail['writer_known'])
-        return None if detail['writer_known'] else 0.0
-    if (not process or turn.get('kind') != 'task_complete' or not process.get('pid')
-            or process.get('pid') != turn.get('pid') or not process.get('birth')
-            or process['birth'] != turn.get('birth')):
-        return unavailable('identity_unavailable')
-    try:
-        sid, tid, at = turn['session_id'], turn['turn_id'], turn['at']
-        if (str(uuid.UUID(sid)) != sid or str(uuid.UUID(tid)) != tid
-                or type(at) not in (int, float) or not math.isfinite(at) or at <= 0):
-            return unavailable('identity_unavailable')
-        home = Path(process['environment'].get('CODEX_HOME', str(Path.home() / '.codex')))
-        rollout = Path(turn['transcript_path'])
-        home_info = home.lstat()
-        if (not home.is_absolute() or home.resolve(strict=True) != home
-                or home_info.st_uid != os.getuid() or home_info.st_mode & 0o022
-                or rollout.resolve(strict=True) != rollout or not rollout.is_relative_to(home / 'sessions')
-                or not rollout.name.endswith('-' + sid + '.jsonl') or not rollout.is_file()):
-            return unavailable('identity_unavailable')
-        db = home / 'logs_2.sqlite'
-        def file_id(path):
-            info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_mode & 0o022):
-                raise ValueError('untrusted native log')
-            return info.st_dev, info.st_ino
-        try:
-            identity = file_id(db)
-        except FileNotFoundError:
-            return unavailable('log_missing')
-        error = turn.get('error') or {}
-        native_429 = _structured_429(turn)
-        age = max(0, int(time.time() - at))
-        detail.update(age_seconds=age)
-        for suffix in ('-journal', '-wal', '-shm'):
-            sidecar = home / (db.name + suffix)
-            try:
-                file_id(sidecar)
-            except FileNotFoundError:
-                pass
-        # SQLite can create sidecars even for a read-only WAL connection.
-        # Read committed WAL data only with both native sidecars present. A
-        # clean checkpoint can be read immutably while its stat pin is stable.
-        uri = db.as_uri() + '?mode=ro'
-        closed_pin = None
-        with db.open('rb') as source:
-            if source.read(20)[18:20] == b'\x02\x02':
-                wal, shm = (home / (db.name + suffix) for suffix in ('-wal', '-shm'))
-                if not wal.exists() and not shm.exists():
-                    closed_pin = _stat_pin(db)
-                    uri += '&immutable=1'
-                else:
-                    file_id(wal)
-                    file_id(shm)
-        with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as con:
-            con.execute('PRAGMA query_only=ON')
-            con.execute('PRAGMA trusted_schema=OFF')
-            stop = time.monotonic() + .05
-            steps = 0
-            def scan_limit():
-                nonlocal steps
-                steps += 500
-                return steps >= 80000 or time.monotonic() >= stop
-            con.set_progress_handler(scan_limit, 500)
-            con.execute('BEGIN')
-            # A single read transaction sees one published log batch. The
-            # native Turn error comes after that turn's final HTTP response.
-            end_sec, end_ns = divmod(round(at * 1000) * 1000000 + 999999, 10**9)
-            rows = con.execute("""
-                SELECT ts, ts_nanos, target, substr(CAST(feedback_log_body AS BLOB), 1, 16385)
-                FROM logs INDEXED BY idx_logs_thread_id_ts
-                WHERE thread_id=? AND ts >= ? AND (ts, ts_nanos) <= (?, ?)
-                    AND ((level='DEBUG' AND target='codex_http_client::client'
-                          AND module_path=target AND file='http-client/src/client.rs')
-                      OR (level='INFO' AND target='codex_core::session::turn'
-                          AND module_path=target AND file='core/src/session/turn.rs'))
-                ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 257
-                """, (sid, int(at) - 120, end_sec, end_ns))
-            floor = 0.0
-            terminal = False
-            seen_http = False
-            truncated = False
-            for n, (sec, nanos, target_name, body) in enumerate(rows):
-                if time.monotonic() >= stop:
-                    return unavailable('scan_budget')
-                if n == 256:
-                    truncated = True
-                    break
-                if (type(sec) != int or type(nanos) != int or not 0 <= nanos < 10**9
-                        or not isinstance(body, bytes) or len(body) > 16384):
-                    continue
-                received = sec + nanos / 10**9
-                if at - 120 <= received <= at + .001:
-                    try:
-                        text = body.decode('utf-8')
-                    except UnicodeDecodeError:
-                        continue
-                    if target_name == 'codex_core::session::turn':
-                        terminal |= (text.startswith('session_loop{thread_id=' + sid + '}:')
-                            and text.endswith(':run_turn{conversation.id=' + sid + ' turn.id=' + tid
-                                              + '}: Turn error: ' + str(error.get('message', ''))))
-                        continue
-                    deadline = _response_floor(text, sid, tid, received)
-                    if deadline is not None:
-                        seen_http = True
-                        if native_429:
-                            detail['writer_known'] = True
-                        floor = max(floor, deadline)
-            wait = False
-            reason = 'deadline_found' if floor else ('no_header' if seen_http else 'no_matching_http')
-            if native_429 and not (terminal and not truncated):
-                # Some older clients never emit HTTP DEBUG events. A genuine
-                # HTTP source elsewhere in this same home establishes logging
-                # capability only; it cannot contribute another turn's floor.
-                recent_http = known or seen_http or con.execute("""
-                    SELECT 1 FROM (SELECT level,target,module_path,file FROM logs
-                        ORDER BY id DESC LIMIT 2048)
-                    WHERE level='DEBUG' AND target='codex_http_client::client'
-                      AND module_path=target AND file='http-client/src/client.rs' LIMIT 1
-                    """).fetchone()
-                # Allow an empty/new native log time for its first batch.
-                # Only clients with no evidence of HTTP logging use the
-                # bounded legacy fallback. Never expire a proven capability.
-                detail['writer_known'] = bool(recent_http)
-                if recent_http:
-                    reason = 'scan_truncated' if truncated else 'turn_terminal_pending'
-                    wait = floor <= time.time()
-                elif time.time() < at + 30:
-                    reason = 'logging_probe_pending'
-                    wait = True
-                else:
-                    reason = 'no_http_logging_observed'
-        if closed_pin is not None and (_stat_pin(db) != closed_pin or wal.exists() or shm.exists()):
-            return unavailable('log_changed')
-        if file_id(db) != identity:
-            return unavailable('log_changed')
-        detail.update(reason=reason, complete=terminal and not truncated,
-                      attention_required=bool(wait and detail['writer_known'] and age >= 120))
-        return None if wait else floor
-    except sqlite3.Error as exc:
-        return unavailable('scan_budget' if getattr(exc, 'sqlite_errorcode', None) == 9 else 'sqlite_unavailable')
-    except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError, RuntimeError):
-        return unavailable('log_unavailable')
+    from ccc_provider_retry import _native_429_floor as floor
+    return floor(process, turn, detail=detail, known=known)
 
 
 def provider_evidence(guard, endpoint, turn, error_type, *, process=None, row=None):
@@ -2208,10 +1991,10 @@ def provider_evidence(guard, endpoint, turn, error_type, *, process=None, row=No
     return evidence
 
 
-def _rate_limit_ready(guard, endpoint, turn, process, row, old):
+def _rate_limit_ready(guard, endpoint, turn, process, row, old, *, error_type='rate_limit'):
     """Preview without creating input intents. before_write must still reserve."""
     try:
-        evidence = provider_evidence(guard, endpoint, turn, 'rate_limit', process=process, row=row)
+        evidence = provider_evidence(guard, endpoint, turn, error_type, process=process, row=row)
         decision = guard.codex_provider_retry.evaluate(evidence, (old or {}).get('intent_id'))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
         reason = str(exc) if str(exc) in {'provider_retry_http_receipt_pending',
@@ -2464,8 +2247,10 @@ def step(guard, snapshot, state):
                 raise ValueError('Original inner foreground generation changed')
             config = verify_original(guard, endpoint, pane, native, row['server'], proof, state,
                                      compact_continue=compact_continue, completed_repair=repair if compact_continue else None)
-            if (not compact_continue and row.get('native_error_type') == 'rate_limit'
-                    and not _rate_limit_ready(guard, endpoint, turn, native, row, old)):
+            from ccc_provider_retry import LOCAL_UPSTREAM_409
+            error_type = row.get('native_error_type')
+            if (not compact_continue and error_type in {'rate_limit', LOCAL_UPSTREAM_409}
+                    and not _rate_limit_ready(guard, endpoint, turn, native, row, old, error_type=error_type)):
                 continue
             interval = max(1.0, float(config.get('send_interval_sec', 1)))
             now_ts = time.time()
