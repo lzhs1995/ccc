@@ -24,7 +24,17 @@ Separately installed programs (no code included)
 Herdr (https://github.com/herdrdev/herdr), Apache-2.0.
 cmux (https://github.com/manaflow-ai/cmux), app and CLI GPL-3.0-or-later;
   some server directories BUSL-1.1.
-Mihomo (https://github.com/MetaCubeX/mihomo), MIT.
+Mihomo (https://github.com/MetaCubeX/mihomo), optional Go proxy core.
+  CCC calls the controller API reviewed on 2026-12-09 at Alpha 8800161.
+  https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/hub/route/proxies.go
+  The LICENSE files in this snapshot and release v1.19.34 contain the
+  GNU General Public License, version 3.
+  https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/LICENSE
+  https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE
+  GitHub's MIT label refers to the default branch, main at 008b91b.
+  That snapshot describes a Python data model.
+  https://github.com/MetaCubeX/mihomo/blob/008b91bfe8c0e2daca0ab69061efd9ea1ad71bd2/README.md
+  https://github.com/MetaCubeX/mihomo/blob/008b91bfe8c0e2daca0ab69061efd9ea1ad71bd2/LICENSE
 CCC calls their command-line or socket interfaces only. Codex and Claude Code
 are separate products and are not included.
 

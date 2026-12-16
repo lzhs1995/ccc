@@ -7,7 +7,7 @@
 **Codex 或 Claude Code 中斷時，CCC 可以在原終端工作階段接著做，也保住隔壁窗格裡打到一半的草稿。**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![release v0.3.6](https://img.shields.io/badge/release-v0.3.6-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6)
+[![release v0.3.13](https://img.shields.io/badge/release-v0.3.13-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -232,7 +232,9 @@ python3 -B bin/cmux-stack status --json
 
 ![相關專案：同作者被打包進來的程式碼，以及另行安裝的相依專案 Herdr、cmux 和 Mihomo](assets/related-projects.png)
 
-<sub>2026-12-09 對照各專案的 GitHub 儲存庫與原始碼核對。</sub>
+圖 3 記錄 [CCC 0.3.5](https://github.com/lzhs1995/ccc/commit/979ad79585216a8cbcb9a1f24cf44034fb27da79) 在 2026-12-09 的專案關係。內附腳本源自 [multi-agent-collaboration 0.4.58](https://github.com/lzhs1995/multi-agent-collaboration/commit/366ac76b6f23b16d3e00900db2c2ea33c1752cf4)。
+
+**圖 3 的 Mihomo。** CCC 呼叫 Go 代理核心的[控制器介面（Alpha 版本 8800161）](https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/hub/route/proxies.go)。該版本與 [v1.19.34 發布版](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34) 的 LICENSE 檔案均收錄 GNU GPL v3 條文。GitHub 的 MIT 標籤對應預設分支 [main 版本 008b91b](https://github.com/MetaCubeX/mihomo/blob/008b91bfe8c0e2daca0ab69061efd9ea1ad71bd2/README.md)，該版本介紹的是 Python 資料模型。
 
 CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的程式碼。CCC 呼叫它們的命令列或 socket 介面，三者都需另行安裝。Codex 與 Claude Code 是獨立產品。
 
@@ -240,7 +242,7 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的程式碼。CCC 呼�
 | --- | --- | --- | --- | --- | --- |
 | [herdrdev/herdr](https://github.com/herdrdev/herdr) | Herdr 守衛的執行相依；未複製程式碼 | socket 方法 `session.snapshot`、`pane.read`、`pane.process_info`、`pane.send_input` 和 `agent.prompt` | Herdr 是終端多工器；CCC 判斷能否向某個面板安全提交一次續跑。 | Apache-2.0 | 2026-12-09 |
 | [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | 執行相依；未複製程式碼 | CLI 命令 `read-screen`、`send` 和 `send-key` | cmux 是終端應用程式；CCC 觀察它的終端，最多送出一次有界輸入。 | 應用程式與 CLI 為 GPL-3.0-or-later；部分 server 目錄為 BUSL-1.1 | 2026-12-09 |
-| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | 網路守衛的選用相依；未複製程式碼 | 對一個已設定選擇器呼叫控制器的 `PUT /proxies/<group>` | Mihomo 是代理核心；CCC 只探測並切換你指定的選擇器。 | MIT | 2026-12-09 |
+| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | 網路守衛的選用相依；未複製程式碼 | 對一個已設定選擇器呼叫控制器的 `PUT /proxies/<group>` | Mihomo 是代理核心；CCC 只探測並切換你指定的選擇器。 | GNU GPL v3 ([Alpha](https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/LICENSE) · [v1.19.34](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE)) | 2026-12-09 |
 
 同作者的程式碼在兩處被打包進來，詳見 [NOTICE](NOTICE)：
 
@@ -251,8 +253,11 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的程式碼。CCC 呼�
 
 ## 更新紀錄
 
+以下摘錄部分更新。v0.3.13 的發布日期採臺北時間（UTC+8）。
+
 | 版本 | 改動 | 發布日期 |
 | --- | --- | --- |
+| [0.3.13](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13) | Antigravity CLI 原地更新後，CCC 仍可辨識既有工作階段，並在 Herdr 或 cmux 中繼續執行任務。 | 2026-12-16 |
 | [0.3.6](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6) | Codex 原生 `429 Retry-After` SQLite 期限讀取、跨分頁單 Codex 前景核驗、巡檢分階段計時、池化 Claude 401/403 進展重置退避、`goal_status`/`continued-in` 完工識別與 HFS+ B50 快取加固。 | 2026-12-13 |
 | 0.3.5（已併入） | 支援無錯停滯的 Codex 0.164+ Goal 有界退避續跑；Anthropic Safeguards 與停用 key 不可重試熔斷；Claude 2.1.303 壓縮後與系統排隊回合識別（隨 `v0.3.6` 統一發版）。 | 2026-12-09 |
 | [0.3.4](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4) | Codex 多主 CLI 鎖分類、壓縮追趕上限與 Claude Safeguards 熔斷器。 | 2026-12-01 |
@@ -271,7 +276,7 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的程式碼。CCC 呼�
 如果 CCC 對已發表的研究有幫助，請引用：
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.6) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.13) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -281,7 +286,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.6},
+version = {0.3.13},
 year = {2026}
 }
 ```

@@ -41,7 +41,7 @@
 <text x="506" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">and send-key</text>
 <rect x="930" y="400" width="420" height="170" rx="10" fill="#ffffff" stroke="#475569" stroke-width="1.6"/>
 <text x="946" y="428" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="bold" fill="#111827" text-anchor="start">MetaCubeX/mihomo</text>
-<text x="946" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">MIT · ★ 36,465 · optional</text>
+<text x="946" y="450" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13" font-weight="normal" fill="#475569" text-anchor="start">Alpha 8800161 · GNU GPL v3 · ★ 36,465 · optional</text>
 <text x="946" y="474" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">proxy core with an HTTP controller;</text>
 <text x="946" y="493" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">the network guard switches one</text>
 <text x="946" y="512" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#1f2937" text-anchor="start">configured selector with PUT /proxies</text>

@@ -7,7 +7,7 @@
 **When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![release v0.3.6](https://img.shields.io/badge/release-v0.3.6-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6)
+[![release v0.3.13](https://img.shields.io/badge/release-v0.3.13-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -234,7 +234,9 @@ python3 -B bin/cmux-stack status --json
 
 ![Related projects: the same author's bundled code, and Herdr, cmux and Mihomo as separately installed dependencies](assets/related-projects.png)
 
-<sub>Checked 2026-12-09 against each project's GitHub repository and source.</sub>
+Figure 3 shows [CCC 0.3.5](https://github.com/lzhs1995/ccc/commit/979ad79585216a8cbcb9a1f24cf44034fb27da79) on 2026-12-09. The bundled scripts are based on [multi-agent-collaboration 0.4.58](https://github.com/lzhs1995/multi-agent-collaboration/commit/366ac76b6f23b16d3e00900db2c2ea33c1752cf4).
+
+**Mihomo in Figure 3.** CCC calls the Go proxy core’s [controller API on Alpha at 8800161](https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/hub/route/proxies.go). The LICENSE files in that snapshot and [release v1.19.34](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34) both contain the GNU GPL v3 text. GitHub’s MIT label refers to the default branch [main at 008b91b](https://github.com/MetaCubeX/mihomo/blob/008b91bfe8c0e2daca0ab69061efd9ea1ad71bd2/README.md), which describes a Python data model.
 
 CCC is not a GitHub fork and contains no Herdr, cmux or Mihomo code. It calls their command-line or socket interfaces, and you install them separately. Codex and Claude Code are separate products.
 
@@ -242,7 +244,7 @@ CCC is not a GitHub fork and contains no Herdr, cmux or Mihomo code. It calls th
 | --- | --- | --- | --- | --- | --- |
 | [herdrdev/herdr](https://github.com/herdrdev/herdr) | Runtime dependency of the Herdr guard; no code copied | Socket methods `session.snapshot`, `pane.read`, `pane.process_info`, `pane.send_input` and `agent.prompt` | Herdr is the terminal multiplexer. CCC decides whether one continuation is safe to submit to a pane. | Apache-2.0 | 2026-12-09 |
 | [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | Runtime dependency; no code copied | CLI commands `read-screen`, `send` and `send-key` | cmux is the terminal app. CCC watches its surfaces and sends at most one bounded input. | App and CLI GPL-3.0-or-later; some server directories BUSL-1.1 | 2026-12-09 |
-| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | Optional dependency of the network guard; no code copied | Controller call `PUT /proxies/<group>` on one configured selector | Mihomo is the proxy core. CCC only probes and switches the selector you name. | MIT | 2026-12-09 |
+| [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo) | Optional dependency of the network guard; no code copied | Controller call `PUT /proxies/<group>` on one configured selector | Mihomo is the proxy core. CCC only probes and switches the selector you name. | GNU GPL v3 ([Alpha](https://github.com/MetaCubeX/mihomo/blob/8800161758a6203680a83c4ed96c96b17e48576a/LICENSE) · [v1.19.34](https://github.com/MetaCubeX/mihomo/blob/0455d0d28c4526937380505153e65a843d8612e8/LICENSE)) | 2026-12-09 |
 
 Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
 
@@ -253,8 +255,11 @@ Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
 
 ## Changelog
 
+Selected changes. The v0.3.13 release date uses Taipei time (UTC+8).
+
 | Version | Changes | Release Date |
 | --- | --- | --- |
+| [0.3.13](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13) | After an in-place Antigravity CLI update, CCC can recognize an existing session and continue its work in Herdr or cmux. | 2026-12-16 |
 | [0.3.6](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6) | Native Codex `429 Retry-After` SQLite floor, cross-tab Codex validation, cycle stage timings, pooled Claude 401/403 friction reset, `goal_status`/`continued-in` Stop completion guards and HFS+ B50 cache fix. | 2026-12-13 |
 | 0.3.5 (merged) | Resume error-free stalled Codex 0.164+ Goals with bounded backoff; non-retryable Anthropic Safeguards / disabled-key guards; Claude 2.1.303 post-compact & system-queued turn handling (shipped in `v0.3.6`). | 2026-12-09 |
 | [0.3.4](https://github.com/lzhs1995/ccc/releases/tag/v0.3.4) | Multi-primary Codex CLI hold classification, compaction catch-up capping and Claude Safeguards circuit breaker. | 2026-12-01 |
@@ -273,7 +278,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzh
 If CCC contributes to published work, please cite it:
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.6) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.13) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -283,7 +288,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.6},
+version = {0.3.13},
 year = {2026}
 }
 ```
