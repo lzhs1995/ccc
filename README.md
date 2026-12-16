@@ -7,7 +7,7 @@
 **When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![release v0.3.13](https://img.shields.io/badge/release-v0.3.13-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13)
+[![release v0.3.14](https://img.shields.io/badge/release-v0.3.14-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.14)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -255,10 +255,11 @@ Code by the same author is bundled in two places, listed in [NOTICE](NOTICE):
 
 ## Changelog
 
-Selected changes. The v0.3.13 release date uses Taipei time (UTC+8).
+Selected changes. Release dates for v0.3.13 and v0.3.14 use Taipei time (UTC+8).
 
 | Version | Changes | Release Date |
 | --- | --- | --- |
+| [0.3.14](https://github.com/lzhs1995/ccc/releases/tag/v0.3.14) | In Herdr and cmux, CCC can resume a Codex turn when the local gateway reports an upstream request failure with HTTP `409`. It also honors `Retry-After` on `429` responses. | 2026-12-17 |
 | [0.3.13](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13) | After an in-place Antigravity CLI update, CCC can recognize an existing session and continue its work in Herdr or cmux. | 2026-12-16 |
 | [0.3.6](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6) | Native Codex `429 Retry-After` SQLite floor, cross-tab Codex validation, cycle stage timings, pooled Claude 401/403 friction reset, `goal_status`/`continued-in` Stop completion guards and HFS+ B50 cache fix. | 2026-12-13 |
 | 0.3.5 (merged) | Resume error-free stalled Codex 0.164+ Goals with bounded backoff; non-retryable Anthropic Safeguards / disabled-key guards; Claude 2.1.303 post-compact & system-queued turn handling (shipped in `v0.3.6`). | 2026-12-09 |
@@ -278,7 +279,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzh
 If CCC contributes to published work, please cite it:
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.13) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.14) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -288,7 +289,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.13},
+version = {0.3.14},
 year = {2026}
 }
 ```

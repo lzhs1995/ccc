@@ -7,7 +7,7 @@
 **Codex 或 Claude Code 中断时，CCC 可以在原终端会话接着做，也保住隔壁面板里打到一半的草稿。**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![release v0.3.13](https://img.shields.io/badge/release-v0.3.13-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13)
+[![release v0.3.14](https://img.shields.io/badge/release-v0.3.14-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.14)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -249,10 +249,11 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的代码。CCC 调用�
 
 ## 更新日志
 
-以下摘录部分更新。v0.3.13 的发布日期采用台北时间（UTC+8）。
+以下摘录部分更新。v0.3.13 和 v0.3.14 的发布日期采用台北时间（UTC+8）。
 
 | 版本 | 改动 | 发布日期 |
 | --- | --- | --- |
+| [0.3.14](https://github.com/lzhs1995/ccc/releases/tag/v0.3.14) | 在 Herdr 和 cmux 中，本地网关报告上游请求失败并返回 `409` 时，CCC 可继续原来的 Codex 任务。收到 `429` 时，CCC 会按 `Retry-After` 指定的最短时间等待后再试。 | 2026-12-17 |
 | [0.3.13](https://github.com/lzhs1995/ccc/releases/tag/v0.3.13) | Antigravity CLI 原地更新后，CCC 仍可识别已有会话，并在 Herdr 或 cmux 中继续执行任务。 | 2026-12-16 |
 | [0.3.6](https://github.com/lzhs1995/ccc/releases/tag/v0.3.6) | Codex 原生 `429 Retry-After` SQLite 期限读取、跨标签页单 Codex 前台核验、巡检分阶段计时、池化 Claude 401/403 进展重置退避、`goal_status`/`continued-in` 完工识别与 HFS+ B50 缓存加固。 | 2026-12-13 |
 | 0.3.5（已合入） | 支持无错停滞的 Codex 0.164+ Goal 有界退避续跑；Anthropic Safeguards 与停用 key 不可重试熔断；Claude 2.1.303 压缩后与系统排队回合识别（随 `v0.3.6` 统一发版）。 | 2026-12-09 |
@@ -272,7 +273,7 @@ CCC 不是 GitHub fork，不含 Herdr、cmux 或 Mihomo 的代码。CCC 调用�
 如果 CCC 对已发表的研究有帮助，请引用：
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.13) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.14) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -282,7 +283,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.13},
+version = {0.3.14},
 year = {2026}
 }
 ```

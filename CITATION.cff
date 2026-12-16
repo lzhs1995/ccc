@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/lzhs1995/ccc"
 url: "https://github.com/lzhs1995/ccc"
 license: MIT
-version: 0.3.13
-date-released: 2026-12-16
+version: 0.3.14
+date-released: 2026-12-17
 keywords:
   - coding agents
   - session recovery
