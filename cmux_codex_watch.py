@@ -26,6 +26,7 @@ import shutil
 import shlex
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -41,7 +42,12 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from claude_ccc_protocol import EVENT_JOURNAL_PATH, EVENT_SOCKET_PATH
 import ccc_observation as observation_health
 import ccc_network_client as network_health
-from ccc_codex_queue import CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery
+from ccc_codex_queue import codex_footer_after_prompt
+from ccc_codex_queue import (CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery,
+                             _retryable_completed_error)
+from ccc_provider_retry import bind_local_409, local_409_card
+from ccc_provider_retry import (LOCAL_UPSTREAM_409, conflict_kind, native_conflict_kind, native_failure_veto, native_rate_limit_kind,
+                                retry_after)
 from ccc_native_processes import NativeProcessIndex
 from ccc_scheduling import CoalescingWriter, SnapshotCache, SnapshotClient, SurfaceScheduler
 
@@ -171,7 +177,7 @@ PROVIDER_REPEAT_ERROR_TYPES = frozenset({
     "high_demand",
     "rate_limit",
     "stream",
-    "http_503",
+    "http_503", LOCAL_UPSTREAM_409,
     "http_408", "http_500", "http_502", "http_504",
     "http_405",
     "prompt_cache",
@@ -513,6 +519,7 @@ class ScreenState:
     native_goal_stalled: bool = False
     network_wait_card: bool = False
     encrypted_request_id: str = ""
+    local_409_card: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -562,6 +569,7 @@ class TargetRuntime:
     codex_observed_turn_key: str = ""
     codex_sent_turn_key: str = ""
     codex_goal_resume: bool = False
+    provider_retry_status: dict[str, Any] = dataclasses.field(default_factory=dict)
     codex_absent_probe: str = ""
     codex_absent_since: float = 0.0
     last_send_error: str = ""
@@ -984,17 +992,29 @@ def _provider_rate_limit_banner(compact: str) -> bool:
     return bool(PROVIDER_RATE_LIMIT_COMPACT_RE.match(stripped))
 
 
+def _current_error_kind(error):
+    if blocker := native_failure_veto(error):
+        return blocker
+    conflict = native_conflict_kind(error)
+    if conflict is not None and conflict != 'session_binding_invalid':
+        return conflict
+    return native_rate_limit_kind(error) or _match_error_block("■ " + str(error.get("message") or ""))
+
+
 def _match_error_block(block_text: str) -> str | None:
     if NETWORK_WAIT_CARD_RE.fullmatch(block_text):
         return "stream"
     lower = re.sub(r"\s+", " ", block_text).strip().lower()
+    compact = re.sub(r"\s+", "", lower)
+    conflict = conflict_kind(compact, message=block_text)
+    if conflict is not None and conflict != 'session_binding_invalid':
+        return conflict if conflict == LOCAL_UPSTREAM_409 else None
     if "exceeded retry limit" in lower and ("429" in lower or "too many requests" in lower):
         return "rate_limit"
     # Codex can surface the provider's terminal rate-limit error without an
     # HTTP status or a retry-exhausted prefix. Match the complete banner, not
     # prose mentioning rate limits. Geometry/adjacency is checked by the caller;
     # removing whitespace here also handles hard wraps inside words or models.
-    compact = re.sub(r"\s+", "", lower)
     # The native failure card can omit its stream-disconnected prefix. Keep
     # these complete causes on the existing stream path (not encrypted-input
     # repair); the caller still checks marker, adjacency and composer state.
@@ -1217,13 +1237,21 @@ def _codex_status_chrome_rows(grid: Grid, composer_row: int) -> frozenset[int]:
     to four wrapped rows, but require complete grammar, dim spans, indentation
     and wrap geometry.  Unknown or transcript-like rows are never exempted.
     """
-    overlay_rows = _spinner_chrome_rows(grid, composer_row)
+    # Codex 0.177.3 draws two edge-to-edge rules around the live prompt.
+    # An isolated rule, a label or any text above it remains transcript.
+    paired_rules = frozenset()
+    if (0 < composer_row < grid.rows - 1 and grid.columns >= 8
+            and grid.cursor.visible and grid.cursor.row == composer_row
+            and grid.raw.get('full') is True and grid.lines[composer_row].startswith('› ')
+            and grid.lines[composer_row - 1] == grid.lines[composer_row + 1] == '─' * grid.columns):
+        paired_rules = frozenset({composer_row - 1})
+    overlay_rows = _spinner_chrome_rows(grid, composer_row) | paired_rules
     end = composer_row - 1
     while end >= max(0, composer_row - 3) and (
             not grid.lines[end].strip() or end in overlay_rows):
         end -= 1
     if end < max(0, composer_row - 3):
-        return frozenset()
+        return paired_rules
     for start in range(end, max(-1, end - 4), -1):
         line = grid.lines[start]
         if not re.match(r"^  [1-9]\d{0,5} background terminals? running\b", line):
@@ -1243,8 +1271,8 @@ def _codex_status_chrome_rows(grid: Grid, composer_row: int) -> frozenset[int]:
             compact,
         )
         if match and (match[2] == "terminal") == (int(match[1]) == 1):
-            return frozenset(rows)
-    return frozenset()
+            return frozenset(rows) | paired_rules
+    return paired_rules
 
 
 def _codex_hook_failure_rows(grid: Grid, composer_row: int) -> frozenset[int]:
@@ -1388,6 +1416,12 @@ def _composer_status(grid: Grid) -> tuple[str, int] | tuple[str, None]:
         if has_placeholder and _is_spinner_overlay_span(grid, span):
             continue
         if not grid.style(span.style_id).get("faint", False):
+            return "composer_busy", cursor.row
+    # Codex can render a draft on rows below the prompt while the cursor stays
+    # at column two on the prompt row. Only a recognized native statusline may
+    # occupy the first visible row below the composer. Preserve other text.
+    if not has_placeholder and prompt is not None and prompt.text.strip() in {"›", "»"}:
+        if not codex_footer_after_prompt(grid.lines[cursor.row + 1:]):
             return "composer_busy", cursor.row
     return "empty", cursor.row
 
@@ -2304,6 +2338,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         message_kind="codex",
         content_fingerprint=_short_hash(evidence_prefix + "\0" + evidence_error),
         network_wait_card=network_wait_card,
+        local_409_card=local_409_card(error.block) if error.error_type == LOCAL_UPSTREAM_409 else "",
         encrypted_request_id=encrypted_request.group(1) if encrypted_request else "",
         ignored_chrome_rows=tuple(sorted(chrome_rows)),
         allow_repeat=(
@@ -4977,6 +5012,8 @@ class WatchDaemon:
             native_home / ".codex/sessions", MESSAGE,
         )
         self.codex_queue_recovery.guard_config_path = config_path
+        from ccc_provider_retry import ProviderRetryStore
+        self._provider_retry = ProviderRetryStore(config_path.parent / "codex-provider-retry.sqlite3")
         self.network = network_health.NetworkClient()
         if hook_settings_manager is not None:
             self.claude_hook_settings = hook_settings_manager
@@ -6900,23 +6937,51 @@ class WatchDaemon:
                             or any(re.search(r"^[•●]?\s*Reconnecting\.{3}", x.strip()) for x in grid.lines)}
 
         def authorized():
-            return (self.config.get("mode") == "armed" and not self.config.get("global_paused")
+            # process_once has no scheduler callback. Reload target and global
+            # pauses after disk I/O, including the last provider observation.
+            return (runtime.delivery_status not in {"unknown", "sending"}
+                    and self._active_send_target(target) is not None
+                    and self.config.get("mode") == "armed" and not self.config.get("global_paused")
                     and str(target["surface_id"]) != str(self.config.get("manager_surface_id") or "")
                     and current(fresh=True)
                     and (not self.config.get("network_guard", {}).get("enabled")
                          or self._network_turn_ready(target, runtime, self.codex_queue_recovery.current_turn(target))))
 
-        def guarded_key(send):
+        queued_turn = queue_attempt = None
+
+        def check_turn(evidence):
+            nonlocal queued_turn, queue_attempt
+            turn = self.codex_queue_recovery.current_turn(target)
+            if (not turn or turn.get("kind") != "task_complete" or turn.get("at") != evidence["completed_at"]
+                    or any(turn.get(k) != evidence.get(k) for k in
+                           ("pid", "process_start", "session_id", "turn_id", "signature"))):
+                return False
+            queued_turn = turn
+            # Match QueueRecovery's durable key. If a pause arrived after
+            # reservation but before Enter, the same unsubmitted draft may
+            # finish once. An uncertain Enter stays locked by QueueRecovery.
+            identity = {k: evidence.get(k) for k in
+                        ("session_id", "pid", "process_start", "completed_at", "turn_id")}
+            queue_attempt = "queue:" + hashlib.sha256(json.dumps(
+                [target["surface_id"], identity], sort_keys=True).encode()).hexdigest()
+            return self._native_rate_limit_ready(target, runtime, turn, attempt=queue_attempt, preview=True)
+
+        def guarded_key(send, *, submit=False):
             with workspace_input_lock(self.config_path, target["workspace_id"], shared=True):
-                if not authorized():
-                    raise CmuxError("workspace input no longer authorized")
+                if (not authorized() or queued_turn is None
+                        or self.codex_queue_recovery.current_turn(target) != queued_turn
+                        or not self._native_rate_limit_ready(target, runtime, queued_turn,
+                                                             attempt=queue_attempt, preview=not submit)
+                        or not authorized()):
+                    return False  # No key was sent. An exception from send remains uncertain.
                 send()
+                return True
 
         outcome = self.codex_queue_recovery.recover(
             target, runtime, read_view=view,
             edit_queued=lambda: guarded_key(lambda: client.edit_codex_queued_prompt(target["workspace_id"], target["surface_id"])),
-            enter=lambda: guarded_key(lambda: client.send_key(target["workspace_id"], target["surface_id"], "enter")),
-            authorized=authorized,
+            enter=lambda: guarded_key(lambda: client.send_key(target["workspace_id"], target["surface_id"], "enter"), submit=True),
+            authorized=authorized, check_turn=check_turn,
         )
         if outcome:
             self.logger.warning("surface=%s %s original_queued_prompt=true", target["surface_id"], outcome)
@@ -9249,6 +9314,11 @@ class WatchDaemon:
             return False
         if self._runtime_is_claude(runtime, state):
             return False
+        if state.kind == "queued_followup" and runtime.delivery_status in {"sending", "unknown"}:
+            # A queued entry cannot identify which in-flight input was accepted.
+            self._record_observation(surface_id, runtime, state)
+            runtime.state = "delivery_unknown"
+            return True
         if state.kind in {"working", "queued_followup"}:
             runtime.delivery_status = "confirmed"
             runtime.delivery_confirmed_at = time.time()
@@ -9272,7 +9342,7 @@ class WatchDaemon:
                    if turn else "")
             if (turn and turn.get("kind") == "task_complete" and turn.get("signature")
                     and isinstance(turn.get("error"), Mapping)
-                    and _match_error_block("■ " + str(turn["error"].get("message") or "")) == state.error_type
+                    and _current_error_kind(turn["error"]) == state.error_type
                     and 0 < float(turn.get("at") or 0) < runtime.send_started_at
                     and runtime.send_completed_at > 0
                     and time.time() - runtime.send_completed_at >= 2
@@ -9498,7 +9568,7 @@ class WatchDaemon:
                     runtime.delivery_status = "cancelled"
                     self.save(wait=False)
                     return
-                if not self._codex_turn_ready(target, runtime, state, reserved=True):
+                if not self._codex_turn_ready(target, runtime, state, reserved=True, reserve_retry=True):
                     runtime.delivery_status = "cancelled"
                     self.save(wait=False)
                     return
@@ -9579,13 +9649,115 @@ class WatchDaemon:
             error_type="stream", reason="network reconnect awaits a matching native connection failure"))
         return False
 
-    def _codex_turn_ready(self, target, runtime, state, *, reserved=False):
+    def _http_turn_pin(self, target, turn, *, remember=None):
+        """Keep only a denial marker for a native 429. It grants no input."""
+        if remember is None and not self._provider_retry.path.exists():
+            return None
+        sid, tid = turn.get("session_id"), turn.get("turn_id")
+        key = hashlib.sha256(json.dumps([sid, tid]).encode()).hexdigest()
+        surface = hashlib.sha256(json.dumps([target["workspace_id"], target["surface_id"]]).encode()).hexdigest()
+        with self._provider_retry.transaction() as db:
+            db.execute("CREATE TABLE IF NOT EXISTS cmux_http_turns "
+                       "(surface TEXT PRIMARY KEY, turn TEXT NOT NULL, provider TEXT NOT NULL)")
+            if remember is not None:
+                db.execute("INSERT OR REPLACE INTO cmux_http_turns VALUES (?, ?, ?)", (surface, key, remember))
+                return None
+            row = db.execute("SELECT t.turn, t.provider, f.until FROM cmux_http_turns t LEFT JOIN server_floors f "
+                             "ON t.provider=f.provider WHERE t.surface=?", (surface,)).fetchone()
+            if row and (not sid or row[0] == key):
+                return row[1], row[2] or 0.0
+            # A new turn cannot outrun this provider's existing Retry-After,
+            # but an unrelated session must not inherit a stale identity hold.
+            provider = turn.get("model_provider")
+            if provider:
+                floor = db.execute("SELECT until FROM server_floors WHERE provider=?", (provider,)).fetchone()
+                if floor and floor[0] > self._provider_retry.clock():
+                    return None, floor[0]
+        return None
+
+    def _native_rate_limit_ready(self, target, runtime, turn, *, attempt=None, preview=False):
+        """Observe on every check. Reserve once at the last pre-input boundary."""
+        from ccc_provider_retry import cmux_http_observed, cmux_http_retry, ProviderRetryDecision
+        error = turn.get("error") or {}
+        runtime.provider_retry_status = {}
+        if not isinstance(error, dict):
+            return True
+        message = str(error.get("message") or "")
+        native = native_rate_limit_kind(error)
+        if native is not None and native != "rate_limit":
+            return False
+        if not native and _match_error_block("■ " + message) != "rate_limit":
+            return True
+        try:
+            floor, structured, detail = cmux_http_retry(self, target, turn)
+            if floor is None:
+                decision = ProviderRetryDecision(False, "provider_retry_http_receipt_pending")
+            else:
+                sid = turn["session_id"]
+                provider = detail.get("model_provider") or turn.get("model_provider")
+                # A turn may carry Retry-After in the error even without a log locator.
+                if not floor and not structured and not retry_after(message, turn["at"]):
+                    pin = self._http_turn_pin(target, turn)
+                    if pin is None:
+                        return True  # No prior verified HTTP failure for this legacy turn.
+                    original, until = pin
+                    waiting = until > self._provider_retry.clock()
+                    # Once the same native failure is reverified, a rolled-off
+                    # non-structured header can use its original ledger entry.
+                    if (waiting or not original or not detail.get("failure_at")
+                            or (provider and provider != original)):
+                        reason = "provider_retry_server_floor" if waiting else "provider_retry_http_receipt_pending"
+                        runtime.provider_retry_status = dict(reason_code=reason, retry_at=until, checked_at=time.time())
+                        return False
+                    provider = original
+                if not provider:
+                    # Never pool unrelated sessions under a guessed provider.
+                    provider = "session-" + hashlib.sha256(sid.encode()).hexdigest()
+                self._http_turn_pin(target, turn, remember=provider)
+                evidence = self._provider_retry.observe(sid, provider, turn["turn_id"], "rate_limit",
+                    message, detail.get("failure_at", turn["at"]), server_floor=floor, herdr_429=structured)
+                if evidence:
+                    cmux_http_observed(self, detail)
+                decision = self._provider_retry.evaluate(evidence, attempt, reserve=bool(attempt and not preview))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
+            decision = ProviderRetryDecision(False, "provider_retry_ledger_unavailable")
+        if not decision.allowed:
+            runtime.provider_retry_status = dict(reason_code=decision.reason_code, retry_at=decision.retry_at,
+                                                 checked_at=time.time())
+        return decision.allowed
+
+    def _codex_turn_ready(self, target, runtime, state, *, reserved=False, reserve_retry=False):
         if state.message_kind != "codex":
             runtime.codex_goal_resume = False
             return True
-        if state.network_wait_card:
+        if state.error_type != "rate_limit":
+            runtime.provider_retry_status = {}
+        attempt = runtime.send_attempt_id if reserve_retry else None
+        local_conflict = state.error_type == LOCAL_UPSTREAM_409
+        if state.network_wait_card or local_conflict:
             turn = self.codex_queue_recovery.current_turn(target)
-            if not self._network_card_turn_ready(target, runtime, turn):
+        if state.network_wait_card and not self._network_card_turn_ready(target, runtime, turn):
+            return False
+        if local_conflict:
+            # The Goal log lacks the HTTP status. Require the original completed
+            # turn for both routes, including the last check before writing.
+            if not (isinstance(turn, Mapping) and turn.get("kind") == "task_complete"
+                    and turn.get("signature") and turn.get("session_id") and turn.get("turn_id")
+                    and _retryable_completed_error(turn.get("error"))
+                    and _match_error_block(str(turn["error"].get("message") or "")) == LOCAL_UPSTREAM_409
+                    and bind_local_409(runtime, state, turn, reserved=reserved)):
+                return False
+            # A footer change does not create another failed turn. The log and
+            # transcript can have different timestamps for the same failure.
+            sent = (runtime.codex_sent_turn_key or "").split(":")
+            pair = [turn["session_id"], turn["turn_id"]]
+            same_turn = ((len(sent) == 3 and sent[:2] == pair)
+                         or (len(sent) == 5 and sent[0] == "goal" and [sent[1], sent[3]] == pair))
+            if reserved:
+                if (not same_turn or runtime.delivery_status != "sending"
+                        or runtime.codex_sent_turn_key != runtime.codex_observed_turn_key):
+                    return False
+            elif same_turn:
                 return False
         if state.native_goal_stalled:
             from ccc_codex_goal import blocked_goal
@@ -9593,12 +9765,47 @@ class WatchDaemon:
             pids = label.get("agent_pids", [])
             goal = blocked_goal(target, pids[0]) if label.get("agent_kind") == "codex" and len(pids) == 1 else None
             if goal and _match_error_block("■ " + goal["error"]["message"]) == state.error_type:
+                if not local_conflict and state.error_type != "rate_limit":
+                    current = self.codex_queue_recovery.current_turn(target)
+                    # A stale Goal must not borrow a different completed failure.
+                    # A legacy client can still have only a validated Goal log.
+                    if _current_error_kind(goal["error"]) != state.error_type:
+                        return False
+                    if current is not None and current != {"kind": "unknown"}:
+                        if (not isinstance(current, Mapping) or current.get("kind") != "task_complete"
+                                or current.get("pid", pids[0]) != pids[0]
+                                or any(current.get(k) != goal.get(k) for k in ("session_id", "turn_id"))
+                                or not isinstance(current.get("error"), dict)
+                                or _current_error_kind(current["error"]) != state.error_type):
+                            return False
                 key = f"goal:{goal['session_id']}:{goal['goal_id']}:{goal['turn_id']}:{goal['at']}"
+                if local_conflict and (goal.get("session_id") != turn["session_id"]
+                        or goal.get("turn_id") != turn["turn_id"] or goal.get("pid") != turn.get("pid")
+                        or not _retryable_completed_error(goal["error"])
+                        or local_409_card(goal['error']['message']) != local_409_card(turn['error']['message'])):
+                    return False
                 if ((reserved and runtime.codex_goal_resume and runtime.codex_observed_turn_key == key)
                         or (not reserved and (runtime.codex_sent_turn_key != key
                             or runtime.delivery_status in {"failed", "cancelled", "retryable"}))):
                     if not self._network_turn_ready(target, runtime, {**goal, "pid": pids[0]}):
                         return False
+                    if state.error_type == "rate_limit":
+                        # Legacy blocked_goal has a Goal clock, not the rollout's HTTP clock.
+                        current = self.codex_queue_recovery.current_turn(target)
+                        if not current or current.get("kind") == "unknown":
+                            current = goal
+                        elif (current.get("kind") != "task_complete" or current.get("pid", pids[0]) != pids[0]
+                              or any(current.get(k) != goal[k] for k in ("session_id", "turn_id"))):
+                            return False
+                        else:
+                            # A stale Goal log cannot turn a success or a different
+                            # native failure into a rate-limit retry.
+                            error = current.get("error")
+                            if (not isinstance(error, dict) or (native_rate_limit_kind(error)
+                                    or _match_error_block("■ " + str(error.get("message") or ""))) != "rate_limit"):
+                                return False
+                        if not self._native_rate_limit_ready(target, runtime, current, attempt=attempt):
+                            return False
                     runtime.codex_goal_resume = True
                     runtime.codex_observed_turn_key = key
                     return True
@@ -9613,11 +9820,22 @@ class WatchDaemon:
             # not freeze a still-visible high-demand failure; continue below.
             runtime.codex_goal_resume = False
         runtime.codex_goal_resume = False
-        if not state.network_wait_card:
+        if not state.network_wait_card and not local_conflict:
             turn = self.codex_queue_recovery.current_turn(target)
         if turn is None and state.native_goal_stalled:
             turn = {"kind": "unknown"}
         if turn is None:
+            if state.error_type == "rate_limit":
+                try:
+                    pin = self._http_turn_pin(target, {})
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    return False
+                if pin is not None:
+                    until = pin[1]
+                    waiting = until > self._provider_retry.clock()
+                    reason = "provider_retry_server_floor" if waiting else "provider_retry_http_receipt_pending"
+                    runtime.provider_retry_status = dict(reason_code=reason, retry_at=until, checked_at=time.time())
+                    return False
             if state.error_type == "encrypted_function_output":
                 # Older clients expose no native turn. Only a distinct provider
                 # request ID can distinguish a second such card after delivery.
@@ -9648,7 +9866,7 @@ class WatchDaemon:
         # later turn makes the visible error historical.
         error = turn.get("error")
         if (turn.get("kind") == "task_complete" and isinstance(error, Mapping)
-                and _match_error_block("■ " + str(error.get("message") or "")) == state.error_type):
+                and _current_error_kind(error) == state.error_type):
             key = f"{turn.get('session_id')}:{turn.get('turn_id')}:{turn.get('at')}"
             already_sent = key == runtime.codex_sent_turn_key
             if (state.error_type == "encrypted_function_output" and not reserved
@@ -9662,6 +9880,9 @@ class WatchDaemon:
             retryable = runtime.delivery_status in {"failed", "cancelled", "retryable"}
             if (reserved and key == runtime.codex_observed_turn_key) or (
                     not reserved and (not already_sent or retryable)):
+                if state.error_type == "rate_limit" and not self._native_rate_limit_ready(
+                        target, runtime, turn, attempt=attempt):
+                    return False
                 runtime.codex_observed_turn_key = key
                 return True
         phase = "working" if turn.get("kind") in {"task_started", "user_message"} else "awaiting_transition"

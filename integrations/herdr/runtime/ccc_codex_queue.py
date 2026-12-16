@@ -25,7 +25,37 @@ import time
 import uuid
 import weakref
 
-from ccc_provider_retry import BLOCKED as PROVIDER_BLOCKED, structured_error_type
+from ccc_provider_retry import (BLOCKED as PROVIDER_BLOCKED, LOCAL_UPSTREAM_409,
+                                native_conflict_kind, native_failure_veto, native_rate_limit_kind, structured_error_type)
+
+
+_FOOTER_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4,12}'
+_FOOTER_MODEL = re.compile(
+    rf'^(?:{_FOOTER_ID}\s*·\s*)?(?:gpt-[\w.-]+|o[134](?:-[\w.-]+)?|codex-[\w.-]+)'
+    r'(?:\s+(?:none|minimal|low|medium|high|xhigh|max|ultra|fast|auto)){0,3}'
+    r'(?=$|\s*·|\s+(?:[~/]|\d+%|context\s+\d+%|plan mode\b))', re.I)
+_FOOTER_HINT = re.compile(
+    r'^(?:context\s+(?:\d+%\s+)?(?:left|used)|\d+%\s+(?:context\s+)?(?:left|used)|'
+    r'\d+[km]\s+window|fast(?:\s+(?:mode|on|off))?|plan mode(?:\s+\([^)]*\))?|'
+    r'← for agents|\? for shortcuts|goal (?:stalled|paused|achieved|hit usage limits)|pursuing goal)'
+    r'(?=$|\s*·|\s+⚠|\s{2,}|\s+\(/goal\b)', re.I)
+
+
+def codex_footer_after_prompt(lines):
+    """A bare prompt may hide a multiline draft before the real status line."""
+    rows = [line.strip() for line in lines]
+    while rows and not rows[-1]:
+        rows.pop()
+    start = next((i for i, line in enumerate(rows) if line), len(rows))
+    rows = rows[start:]
+    if not rows:
+        return True
+    if '' in rows or any(_FOOTER_MODEL.match(line) for line in rows[1:]):
+        return False
+    first = rows[0]
+    return bool(_FOOTER_MODEL.match(first) or _FOOTER_HINT.match(first)
+                or re.fullmatch(_FOOTER_ID, first, re.I)
+                or (first.startswith(('~/', '/')) and ' · ' in first))
 
 
 def epoch(value):
@@ -189,29 +219,35 @@ def _completed_text_veto(normalized, compact, structured):
 
 def native_retry_status_kind(error):
     """Use the official exhausted-retry status only on a native completed error."""
-    info = error.get('codex_error_info') if isinstance(error, dict) else None
+    if not isinstance(error, dict):
+        return None
+    info = error.get('codex_error_info')
     failed = info.get('response_too_many_failed_attempts') if isinstance(info, dict) else None
     status = failed.get('http_status_code') if isinstance(failed, dict) else None
+    message = error.get('message')
+    message = message if isinstance(message, str) else ''
+    structured = structured_error_type(message)
+    if blocker := native_failure_veto(error):
+        return blocker
+    conflict = native_conflict_kind(error)
+    if conflict is not None:
+        return conflict
+    rate = native_rate_limit_kind(error)
+    if rate is not None:
+        return rate
     if type(status) is not int:
         return None
     if status in (401, 403, 413):
         return 'http_' + str(status)
-    message = error.get('message')
-    message = message if isinstance(message, str) else ''
-    structured = structured_error_type(message)
     if status == 400 and structured not in _RECOVERABLE_400:
         return 'http_400'
-    if status != 429:
-        return None
-    normalized = ' '.join(message.lower().split())
-    veto = _completed_text_veto(normalized, ''.join(normalized.split()), structured)
-    return veto or (None if structured and structured != 'rate_limit' else 'rate_limit')
+    return None
 
 
 def _retryable_completed_error(error):
     kind = native_retry_status_kind(error)
     if kind is not None:
-        return kind == 'rate_limit'
+        return kind in {'rate_limit', LOCAL_UPSTREAM_409, 'session_binding_invalid'}
     message = error.get('message') if isinstance(error, dict) else None
     return isinstance(message, str) and _retryable_completed_message(message)
 
@@ -240,7 +276,7 @@ def _retryable_completed_message(message):
                           normalized.lstrip('■⚠└ '))
     return (exhausted_429
             or bool(native_5xx)
-            or structured in ('resource_mismatch', 'upstream_invalid', 'budget_pool_exhausted', 'invalid_encrypted_content', 'encrypted_function_output', 'sse_idle_timeout', 'session_binding_invalid', 'rate_limit', 'compaction_cooldown')
+            or structured in (LOCAL_UPSTREAM_409, 'resource_mismatch', 'upstream_invalid', 'budget_pool_exhausted', 'invalid_encrypted_content', 'encrypted_function_output', 'sse_idle_timeout', 'session_binding_invalid', 'rate_limit', 'compaction_cooldown')
             or any(x in normalized for x in ("currently experiencing high demand", "rate limit exceeded",
                                               "temporarily unavailable", "stream disconnected before completion"))
             or normalized == "connection failed: error sending request"
@@ -1094,6 +1130,50 @@ class QueueRecovery:
         return {"session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],
                 "completed_at": turn["at"], "turn_id": turn["turn_id"], "signature": turn["signature"]}
 
+    def _batch_local_409(self, target, guarded):
+        """Pin the guard's own app-server writer and native EOF on both reads."""
+        from ccc_batch_guard import binding
+        refused = {'kind': 'unknown', 'reason': 'batch 409 native completion unverified'}
+        try:
+            pid, born, sid = guarded['pid'], guarded['birth'], guarded['session_id']
+            turn_id, error = guarded['turn_id'], guarded['turn_error']
+            if (not guarded.get('start_id') or not isinstance(sid, str) or not sid.strip()
+                    or not isinstance(turn_id, str) or not turn_id.strip()
+                    or type(guarded.get('at')) not in (int, float)
+                    or guarded.get('kind') != 'task_complete' or guarded.get('in_scope') is not True
+                    or any(guarded.get(k) is not False for k in ('active', 'pending_turn', 'backend_exited'))
+                    or guarded.get('interrupt_requested') or guarded.get('error')
+                    or not isinstance(born, list) or len(born) != 2 or any(type(x) is not int for x in born)
+                    or born[0] != guarded['process_start'] or not 0 <= born[1] < 1000000
+                    or not born[0] + born[1] / 1e6 <= guarded['at'] <= time.time() + 1
+                    or native_retry_status_kind(error) != LOCAL_UPSTREAM_409):
+                return refused
+            path = Path(guarded['transcript'])
+            if (not path.is_absolute() or path.suffix != '.jsonl' or path.is_symlink()
+                    or path.resolve(strict=True) != path or not path.is_relative_to(self.sessions_root.resolve())):
+                return refused
+            before = path.stat()
+            held = {'device': before.st_dev, 'inode': before.st_ino}
+            if (not stat.S_ISREG(before.st_mode)
+                    or process_writable_files(pid, identities=True).get(path) != held):
+                return refused
+            snapshot = task_snapshot(path, sid)
+            native_error = (snapshot or {}).get('error')
+            if (not snapshot or snapshot['kind'] != 'task_complete' or snapshot['turn_id'] != turn_id
+                    or not snapshot.get('terminal_tail')
+                    or native_retry_status_kind(native_error) != LOCAL_UPSTREAM_409
+                    or native_error.get('message') != error.get('message')
+                    or not born[0] + born[1] / 1e6 <= snapshot['at'] <= time.time() + 1
+                    or snapshot['signature'] != [before.st_ino, before.st_size, before.st_mtime_ns]
+                    or process_writable_files(pid, identities=True).get(path) != held
+                    or binding(self.guard_config_path, target) != guarded
+                    or _task_stamp(path.stat()) != _task_stamp(before)):
+                return refused
+            return {**snapshot, 'session_id': sid, 'pid': pid, 'process_start': guarded['process_start'],
+                    'birth': born, 'transcript_path': str(path)}
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, OverflowError):
+            return refused
+
     def current_turn(self, target):
         """Native lifecycle veto for the window between error display and Stop.
 
@@ -1104,6 +1184,10 @@ class QueueRecovery:
         if self.guard_config_path is not None:
             from ccc_batch_guard import binding
             guarded = binding(self.guard_config_path, target)
+            error = guarded.get('turn_error') if guarded else None
+            if (isinstance(error, dict) and guarded.get('kind') == 'task_complete'
+                    and structured_error_type(error.get('message')) == LOCAL_UPSTREAM_409):
+                return self._batch_local_409(target, guarded)
             if guarded and guarded.get("session_id"):
                 return {"session_id": guarded["session_id"], "pid": guarded["pid"],
                         "process_start": guarded["process_start"], "kind": guarded["kind"],

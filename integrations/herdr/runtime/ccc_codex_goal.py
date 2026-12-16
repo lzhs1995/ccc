@@ -346,6 +346,207 @@ def _goal_state_for_turn(target, turn, *, open_turn):
         return {'status': 'unknown', 'reason': stage}
 
 
+def observation_source(proof):
+    """Freeze the original offsets and writer pins without copying message bodies."""
+    if not isinstance(proof, dict) or proof.get('proof_source') != 'native_failed_eof_v1':
+        return None
+    evidence = proof.get('native_evidence')
+    if not isinstance(evidence, dict) or not isinstance(evidence.get('snapshot'), dict):
+        return None
+    snap = evidence['snapshot']
+    if not snap.get('error') or proof.get('error') != snap['error']:
+        return None
+    frozen = {k: proof[k] for k in ('kind', 'session_id', 'turn_id', 'pid', 'process_start', 'birth', 'at',
+              'goal_id', 'model_provider', 'proof_source', 'goal_revision_ms', 'goal_status', 'goal_database',
+              'provider_database', 'writer', 'standalone_primary') if k in proof}
+    frozen['native_evidence'] = dict(path=evidence.get('path'), identity=evidence.get('identity'),
+            snapshot={k: snap[k] for k in ('kind', 'turn_id', 'at', 'signature', 'terminal_tail') if k in snap})
+    return frozen
+
+
+def _completion_chain(path, evidence, turn, lower):
+    """Read only the bounded span after a pinned failure. Keep hashes, never text."""
+    old = evidence['snapshot']['terminal_tail']
+    last = turn['terminal_tail']
+    sid, tid = turn['session_id'], turn['turn_id']
+    stop = last['end']
+    if (not 0 <= old['offset'] < old['end'] < last['offset'] < stop
+            or stop - old['offset'] > 2 * 1024 * 1024):
+        return None
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size != stop or not linked(path, evidence['identity']):
+        return None
+    stamp = native._task_stamp(info)
+    with path.open('rb') as stream:
+        if native._task_stamp(os.fstat(stream.fileno())) != stamp:
+            return None
+        stream.seek(old['offset'])
+        previous = stream.read(old['end'] - old['offset'])
+        if hashlib.sha256(previous).hexdigest() != old['sha256'] or not previous.endswith(b'\n'):
+            return None
+        failed = json.loads(previous.split(b'\n', 1)[0])
+        if (failed['type'] != 'event_msg' or failed['payload']['type'] != 'task_complete'
+                or failed['payload']['turn_id'] != evidence['snapshot']['turn_id']
+                or not failed['payload'].get('error') or native.epoch(failed['timestamp']) != evidence['snapshot']['at']):
+            return None
+        anchors = {}
+        floor = lower
+        for _ in range(4096):
+            offset = stream.tell()
+            raw = stream.readline(stop - offset)
+            if not raw.endswith(b'\n'):
+                return None
+            row = json.loads(raw)
+            body = row['payload']
+            at = native.epoch(row['timestamp'])
+            if (not floor <= at <= turn['at'] or not isinstance(body, dict)
+                    or any(row.get(k) or body.get(k) for k in
+                           ('isMeta', 'isSynthetic', 'isSidechain', 'isCompactSummary'))
+                    or body.get('thread_id', sid) != sid or body.get('threadId', sid) != sid):
+                return None
+            floor = at
+            kind, tag = row['type'], body.get('type')
+            name = None
+            if kind == 'event_msg' and tag == 'thread_goal_updated':
+                goal = body['goal']
+                if anchors or body['threadId'] != sid or goal['threadId'] != sid or goal['status'] != 'active':
+                    return None
+                name = 'active'
+            elif kind == 'event_msg' and tag == 'task_started':
+                attr = body['turn_attribution']
+                if (set(anchors) != {'active'} or attr['turn_trigger'] != 'goal'
+                        or body['turn_id'] != tid or attr['turn_id'] != tid or attr.get('parent_turn_id')
+                        or attr.get('root_turn_id', tid) != tid or body.get('root_turn_id', tid) != tid):
+                    return None
+                name = 'started'
+            elif kind == 'response_item' and body.get('role') == 'user':
+                meta = body['internal_chat_message_metadata_passthrough']
+                if tag != 'message':
+                    return None
+                if not anchors and meta['content_item_kinds'] == ['user.goal']:
+                    if (row.get('metadata', {}).get('client_authored') is not False
+                            or meta.get('content_item_metadata') != [{'provenance': {'type': 'harness', 'hook': False}}]):
+                        return None
+                    continue
+                if (set(anchors) != {'active', 'started'} or meta['turn_id'] != tid
+                        or meta['content_item_kinds'] != ['goal.internal_context']):
+                    return None
+                name = 'context'
+            elif kind == 'event_msg' and tag == 'task_complete':
+                if (set(anchors) != {'active', 'started', 'context'} or body['turn_id'] != tid
+                        or body.get('root_turn_id', tid) != tid or body.get('error') != turn.get('error')
+                        or body.get('last_agent_message') != turn.get('last_agent_message')
+                        or at != turn['at'] or offset != last['offset']):
+                    return None
+                # task_snapshot authenticates one terminal span, including only
+                # passive same-turn SubAgentActivity completions after a failure.
+                if stream.tell() < stop:
+                    if not body.get('error'):
+                        return None
+                    raw += stream.read(stop - stream.tell())
+                if stream.tell() != stop or hashlib.sha256(raw).hexdigest() != last['sha256']:
+                    return None
+                name = 'complete'
+            elif kind == 'event_msg' and tag == 'thread_settings_applied' and not anchors:
+                continue
+            elif ('started' not in anchors or body.get('turn_id', tid) != tid
+                  or kind not in {'turn_context', 'response_item', 'token_usage_record', 'event_msg'}
+                  or (kind == 'event_msg' and tag not in {'item_completed', 'agent_message', 'agent_reasoning', 'token_count'})):
+                return None
+            if name:
+                anchors[name] = dict(offset=offset, end=stream.tell(), sha256=hashlib.sha256(raw).hexdigest())
+                if name == 'complete':
+                    if native._task_stamp(os.fstat(stream.fileno())) == stamp == native._task_stamp(path.lstat()):
+                        return anchors
+                    return None
+    return None
+
+
+def completed_goal_observation(target, original, turn, intent_at):
+    """Correlate a subsequent same-Goal completion, without attributing the input."""
+    if not isinstance(turn, dict) or turn.get('error') is not None:
+        return None
+    item = goal_outcome_observation(target, original, turn, intent_at)
+    return completion_record(item)
+
+
+def completion_record(item):
+    if not item or item.get('outcome') not in ('answered', 'completed_without_answer'):
+        return None
+    return dict({k: v for k, v in item.items() if k != 'outcome'}, schema='ccc-native-goal-completion-v1')
+
+
+def goal_outcome_observation(target, original, turn, intent_at):
+    """Verify a single terminal Goal turn. No message text enters the result."""
+    try:
+        error = turn.get('error')
+        if error is not None and (not isinstance(error, dict) or not isinstance(error.get('message'), str)
+                                  or not error['message'].strip()):
+            return None
+        if (original['proof_source'] != 'native_failed_eof_v1' or original['goal_status'] != 'blocked'
+                or turn['kind'] != 'task_complete'
+                or not turn.get('turn_id') or turn['turn_id'] == original['turn_id']
+                or any(original[k] != turn[k] for k in ('session_id', 'pid', 'process_start', 'birth', 'model_provider'))
+                or original.get('standalone_primary') != turn.get('standalone_primary')):
+            return None
+        evidence, writer = original['native_evidence'], original['writer']
+        source = evidence['snapshot']
+        sid = original['session_id']
+        if (source['kind'] != 'task_complete'
+                or ('error' in original and (not original['error'] or source.get('error') != original['error']))
+                or source['turn_id'] != original['turn_id'] or source['signature'][1] != source['terminal_tail']['end']
+                or not source['at'] <= intent_at <= turn['at'] <= time.time() + 1):
+            return None
+        path = Path(evidence['path'])
+        if not path.is_absolute() or str(path) != turn['transcript_path'] or path.resolve() != path:
+            return None
+        lock = Path(writer['lock']['path'])
+        root = _db_root(writer['pid'], lock)
+        if (lock.name != sid + '.lock' or lock.parent.name != 'thread-writer-locks'
+                or str(root / 'goals_1.sqlite') != original['goal_database']['path']
+                or str(root / 'state_5.sqlite') != original['provider_database']['path']):
+            return None
+
+        def stable():
+            if turn.get('shared_writer'):
+                from ccc_shared_codex_turn import binding_for_turn
+                binding = binding_for_turn(target, turn)
+                if (not binding or binding['writer_pid'] != writer['pid'] or binding['writer_birth'] != writer['birth']
+                        or Path(binding['path']) != path):
+                    return False
+            elif (writer['pid'] != turn['pid'] or writer['birth'] != turn['birth']
+                  or not path.is_relative_to((lock.parent.parent / 'sessions').resolve())):
+                return False
+            for pin in (writer['lock'], original['goal_database'], original['provider_database'], evidence):
+                file = Path(pin['path'])
+                if file.is_symlink() or not linked(file, pin.get('identity', pin)):
+                    return False
+            snapshot = native.task_snapshot(path, sid)
+            return (snapshot and all(turn.get(k) == v for k, v in snapshot.items())
+                    and snapshot.get('terminal_tail') == turn['terminal_tail']
+                    and _read_provider(root / 'state_5.sqlite', sid) == original['model_provider']
+                    and _db_root(writer['pid'], lock) == root)
+
+        if not stable():
+            return None
+        latest = goal_state_for_turn(target, turn)
+        expected = 'blocked' if error else 'complete'
+        if (latest['status'] != expected or latest['session_id'] != sid or latest['goal_id'] != original['goal_id']
+                or not original['goal_revision_ms'] < latest['updated_at_ms']
+                or not intent_at <= latest['updated_at_ms'] / 1000 <= turn['at'] + .001):
+            return None
+        chain = _completion_chain(path, evidence, turn, intent_at)
+        if chain and goal_state_for_turn(target, turn) == latest and stable():
+            answer = turn.get('last_agent_message')
+            outcome = ('failed_again' if error else 'answered' if isinstance(answer, str) and answer.strip()
+                       else 'completed_without_answer')
+            return dict(schema='ccc-native-goal-outcome-v1', session_id=sid, goal_id=latest['goal_id'], outcome=outcome,
+                        revision_ms=latest['updated_at_ms'], turn_id=turn['turn_id'], delivery_attributed=False, **chain)
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OSError, RuntimeError, OverflowError, sqlite3.Error):
+        pass
+    return None
+
+
 def ordinary_turn_after_pause(target, turn, goal):
     """Prove independent user work after a pause; never resume the paused Goal.
 

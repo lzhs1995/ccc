@@ -2,7 +2,7 @@
 
 The origin is a lookup hint, never input authorization. Native identity,
 current failed turn, the complete check history and our durable sends must
-agree. A user task, successful response, missing proof or an N marker opts out.
+agree. An unresolved b check must never silently become an ordinary continuation.
 """
 from collections import OrderedDict
 import hashlib
@@ -33,6 +33,33 @@ def _read(path, limit):
     if len(data) != before[2] or _generation(path) != before:
         raise ValueError("private check evidence changed while reading")
     return data, before
+
+
+def _read_session_window(path, limit):
+    """Read the session header and a bounded, line-aligned transcript suffix."""
+    before = _generation(path)
+    windowed = False
+    if before[2] <= limit:
+        data = path.read_bytes()
+    else:
+        windowed = True
+        with path.open("rb") as handle:
+            header = handle.readline(16385)
+            if len(header) > 16384 or not header.endswith(b"\n"):
+                raise ValueError("private check session header exceeds limit")
+            start = max(len(header), before[2] - limit)
+            # A suffix starting just after a newline already has a complete record.
+            handle.seek(start - 1)
+            aligned = handle.read(1) == bytes([10])
+            tail = handle.read(limit)
+            if not aligned:
+                tail = tail.partition(bytes([10]))[2]
+        if not tail.endswith(b"\n"):
+            raise ValueError("private check transcript has an incomplete tail")
+        data = header + tail
+    if not data.endswith(b"\n") or _generation(path) != before:
+        raise ValueError("private check evidence changed while reading")
+    return data, before, windowed
 
 
 def _json(path, limit=1024 * 1024, *, generations=None):
@@ -315,6 +342,153 @@ def _completed_check(data, origin, message):
             "completion_kind": "ordinary_continue" if any(t["input"] != message for t in turns) else "short_check"}
 
 
+def _separate_user_task(data, turn, message, first_turn_id, first_turn_at, *, windowed=False):
+    """Prove a native user task after the original check and its failed turn."""
+    from ccc_workspace_batch import _startup_context
+    from cmux_codex_watch import CONTINUE_ECHO_PHRASES
+    if (turn.get("kind") != "task_complete" or not turn.get("turn_id")
+            or not isinstance(turn.get("error"), dict) or not turn["error"] or not data.endswith(b"\n")):
+        return False
+    rows = data.splitlines()
+    meta = json.loads(rows[0])
+    if meta.get("type") != "session_meta" or meta["payload"].get("id") != turn["session_id"]:
+        return False
+    final = json.loads(rows[-1])
+    end = final["payload"]
+    if (final.get("type") != "event_msg" or end.get("type") != "task_complete"
+            or end.get("turn_id") != turn["turn_id"] or end.get("error") != turn["error"]
+            or epoch(final["timestamp"]) != turn.get("at")):
+        return False
+    if any(k in end and end[k] != turn["session_id"] for k in ("session_id", "thread_id")):
+        return False
+    turns, current, seen = [], None, set()
+    windowed_origin_input = False
+    blocked_flags = ("isMeta", "isSynthetic", "isSidechain", "isCompactSummary")
+
+    def add_input(text, channel, payload):
+        if any(payload.get(key) is True for key in blocked_flags):
+            return False
+        if any(key in payload and payload[key] != turn["session_id"]
+               for key in ("session_id", "thread_id")):
+            return False
+        if payload.get("turn_id", current["id"]) != current["id"]:
+            return False
+        if not isinstance(text, str):
+            return False
+        if _startup_context(text):
+            return True
+        text = text.strip()
+        if not text or channel in current["channels"]:
+            return False
+        if current["input"] is not None and current["input"] != text:
+            return False
+        current["input"] = text
+        current["channels"].add(channel)
+        return True
+
+    for raw in rows[1:]:
+        row = json.loads(raw)
+        if not isinstance(row, dict) or not isinstance(row.get("payload"), dict):
+            return False
+        item = row["payload"]
+        if any(key in item and item[key] != turn["session_id"]
+               for key in ("session_id", "thread_id")):
+            return False
+        kind = item.get("type") if row.get("type") == "event_msg" else None
+        if kind in {"turn_aborted", "task_aborted"}:
+            return False
+        if kind == "task_started":
+            started_at = epoch(row["timestamp"])
+            if (current is not None or not item.get("turn_id")
+                    or item["turn_id"] in seen
+                    or turns and started_at < turns[-1]["at"]):
+                return False
+            seen.add(item["turn_id"])
+            current = {"id": item["turn_id"], "started_at": epoch(row["timestamp"]),
+                       "input": None, "channels": set()}
+            continue
+        if kind == "task_complete":
+            if current is None:
+                at = epoch(row["timestamp"])
+                if (windowed and item.get("turn_id") == first_turn_id
+                        and at >= first_turn_at and windowed_origin_input
+                        and isinstance(item.get("error"), dict)
+                        and item["error"]):
+                    continue
+                return False
+            if item.get("turn_id") != current["id"] or current["input"] is None:
+                return False
+            at = epoch(row["timestamp"])
+            if at < current["started_at"]:
+                return False
+            turns.append({**current, "at": at, "error": item.get("error")})
+            current = None
+            continue
+        if row.get("type") == "event_msg" and kind == "user_message":
+            if current is None:
+                if (not windowed or windowed_origin_input
+                        or item.get("message") != message
+                        or item.get("turn_id") not in (None, first_turn_id)
+                        or epoch(row["timestamp"]) < first_turn_at):
+                    return False
+                windowed_origin_input = True
+            elif not add_input(item.get("message"), "user_event", item):
+                return False
+        elif row.get("type") == "event_msg" and kind == "item_completed":
+            value = item.get("item")
+            if isinstance(value, dict) and value.get("type") == "UserMessage":
+                content = value.get("content")
+                if (current is None or not isinstance(content, list) or not content
+                        or any(not isinstance(part, dict) or part.get("type") != "text"
+                               or not isinstance(part.get("text"), str)
+                               or part.get("text_elements") for part in content)
+                        or not add_input("\n".join(part["text"] for part in content),
+                                         "item_completed", item)):
+                    return False
+        elif row.get("type") == "response_item" and item.get("role") == "user":
+            content = item.get("content")
+            metadata = item.get("internal_chat_message_metadata_passthrough")
+            if (current is None or not isinstance(content, list) or not content
+                    or any(not isinstance(part, dict) or part.get("type") != "input_text"
+                           or not isinstance(part.get("text"), str) for part in content)):
+                return False
+            if metadata is not None and (not isinstance(metadata, dict)
+                    or metadata.get("turn_id") != current["id"]
+                    or metadata.get("content_item_kinds") != ["user.text"]):
+                return False
+            if not add_input("\n".join(part["text"] for part in content),
+                             "response_item", item):
+                return False
+    if current is not None or not turns or turns[-1]["id"] != turn["turn_id"]:
+        return False
+    latest = turns[-1]
+    if (latest["error"] != turn["error"] or latest["at"] != turn.get("at")
+            or not latest["error"]):
+        return False
+    first = next((index for index, value in enumerate(turns)
+                  if value["id"] == first_turn_id), None)
+    if first is None:
+        if not windowed:
+            return False
+        if not turns or any(value["started_at"] <= first_turn_at for value in turns):
+            return False
+        following = turns
+    else:
+        if turns[first]["input"] != message or not turns[first]["error"]:
+            return False
+        following = turns[first + 1:]
+    separate = False
+    for value in following:
+        if not value["error"]:
+            return False
+        text = value["input"]
+        if text == message:
+            separate = False
+        elif text not in {message, *CONTINUE_ECHO_PHRASES}:
+            separate = True
+    return separate
+
+
 class PrivateChecks:
     def __init__(self, config_path, sessions_root):
         self.config_path, self.sessions_root = Path(config_path), Path(sessions_root).resolve()
@@ -443,8 +617,82 @@ class PrivateChecks:
             pass
         return None
 
+    def hold_ordinary(self, target, read_turn, rules):
+        """Veto a fallback to the ordinary prompt on an unresolved short check.
+
+        This method cannot select a message or authorize a send. A known slot
+        with a missing receipt, torn ledger or changing proof waits for a new
+        observation. A distinct native user task leaves the short check.
+        """
+        from ccc_workspace_batch import job_path, PROMPT
+        try:
+            directory = _directory(self.config_path, target["surface_id"])
+        except (ValueError, AttributeError, TypeError, KeyError):
+            return False
+        versions = {}
+        try:
+            try:
+                origin = self._document(directory / "origin.json", 16384, versions)
+            except FileNotFoundError:
+                # A confirmed slot can precede publication of its origin.
+                # Limit fallback lookup to this workspace's registered jobs.
+                versions[directory / "origin.json"] = None
+                origin = None
+            if origin is not None and (origin.get("workspace_id") != target["workspace_id"]
+                                        or origin.get("surface_id") != target["surface_id"]):
+                return True
+            ids = ([origin["job_id"]] if origin is not None else list(dict.fromkeys(
+                r[k] for r in rules if r.get("workspace_id") == target["workspace_id"]
+                for k in ("active_batch_id", "last_batch_id") if r.get(k))))
+            if not ids:
+                return False
+            turn = read_turn()
+            if (origin and isinstance(turn, dict) and turn.get("session_id") and origin.get("session_id")
+                    and turn["session_id"] != origin["session_id"]):
+                return not _unchanged(versions)
+            for job_id in ids:
+                try:
+                    job = self._document(job_path(self.config_path, job_id), 2 * 1024 * 1024, versions)
+                except FileNotFoundError:
+                    if origin is not None:
+                        return True
+                    continue
+                if "native_access_policy" in job or any(str(k).startswith("access_") for k in job):
+                    continue
+                if job.get("check_retry_policy") != POLICY:
+                    if origin is not None:
+                        return True
+                    continue
+                slots = [s for s in job["slots"] if s.get("surface_id") == target["surface_id"]]
+                if not slots and origin is None:
+                    continue
+                if len(slots) != 1 or job.get("workspace_id") != target["workspace_id"]:
+                    return True
+                identity = _identity(self.config_path, job, slots[0])
+                if not identity or (origin is not None and identity != origin):
+                    return True
+                if not isinstance(turn, dict) or not turn.get("session_id"):
+                    return True
+                if turn["session_id"] != identity["session_id"]:
+                    continue
+                if turn.get("turn_id") == identity["first_turn_id"]:
+                    return True
+                path = Path(identity["transcript"])
+                if path.resolve() != path or not path.is_relative_to(self.sessions_root):
+                    return True
+                data, signature, windowed = _read_session_window(path, HISTORY_BYTES)
+                versions[path] = signature
+                if (identity["identity"] != list(signature[:2])
+                        or turn.get("signature") != list(signature[1:4])
+                        or not _separate_user_task(data, turn, PROMPT, identity["first_turn_id"],
+                                                   identity["first_turn_at"], windowed=windowed)):
+                    return True
+            return not _unchanged(versions)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError):
+            return True
+
     def select(self, target, read_turn, *, snapshot=None):
-        """Return one immutable message proof, or leave ordinary semantics alone."""
+        """Return one immutable message proof. Check hold_ordinary before falling back."""
         try:
             generations = {}
             directory = _directory(self.config_path, target["surface_id"])

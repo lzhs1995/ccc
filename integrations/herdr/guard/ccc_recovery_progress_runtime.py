@@ -10,6 +10,9 @@ import ccc_recovery_progress as progress
 
 BINDING = ('key', 'session', 'pane_id', 'terminal_id', 'pid', 'birth',
            'server', 'cmux_workspace_id', 'cmux_surface_id')
+# Match the Codex request reader. The writer rotates by count, so a
+# regular ledger can exceed 16 MiB before it reaches 2,000 attempts.
+CODEX_LEDGER_BYTES = 64 * 1024 * 1024
 SCAN_BYTES = 256 * 1024
 MAX_INSPECTIONS = 2
 TIME_BUDGET = 0.20
@@ -48,7 +51,8 @@ class ProgressMonitor:
             if old is None or (at, key) > (old[1]['attempted_at'], old[0]):
                 latest[attempt['key']] = (key, attempt)
         for key, attempt in attempts.items():
-            if (attempt.get('phase') != 'native_received' or attempt.get('route') != 'continue'
+            if ((attempt.get('phase'), attempt.get('route')) not in (
+                    ('native_received', 'continue'), ('native_goal_resumed', 'goal_resume'))
                     or latest[attempt['key']][0] == key):
                 continue
             previous = prior.get(attempt['key'])
@@ -191,24 +195,33 @@ class ProgressMonitor:
         return health
 
     def ledger(self):
+        def stamp(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        def check_current():
+            if stamp(self.path.lstat()) != identity:
+                raise ValueError('original progress ledger changed while reading')
+
         fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             st = os.fstat(stream.fileno())
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022
-                    or st.st_size > 16 * 1024 * 1024):
+                    or st.st_size > CODEX_LEDGER_BYTES):
                 raise ValueError('original progress ledger unsafe or over bound')
             # The guard replaces this ledger atomically; an unchanged inode and
             # timestamps mean the same read-only attempts mapping.
-            identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            identity = stamp(st)
             cached = getattr(self, '_ledger_cache', None)
             if cached is not None and cached[0] == identity:
+                check_current()
                 return cached[1]
-            raw = stream.read(16 * 1024 * 1024 + 1)
-        if len(raw) > 16 * 1024 * 1024:
-            raise ValueError('original progress ledger over bound')
+            raw = stream.read(st.st_size + 1)
+        if len(raw) != st.st_size:
+            raise ValueError('original progress ledger changed while reading')
         d = progress.decode(raw)
         if d.get('schema') != 'herdr-codex-input-ledger-v176' or not isinstance(d.get('attempts'), dict) or len(d['attempts']) > 4096:
             raise ValueError('original progress ledger schema changed')
+        check_current()
         self._ledger_cache = (identity, d['attempts'])
         return d['attempts']
 
@@ -271,23 +284,28 @@ class ProgressMonitor:
                 if pair:
                     attempt_id, a = pair
                     health.update(attempt_id=attempt_id, attempt_phase=a.get('phase'))
-                    if a.get('phase') != 'native_received':
+                    goal_receipt = (a.get('phase') == 'native_goal_resumed' and a.get('route') == 'goal_resume')
+                    if not goal_receipt and a.get('phase') != 'native_received':
                         health['phase'] = ('awaiting_native_receipt' if a.get('phase') in
                             {'submitted', 'write_unknown', 'receipt_unknown', 'intent'} else 'no_original_receipt')
                         self.cache.pop(key, None)
-                    elif a.get('route') != 'continue':
+                    elif not goal_receipt and a.get('route') != 'continue':
                         health['phase'] = 'not_continue_receipt'
-                    elif not row.get('native_reader_available') or not progress.selection_verified(row):
+                    elif (not row.get('native_reader_available') or not progress.selection_verified(row)
+                          or goal_receipt and row.get('current_selection_verified') is False):
                         health['phase'] = 'selection_unverified'
                         self.cache.pop(key, None)
                     else:
                         identity = json.dumps([attempt_id, health['binding'], row.get('native_session_id'),
-                                               row.get('native_signature'), a.get('receipt')], sort_keys=True)
+                                               row.get('native_signature'), a.get('receipt'),
+                                               [row.get('native_goal'), row.get('native_turn_kind'),
+                                                row.get('native_turn_id'), a] if goal_receipt else None], sort_keys=True)
                         cached = self.cache.get(key)
                         if cached and cached['identity'] == identity and 0 <= now - cached['at'] < REFRESH_SECONDS:
                             health.update(copy.deepcopy(cached['summary']))
                             metrics['cache_hits'] += 1
-                        elif not allow_current_scan or metrics['inspections'] >= MAX_INSPECTIONS or self.clock() - started >= TIME_BUDGET:
+                        elif ((not allow_current_scan and key in prior)
+                              or metrics['inspections'] >= MAX_INSPECTIONS or self.clock() - started >= TIME_BUDGET):
                             health['phase'] = 'pending_observation'
                             metrics['deferred'] += 1
                         else:
@@ -304,11 +322,20 @@ class ProgressMonitor:
                                        'attention_required': result['phase'] in ('failed_again', 'error_after_tool_activity')}
                             self.cache[key] = {'identity': identity, 'at': now, 'summary': copy.deepcopy(summary)}
                             health.update(summary)
+                    if goal_receipt and health.get('native_receipt_verified'):
+                        # An old outcome belongs to its original turn only. The
+                        # current selected turn can change even on a cache hit.
+                        active = row.get('native_turn_id')
+                        if active != a['receipt']['turn_id']:
+                            health['receipt_turn_outcome'] = health['phase']
+                            health.update(phase='superseded' if active else 'current_turn_unverified',
+                                          errors_observed=0, attention_required=False)
                 previous = prior.get(key)
                 if previous and row.get('native_reader_available') and progress.selection_verified(row):
                     prior_id, prior_attempt = previous
                     identity = json.dumps([prior_id, health['binding'], row.get('native_session_id'),
-                                           prior_attempt], sort_keys=True)
+                                           prior_attempt, row.get('native_signature'),
+                                           row.get('native_goal')], sort_keys=True)
                     cached = self.prior_cache.get(key)
                     history = None
                     if (cached and cached['identity'] == identity
@@ -333,11 +360,25 @@ class ProgressMonitor:
                     if history:
                         health['previous_attempt_outcome'] = history
                 history = health.get('previous_attempt_outcome', {})
+                # A previous Goal error can explain a new attempt only for the
+                # same Goal, and only if that attempt followed the failed turn.
+                related = True
+                if previous and previous[1].get('route') == 'goal_resume':
+                    source = pair[1].get('source') or {}
+                    prior_receipt = history.get('receipt') or {}
+                    current_tid = row.get('native_turn_id')
+                    expected = pair[1].get('receipt') if goal_receipt else prior_receipt
+                    related = (isinstance(expected, dict) and current_tid and current_tid == expected.get('turn_id')
+                               and row.get('current_selection_verified') is not False
+                               and isinstance(source, dict) and isinstance(source.get('turn'), dict)
+                               and isinstance(source.get('goal'), dict)
+                               and source['turn'].get('turn_id') == prior_receipt.get('turn_id')
+                               and source['goal'].get('goal_id') == prior_receipt.get('goal_id'))
                 health['previous_failure_without_current_progress'] = bool(
-                    history.get('native_receipt_verified') and history.get('errors_observed', 0) > 0
+                    related and history.get('native_receipt_verified') and history.get('errors_observed', 0) > 0
                     and history.get('phase') in {'superseded_after_failure', 'failed_again', 'error_after_tool_activity'}
                     and health['tool_pairs_observed'] == 0
-                    and health['phase'] in {'awaiting_native_receipt', 'pending_observation', 'no_tool_result_yet',
+                    and health['phase'] in {'awaiting_native_receipt', 'pending_observation', 'no_tool_result_yet', 'goal_started',
                                             'evidence_unknown', 'scan_limit_unknown', 'partial_record_unknown'})
                 row['native_recovery_progress'] = health
                 metrics['attention_required'] += bool(health['attention_required'] or health['previous_failure_without_current_progress'])

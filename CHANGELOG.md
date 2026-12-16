@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.14
+
+- Support loopback upstream HTTP `409` continuation and unify native `429` short-message / `Retry-After` handling across both `cmux` and `Herdr` Codex guards (`cmux_codex_watch`, `ccc_provider_retry`, `ccc_codex_queue`, `ccc_codex_goal`, `ccc_observation`, `ccc_private_check`, `ccc_herdr_codex`, `ccc_recovery_progress`, `ccc_recovery_progress_runtime`):
+  - Recognize loopback Responses endpoint upstream `409` failures strictly bound to the full upstream failure notice and original turn (ordinary conflicts remain fail-closed; Goal mode uses `/goal resume`, standard mode sends `任务请继续`).
+  - Fix short `429` wording recognition in queued-text recovery, honor native `Retry-After` floors, preserve original SID single-shot delivery and adjacent-pane drafts, and expand unit regression coverage (`+11` test modules, 14/14 isolated dual-pane Herdr + cmux bridge cases verified).
+
 ## 0.3.13
 
 - Make AGY continuation resilient to in-place Antigravity CLI self-updates (`ccc_herdr_agy`, `ccc_herdr_guard`):

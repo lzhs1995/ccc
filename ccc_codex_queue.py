@@ -20,7 +20,37 @@ import time
 import uuid
 import weakref
 
-from ccc_provider_retry import BLOCKED as PROVIDER_BLOCKED, structured_error_type
+from ccc_provider_retry import (BLOCKED as PROVIDER_BLOCKED, LOCAL_UPSTREAM_409,
+                                native_conflict_kind, native_failure_veto, native_rate_limit_kind, structured_error_type)
+
+
+_FOOTER_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4,12}'
+_FOOTER_MODEL = re.compile(
+    rf'^(?:{_FOOTER_ID}\s*·\s*)?(?:gpt-[\w.-]+|o[134](?:-[\w.-]+)?|codex-[\w.-]+)'
+    r'(?:\s+(?:none|minimal|low|medium|high|xhigh|max|ultra|fast|auto)){0,3}'
+    r'(?=$|\s*·|\s+(?:[~/]|\d+%|context\s+\d+%|plan mode\b))', re.I)
+_FOOTER_HINT = re.compile(
+    r'^(?:context\s+(?:\d+%\s+)?(?:left|used)|\d+%\s+(?:context\s+)?(?:left|used)|'
+    r'\d+[km]\s+window|fast(?:\s+(?:mode|on|off))?|plan mode(?:\s+\([^)]*\))?|'
+    r'← for agents|\? for shortcuts|goal (?:stalled|paused|achieved|hit usage limits)|pursuing goal)'
+    r'(?=$|\s*·|\s+⚠|\s{2,}|\s+\(/goal\b)', re.I)
+
+
+def codex_footer_after_prompt(lines):
+    """A bare prompt may hide a multiline draft before the real status line."""
+    rows = [line.strip() for line in lines]
+    while rows and not rows[-1]:
+        rows.pop()
+    start = next((i for i, line in enumerate(rows) if line), len(rows))
+    rows = rows[start:]
+    if not rows:
+        return True
+    if '' in rows or any(_FOOTER_MODEL.match(line) for line in rows[1:]):
+        return False
+    first = rows[0]
+    return bool(_FOOTER_MODEL.match(first) or _FOOTER_HINT.match(first)
+                or re.fullmatch(_FOOTER_ID, first, re.I)
+                or (first.startswith(('~/', '/')) and ' · ' in first))
 
 
 def epoch(value):
@@ -89,11 +119,17 @@ def _retryable_completed_error(error):
     kind = structured_error_type(message)
     if kind in PROVIDER_BLOCKED or status in (401, 403, 413):
         return False
+    if blocker := native_failure_veto(error):
+        return False
+    conflict = native_conflict_kind(error)
+    if conflict is not None and conflict != 'session_binding_invalid':
+        return conflict == LOCAL_UPSTREAM_409
+    rate = native_rate_limit_kind(error)
+    if rate is not None:
+        return rate == "rate_limit"
     if type(status) is int:
         if status == 400:
             return kind in {"upstream_invalid", "resource_mismatch", "invalid_encrypted_content", "encrypted_function_output"}
-        if status == 429:
-            return True
     normalized = " ".join(message.lower().split())
     if status is None and re.fullmatch(
             r"exceeded retry limit, last status: 429 too many requests(?:, request id: [a-z0-9-]+)?",
@@ -736,6 +772,16 @@ class QueueRecovery:
         return {"session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],
                 "completed_at": turn["at"], "turn_id": turn["turn_id"], "signature": turn["signature"]}
 
+    @staticmethod
+    def _rollout_location(path, pid, started):
+        # A coarse start identifies legacy hooks. HTTP evidence additionally
+        # requires an exact native generation and the same writer on recheck.
+        from ccc_guard_scope import birth
+        generation = birth(pid, codex=True)
+        if generation and abs(generation[0] + generation[1] / 1e6 - started) < 1:
+            return {"transcript_path": str(path), "birth": generation}
+        return {"transcript_path": str(path)}
+
     def current_turn(self, target):
         """Native lifecycle veto for the window between error display and Stop.
 
@@ -749,6 +795,7 @@ class QueueRecovery:
             if guarded and guarded.get("session_id"):
                 return {"session_id": guarded["session_id"], "pid": guarded["pid"],
                         "process_start": guarded["process_start"], "kind": guarded["kind"],
+                        **({"birth": guarded["birth"]} if guarded.get("birth") else {}),
                         "turn_id": guarded.get("turn_id"), "at": guarded.get("at", 0),
                         "error": guarded.get("turn_error"),
                         "signature": [guarded.get("start_id"), guarded.get("turn_id"), guarded.get("at")]}
@@ -772,6 +819,7 @@ class QueueRecovery:
                 snapshot = task_snapshot(path, sid)
                 matches.append({"session_id": sid, "pid": record["pid"],
                                 "process_start": record["pidStartSeconds"],
+                                **self._rollout_location(path, record["pid"], record["pidStartSeconds"]),
                                 **(snapshot or {"kind": "unknown"})})
             except (OSError, ValueError, subprocess.SubprocessError):
                 return {"kind": "unknown"}
@@ -854,7 +902,7 @@ class QueueRecovery:
                     "pid": pid,
                 }
             return {"session_id": sid, "pid": pid, "process_start": started,
-                    **(snapshot or {"kind": "unknown"})}
+                    **self._rollout_location(path, pid, started), **(snapshot or {"kind": "unknown"})}
         except (OSError, ValueError, subprocess.SubprocessError):
             return {"kind": "unknown"}
 
@@ -933,7 +981,7 @@ class QueueRecovery:
                     "session_id": sid, "path": path, "process_start": process["process_start"], "pid": pid,
                 }
             return {"session_id": sid, "pid": pid, "process_start": process["process_start"],
-                    "birth": process["birth"], **snapshot}
+                    "birth": process["birth"], "transcript_path": str(path), **snapshot}
         except (OSError, ValueError, RuntimeError, KeyError, TypeError):
             return {"kind": "unknown"}
 
@@ -990,7 +1038,7 @@ class QueueRecovery:
             return bool(self.attempts and any(r.get("surface_id") == sid and r.get("phase") in {"edited", "unconfirmed"}
                                              for r in self.attempts.values()))
 
-    def recover(self, target, runtime, *, read_view, edit_queued, enter, authorized):
+    def recover(self, target, runtime, *, read_view, edit_queued, enter, authorized, check_turn=None):
         sid = target["surface_id"]
         with self.lock:
             if self.attempts is None or time.monotonic() < self.next_probe.get(sid, 0):
@@ -1008,16 +1056,19 @@ class QueueRecovery:
             key = hashlib.sha256(json.dumps([sid, turn], sort_keys=True).encode()).hexdigest()
             with self.lock:
                 previous = self.attempts.get(key)
-            if previous:
+            if previous and previous["phase"] != "edit_refused":
                 # An acknowledged edit with no Enter attempted can be finished
                 # from its exact draft. A lost Enter acknowledgement cannot.
                 if previous["phase"] in {"edited", "unconfirmed"}:
                     view = read_view()
                     if (not view.get("busy") and not view.get("queued") and view.get("draft") == self.message
-                            and authorized() and self.evidence(target) == evidence):
+                            and authorized() and self.evidence(target) == evidence
+                            and (check_turn is None or check_turn(evidence))):
                         record = previous
                         self.write_attempt(key, {**record, "phase": "submitting"})
-                        enter()
+                        if enter() is False:
+                            self.write_attempt(key, record)
+                            return "queue_recovery_unconfirmed"
                         self.write_attempt(key, {**record, "phase": "submitted", "submitted_at": time.time()})
                         return "queue_recovery_submitted"
                 return "queue_recovery_unconfirmed" if previous["phase"] != "submitted" else ""
@@ -1025,21 +1076,28 @@ class QueueRecovery:
             if (not view.get("empty") or view.get("busy") or not view.get("editable")
                     or view.get("queued") != [self.message] or not authorized()):
                 return ""
-            if self.evidence(target) != evidence:
+            if self.evidence(target) != evidence or (check_turn is not None and not check_turn(evidence)):
                 return ""
             record = {"surface_id": sid, "workspace_id": target["workspace_id"],
                       **evidence, "phase": "editing", "at": time.time()}
             self.write_attempt(key, record)
-            edit_queued()
+            # Only an explicit pre-I/O refusal can release a key. Exceptions
+            # still retain the editing/submitting record across restarts.
+            if edit_queued() is False:
+                self.write_attempt(key, {**record, "phase": "edit_refused"})
+                return ""
             self.write_attempt(key, {**record, "phase": "edited"})
             time.sleep(0.15)
             view = read_view()
             if (view.get("busy") or view.get("queued") or view.get("draft") != self.message
-                    or not authorized() or self.evidence(target) != evidence):
+                    or not authorized() or self.evidence(target) != evidence
+                    or (check_turn is not None and not check_turn(evidence))):
                 self.write_attempt(key, {**record, "phase": "unconfirmed"})
                 return "queue_recovery_unconfirmed"
             self.write_attempt(key, {**record, "phase": "submitting"})
-            enter()
+            if enter() is False:
+                self.write_attempt(key, {**record, "phase": "edited"})
+                return "queue_recovery_unconfirmed"
             self.write_attempt(key, {**record, "phase": "submitted", "submitted_at": time.time()})
             return "queue_recovery_submitted"
         except Exception:
