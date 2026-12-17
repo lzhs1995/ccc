@@ -42,7 +42,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from claude_ccc_protocol import EVENT_JOURNAL_PATH, EVENT_SOCKET_PATH
 import ccc_observation as observation_health
 import ccc_network_client as network_health
-from ccc_codex_queue import codex_footer_after_prompt
+from ccc_codex_queue import QueueDraftChanged, codex_footer_after_prompt, queue_frame, queue_header_rows
 from ccc_codex_queue import (CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery,
                              _retryable_completed_error, compact_card, compact_turn_proof, compact_blocked_goal)
 from ccc_provider_retry import bind_local_409, local_409_card
@@ -1261,7 +1261,7 @@ def _compact_visible(grid, card, *, draft="", queued=False, goal=False):
         return False
     limit = row
     if queued:
-        headers = [i for i, text in enumerate(lines[:row]) if QUEUED_FOLLOWUP_RE.search(text)]
+        headers = [i for i, _ in queue_header_rows(lines[:row])]
         arrows = [s.strip()[1:].strip() for s in lines[:row] if s.strip().startswith("↳")]
         if len(headers) != 1 or arrows != [MESSAGE]:
             return False
@@ -6971,20 +6971,8 @@ class WatchDaemon:
         def view():
             grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
             kind, row = _composer_status(grid)
-            lines = grid.lines[:row] if row is not None else grid.lines
-            headers = [i for i, text in enumerate(lines) if QUEUED_FOLLOWUP_RE.search(text)]
-            tail = lines[headers[-1]:] if headers else []
-            queued = [text.strip()[1:].strip() for text in tail if text.strip().startswith("↳")]
-            draft = ""
-            if row is not None:
-                spans = sorted((s for s in grid.spans if s.row == row and not grid.style(s.style_id).get("faint", False)), key=lambda s: s.column)
-                entered = [s for s in spans if 2 <= s.column < grid.cursor.column]
-                trailing = [s for s in spans if s.column >= grid.cursor.column]
-                if (all(s.column + s.cell_width <= grid.cursor.column for s in entered)
-                        and all(not s.text.strip() or _is_spinner_overlay_span(grid, s) for s in trailing)):
-                    draft = "".join(s.text for s in entered)
-            return {"empty": kind == "empty", "draft": draft, "queued": queued,
-                    "editable": any("edit last queued message" in x and ("⌥" in x or "alt" in x.lower()) for x in tail),
+            checked = queue_frame(grid, kind, row, MESSAGE)
+            return {**checked,
                     "busy": _menu_present(grid.lines) or _working_present(grid.lines)
                             or any(re.search(r"^[•●]?\s*Reconnecting\.{3}", x.strip()) for x in grid.lines)}
 
@@ -7003,10 +6991,34 @@ class WatchDaemon:
 
         def queue_ready(*, submit=False, editing_expected=None):
             if not queue_proof:
+                error = queued_turn.get('error') or {}
+                if native_conflict_kind(error) == LOCAL_UPSTREAM_409:
+                    # A 409 must respect an existing provider deadline even
+                    # though it cannot supply a Retry-After of its own.
+                    try:
+                        provider = queued_turn.get('model_provider')
+                        evidence = self._provider_retry.observe(
+                            queued_turn['session_id'], provider, queued_turn['turn_id'],
+                            LOCAL_UPSTREAM_409, error['message'], queued_turn['at'])
+                        decision = self._provider_retry.evaluate(evidence, queue_attempt, reserve=submit)
+                    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+                        runtime.provider_retry_status = dict(reason_code='provider_retry_ledger_unavailable',
+                                                             retry_at=0.0, checked_at=time.time())
+                        return False
+                    if not decision.allowed:
+                        runtime.provider_retry_status = dict(reason_code=decision.reason_code,
+                                                             retry_at=decision.retry_at, checked_at=time.time())
+                        return False
+                    runtime.provider_retry_status = {}
+                    return True
                 return self._native_rate_limit_ready(target, runtime, queued_turn,
                                                      attempt=queue_attempt, preview=not submit)
             grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
             editing = _queued_followup_present(grid.lines, grid.cursor.row)
+            if editing_expected is False or (editing_expected is None and not editing):
+                frame = queue_frame(grid, *_composer_status(grid), MESSAGE)
+                if frame.get('draft') != MESSAGE:
+                    raise QueueDraftChanged('queued draft changed during provider observation')
             if (editing_expected is not None and editing != editing_expected
                     or not _compact_visible(grid, compact_card(queued_turn["error"]["message"]),
                     draft="" if editing else MESSAGE, queued=editing)):
@@ -7041,8 +7053,20 @@ class WatchDaemon:
                 if (not authorized() or queued_turn is None
                         or self.codex_queue_recovery.current_turn(target) != queued_turn
                         or not queue_ready(submit=submit, editing_expected=not submit)
-                        or not authorized()):
-                    return False  # No key was sent. An exception from send remains uncertain.
+                        or not authorized()
+                        or self.codex_queue_recovery.current_turn(target) != queued_turn):
+                    return False
+                # The durable intent and provider checks may have taken time.
+                # Inspect the entire composer again immediately before the key.
+                checked = view()
+                if submit:
+                    if checked.get('draft') != MESSAGE or checked.get('queued'):
+                        raise QueueDraftChanged('queued draft changed before Enter')
+                elif not (checked.get('empty') and checked.get('editable')
+                          and checked.get('queued') == [MESSAGE]):
+                    return False
+                if checked.get('busy'):
+                    return False
                 send()
                 return True
 
