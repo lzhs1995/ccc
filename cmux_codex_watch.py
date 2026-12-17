@@ -9880,6 +9880,19 @@ class WatchDaemon:
             retryable = runtime.delivery_status in {"failed", "cancelled", "retryable"}
             if (reserved and key == runtime.codex_observed_turn_key) or (
                     not reserved and (not already_sent or retryable)):
+                # Plain stream retries read an existing provider deadline here and
+                # again under the input lock. They never reserve a 429 remedy.
+                if state.error_type == "stream" and turn.get("model_provider"):
+                    try:
+                        decision = self._provider_retry.check_server_floor(turn["model_provider"])
+                    except (OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+                        runtime.provider_retry_status = dict(reason_code="provider_retry_ledger_unavailable",
+                                                             retry_at=0.0, checked_at=time.time())
+                        return False
+                    if not decision.allowed:
+                        runtime.provider_retry_status = dict(reason_code=decision.reason_code,
+                                                             retry_at=decision.retry_at, checked_at=time.time())
+                        return False
                 if state.error_type == "rate_limit" and not self._native_rate_limit_ready(
                         target, runtime, turn, attempt=attempt):
                     return False

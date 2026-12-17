@@ -76,6 +76,89 @@ class CompletionCacheTests(unittest.TestCase):
     def completed(self):
         return self.checks.completed(self.target, self.ids[2])
 
+    def phase_free_turn(self):
+        self.turn('turn-2', 102)
+        answer = self.events[-2]['payload']
+        answer.pop('channel')
+        answer.update(id='msg-check', status='completed',
+                      internal_chat_message_metadata_passthrough={'turn_id': 'turn-2'})
+        self.event('item_completed', 102.5, thread_id=self.ids[2], turn_id='turn-2',
+                   item={'type': 'AgentMessage', 'id': 'msg-check',
+                         'content': [{'type': 'Text', 'text': 'OK'}]})
+        self.events.insert(-2, self.events.pop())
+        return self.events[-3]['payload']['item'], answer
+
+    def test_missing_phase_requires_matching_native_answer(self):
+        self.phase_free_turn()
+        self.flush()
+        self.assertEqual(self.completed()['completion_kind'], 'short_check')
+        self.events.pop(-2)
+        self.flush()
+        self.assertIsNone(self.completed())
+
+    def test_explicit_final_phase_keeps_existing_contract(self):
+        item, _ = self.phase_free_turn()
+        item['phase'] = 'final_answer'
+        self.events.pop(-2)
+        self.flush()
+        self.assertEqual(self.completed()['turn_id'], 'turn-2')
+
+    def test_missing_phase_rejects_inconsistent_evidence(self):
+        import copy
+        self.phase_free_turn()
+        baseline = self.events
+        for key, changes in (
+                ('item', {'phase': None}), ('item', {'phase': 'commentary'}),
+                ('item', {'id': ''}), ('item', {'id': 'other'}),
+                ('item', {'content': [{'type': 'Text', 'text': 'extra'}]}),
+                ('answer', {'status': 'in_progress'}), ('answer', {'id': 'other'}),
+                ('answer', {'channel': 'analysis'}), ('answer', {'phase': 'commentary'}),
+                ('answer', {'internal_chat_message_metadata_passthrough': {'turn_id': 'other'}}),
+                ('answer', {'content': [{'type': 'output_text', 'text': 'extra'}]}),
+                ('terminal', {'last_agent_message': 'extra'}),
+                ('terminal', {'error': {'message': '429'}, 'last_agent_message': None})):
+            with self.subTest(key=key, changes=changes):
+                self.events = copy.deepcopy(baseline)
+                records = {'item': self.events[-3]['payload']['item'], 'answer': self.events[-2]['payload'],
+                           'terminal': self.events[-1]['payload']}
+                records[key].update(changes)
+                self.flush()
+                self.assertIsNone(self.completed())
+
+    def test_missing_phase_never_completes_an_ambiguous_turn(self):
+        self.phase_free_turn()
+        original = self.events
+        for extra in (original[-3], original[-2], {'type': 'response_item', 'payload': {'type': 'function_call'}},
+                      {'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'changed'}}):
+            with self.subTest(extra=extra):
+                self.events = [*original[:-1], extra, original[-1]]
+                self.flush()
+                self.assertIsNone(self.completed())
+        self.events = original[:-1]
+        self.flush()
+        self.assertIsNone(self.completed())
+
+    def test_missing_phase_rejects_tools_late_input_and_other_threads(self):
+        self.phase_free_turn()
+        before = self.events
+        for record in ({'type': 'response_item', 'payload': {'type': 'web_search_call', 'status': 'completed'}},
+                       {'type': 'event_msg', 'payload': {'type': 'mcp_tool_call_begin'}},
+                       {'type': 'event_msg', 'payload': {'type': 'thread_goal_updated'}},
+                       {'type': 'event_msg', 'payload': {'type': 'agent_message', 'message': 'OK'}}):
+            for i in (-3, -1):
+                with self.subTest(record=record, index=i):
+                    self.events = [*before[:i], record, *before[i:]]
+                    self.flush()
+                    self.assertIsNone(self.completed())
+        self.events = before.copy()
+        self.events.insert(-1, self.events.pop(-4))
+        self.flush()
+        self.assertIsNone(self.completed())
+        self.events = before
+        before[-2]['payload']['internal_chat_message_metadata_passthrough']['thread_id'] = 'other'
+        self.flush()
+        self.assertIsNone(self.completed())
+
     def test_fine_grained_cache_hit(self):
         self.turn('turn-2', 102)
         self.flush()

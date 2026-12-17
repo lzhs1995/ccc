@@ -238,6 +238,10 @@ def _completed_check(data, origin, message):
         return None
     current, pending, turns, seen = None, {}, [], set()
 
+    # Keep the legacy explicit-final format independent. Only the phase-free
+    # fallback needs a closed set of native events across the short check.
+    simple_history = True
+
     def record_input(text, channel, turn_id):
         turn = current if current is not None else pending
         if turn_id is not None:
@@ -259,6 +263,19 @@ def _completed_check(data, origin, message):
         if not isinstance(payload, dict):
             return None
         kind = payload.get("type", "") if event.get("type") == "event_msg" else ""
+        if event.get("type") == "event_msg":
+            simple_history &= kind in {"task_started", "task_complete", "user_message", "item_completed",
+                                      "thread_settings_applied", "token_count"}
+        elif event.get("type") == "response_item":
+            simple_history &= (payload.get("type") == "reasoning" or (payload.get("type") == "message"
+                               and payload.get("role") in ("user", "assistant", "developer", "system")))
+        else:
+            simple_history &= event.get("type") in ("world_state", "turn_context", "token_usage_record")
+        if current is not None and "unphased_id" in current:
+            # After the item, allow only its one mirror, usage and completion.
+            if not (kind in {"token_count", "task_complete"} or event.get("type") == "token_usage_record"
+                    or (event.get("type") == "response_item" and payload.get("role") == "assistant")):
+                return None
         if event.get("type") == "session_meta" or kind in {"turn_aborted", "task_aborted"} or kind.startswith("goal_"):
             return None
         if any(key in payload and payload[key] != origin["session_id"] for key in ("thread_id", "session_id")):
@@ -284,6 +301,21 @@ def _completed_check(data, origin, message):
                         return None
                 elif current is None or text.strip() != "OK" or payload.get("channel") not in (None, "final"):
                     return None
+                elif "unphased_id" in current:
+                    # The native CLI can omit phase. Require its completed mirror
+                    # for this exact message and turn before counting the final OK.
+                    meta = payload.get("internal_chat_message_metadata_passthrough")
+                    if (current.get("assistant_seen") or item_type != "message"
+                            or payload.get("id") != current["unphased_id"]
+                            or payload.get("status") != "completed" or payload.get("error")
+                            or payload.get("phase", "final_answer") != "final_answer"
+                            or not isinstance(meta, dict) or meta.get("turn_id") != current["turn_id"]
+                            or any(meta.get(k, origin["session_id"]) != origin["session_id"]
+                                   for k in ("thread_id", "session_id"))
+                            or len(content) != 1 or text != "OK"):
+                        return None
+                if role == "assistant":
+                    current["assistant_seen"] = True
         if kind == "task_started":
             turn_id = payload.get("turn_id")
             if (current is not None or not turn_id or turn_id in seen or len(turns) >= 2048
@@ -307,10 +339,23 @@ def _completed_check(data, origin, message):
             if isinstance(item, dict) and item.get("type") == "Reasoning":
                 continue
             if isinstance(item, dict) and item.get("type") == "AgentMessage":
-                if (item.get("phase") != "final_answer" or not isinstance(content, list)
+                if (item.get("phase", "final_answer") != "final_answer" or not isinstance(content, list)
                         or len(content) != 1 or not isinstance(content[0], dict)
-                        or content[0].get("type") != "Text" or content[0].get("text") != "OK"):
+                        or content[0].get("type") != "Text" or content[0].get("text") != "OK"
+                        or "unphased_id" in current):
                     return None
+                if "phase" not in item:
+                    if (not simple_history or "input" not in current
+                            or current.get("agent_seen") or current.get("assistant_seen")
+                            or item.get("turn_id", current["turn_id"]) != current["turn_id"]
+                            or any(item.get(k, origin["session_id"]) != origin["session_id"]
+                                   for k in ("thread_id", "session_id"))
+                            or not isinstance(item.get("id"), str) or not item["id"].strip()
+                            or payload.get("thread_id") != origin["session_id"]
+                            or item.get("channel") not in (None, "final")):
+                        return None
+                    current["unphased_id"] = item["id"]
+                current["agent_seen"] = True
                 continue
             if (not isinstance(item, dict)
                     or item.get("type") != "UserMessage" or not isinstance(content, list) or not content
@@ -329,6 +374,8 @@ def _completed_check(data, origin, message):
             if at < current["started_at"]:
                 return None
             ok = not payload.get("error") and payload.get("last_agent_message", "").strip() == "OK"
+            if "unphased_id" in current and (not current.get("assistant_seen") or not ok):
+                return None
             if not ok and (not isinstance(payload.get("error"), dict) or not payload["error"]
                            or payload.get("last_agent_message")):
                 return None
@@ -337,6 +384,8 @@ def _completed_check(data, origin, message):
     if (current is not None or pending or not turns or not turns[-1]["ok"]
             or any(turn["ok"] for turn in turns[:-1])
             or (turns[0]["turn_id"], turns[0]["started_at"]) != (origin["first_turn_id"], origin["first_turn_at"])):
+        return None
+    if "unphased_id" in turns[-1] and not simple_history:
         return None
     return {"turn_id": turns[-1]["turn_id"], "completed_at": turns[-1]["at"], "message": "OK",
             "completion_kind": "ordinary_continue" if any(t["input"] != message for t in turns) else "short_check"}

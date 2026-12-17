@@ -10191,7 +10191,13 @@ class WatchDaemon:
                 reason=PROVIDER_BLOCKED_REASONS[error_type],
             ))
             return False
-        if error_type not in PROVIDER_RETRYABLE:
+        # Ordinary Codex stream failures share only a known server deadline.
+        # Queue (state=None) and native Goal recovery keep their own policies.
+        stream_floor = (error_type == 'stream' and state is not None
+                        and state.message_kind == 'codex' and state.error_type == 'stream'
+                        and not runtime.codex_goal_resume and original.get('kind') == 'task_complete'
+                        and original.get('model_provider'))
+        if error_type not in PROVIDER_RETRYABLE and not stream_floor:
             return True
         detail = {}
         try:
@@ -10199,7 +10205,9 @@ class WatchDaemon:
             if error_type == 'rate_limit':
                 from ccc_provider_retry import cmux_http_retry, cmux_http_observed
                 floor, structured, detail = cmux_http_retry(self, target, original)
-            if floor is None:
+            if stream_floor:
+                decision = self._provider_retry.check_server_floor(original.get('model_provider'))
+            elif floor is None:
                 # An HTTP batch is still being committed, or the binding changed.
                 # Leave the original attempt and the durable budget untouched.
                 decision = ProviderRetryDecision(False, 'provider_retry_http_receipt_pending')
