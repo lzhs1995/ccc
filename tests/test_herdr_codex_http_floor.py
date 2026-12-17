@@ -422,3 +422,162 @@ class NativeHTTPFloor(unittest.TestCase):
         transport.atomic.assert_not_called()
         transport.submit_with_fallback.assert_not_called()
         self.assertFalse((self.home / 'herdr-codex-input-ledger.json').exists())
+
+    def stream_patch(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def stream_fixture(self):
+        self.turn['error'] = {'message': 'stream disconnected before completion: transport closed'}
+        log = Path(self.turn['transcript_path'])
+        log.write_text(json.dumps({'payload': {'id': self.sid}}) + '\n')
+        log.chmod(0o600)
+        stat = log.stat()
+        self.turn['signature'] = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+        endpoint = dict(session='test', socket='socket', cmux_workspace_id='workspace', cmux_surface_id='surface')
+        self.guard.config = {'endpoints': [endpoint]}
+        self.guard.guard_config = {'armed': True}
+        self.guard.scope = None
+        self.goal = {}
+        self.guard.codex_sources = {('socket', 'pane'): {'turn': self.turn, 'goal': self.goal}}
+        self.guard.codex_failed_turns = {}
+        self.guard.foreground = lambda *a: self.process
+        self.guard.cli = lambda *a: {'snapshot': {'panes': [dict(pane_id='pane', terminal_id='term')]}}
+        self.ledger = self.home / 'herdr-codex-input-ledger.json'
+        self.sent = []
+        self.wire_hook = lambda method: None
+
+        def fake_request(endpoint, server, method, params, scope, *, before_write):
+            self.wire_hook(method)
+            before_write()
+            self.sent.append((method, params['text']))
+            return self.response
+
+        self.response = {'result': {}}
+        modules = {'ccc_encrypted_recovery': SimpleNamespace(ACTIVE={}, same_session=None)}
+        self.stream_patch(patch.dict(sys.modules, modules))
+        protection = HERDR / 'guard' / 'ccc_public_protection.py'
+        if protection.exists():
+            load('ccc_public_protection', protection)
+        self.transport = load('ccc_herdr_guard', HERDR / 'guard' / 'ccc_herdr_guard.py')
+        self.stream_patch(patch.object(self.transport, 'request', fake_request))
+        self.stream_patch(patch.object(guard, 'statusline_maintenance'))
+        self.stream_patch(patch.object(guard, 'compact_store', return_value={}))
+        self.stream_patch(patch.object(guard, 'verify_original', return_value={'message': 'fixture'}))
+        self.stream_patch(patch.object(guard, 'time', SimpleNamespace(time=lambda: self.now)))
+
+    def stream_step(self):
+        row = dict(agent='codex', session='test', pane_id='pane', terminal_id='term', process_bound=True,
+                   key='socket#pane', server='server', pid=100, birth=[11, 5], native_reader_available=True,
+                   continuation_eligible=True, native_error_type='stream')
+        guard.step(self.guard, {'agents': [row]}, self.home)
+        return row
+
+    def other_floor(self, name='test'):
+        self.deadline = self.now + 45
+        other = provider.ProviderRetryStore(self.store.path, clock=lambda: self.now, jitter=lambda: 0)
+        other.observe(self.other, name, str(uuid4()), 'rate_limit', '429 Too Many Requests', self.at,
+                      server_floor=self.deadline, herdr_429=True)
+        self.original = self.store.path.read_bytes()
+
+    def test_stream_same_provider_preview_and_release_at_deadline_without_budget(self):
+        self.stream_fixture()
+        self.other_floor()
+        for self.now in (self.now, self.deadline - 0.01):
+            hold = self.stream_step()
+            self.assertEqual(hold['recovery_reason'], 'provider_retry_server_floor')
+            self.assertEqual(hold['retry_at'], self.deadline)
+            self.assertFalse(hold['continuation_eligible'])
+            self.assertFalse(self.ledger.exists())
+            self.assertFalse(self.sent)
+        self.now = self.deadline
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        self.assertEqual(self.original, self.store.path.read_bytes())
+
+    def test_stream_floor_committed_after_preview_refuses_zero_and_retries_once(self):
+        self.stream_fixture()
+        self.wire_hook = lambda method: self.other_floor()
+        row = self.stream_step()
+        self.assertEqual(row['recovery_reason'], 'provider_retry_server_floor')
+        self.assertEqual(row['retry_at'], self.deadline)
+        self.assertFalse(self.sent)
+        attempt, = json.loads(self.ledger.read_text())['attempts'].values()
+        self.assertEqual(attempt['phase'], 'prewrite_refused')
+        self.assertTrue(self.transport.retryable_zero_input(attempt))
+        self.assertNotIn('provider_retry', attempt)
+        self.wire_hook = lambda method: None
+        self.now = self.deadline
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        self.assertEqual(self.original, self.store.path.read_bytes())
+
+    def test_stream_late_floor_on_fallback_preserves_authoritative_zero(self):
+        self.stream_fixture()
+        self.response = {'error': {'code': 'agent_not_found'}}
+        self.wire_hook = lambda method: self.other_floor() if method == 'pane.send_input' else None
+        row = self.stream_step()
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        attempt, = json.loads(self.ledger.read_text())['attempts'].values()
+        self.assertTrue(self.transport.retryable_zero_input(attempt))
+        self.assertEqual(attempt['wire_subattempts'][1]['phase'], 'prewrite_refused')
+        self.assertEqual(attempt['wire_requests'], 1)
+        self.assertEqual(row['recovery_reason'], 'provider_retry_server_floor')
+        self.assertEqual(row['retry_at'], self.deadline)
+        self.assertEqual(self.original, self.store.path.read_bytes())
+
+    def test_stream_other_provider_is_independent(self):
+        self.stream_fixture()
+        self.other_floor('another')
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        self.assertEqual(self.original, self.store.path.read_bytes())
+
+    def test_stream_no_native_provider_has_no_lookup_or_budget(self):
+        self.stream_fixture()
+        self.turn.pop('model_provider')
+        with patch.object(self.store, 'check_server_floor') as lookup:
+            self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+            lookup.assert_not_called()
+        self.assertFalse(self.store.path.exists())
+
+    def test_stream_goal_resume_keeps_separate_route(self):
+        self.stream_fixture()
+        self.other_floor()
+        self.turn['native_selection_source'] = 'independent_optional_legacy_reader'
+        self.goal.update(status='blocked', session_id=self.sid, goal_id=str(uuid4()))
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertEqual(self.sent, [('agent.prompt', '/goal resume')])
+        self.assertEqual(self.original, self.store.path.read_bytes())
+
+    def test_stream_ledger_read_error_prevents_input_until_readable(self):
+        self.stream_fixture()
+        with patch.object(self.store, 'check_server_floor', side_effect=sqlite3.OperationalError('busy')):
+            self.assertEqual(self.stream_step()['recovery_reason'], 'provider_retry_ledger_unavailable')
+        self.assertFalse(self.ledger.exists())
+        self.assertFalse(self.sent)
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertFalse(self.store.path.exists())
+
+    def test_stream_read_failure_at_commit_is_safe_to_retry(self):
+        self.stream_fixture()
+        first = self.store.check_server_floor('test')
+        with patch.object(self.store, 'check_server_floor', side_effect=[first, sqlite3.OperationalError('busy')]):
+            self.assertEqual(self.stream_step()['recovery_reason'], 'provider_retry_ledger_unavailable')
+        self.assertFalse(self.sent)
+        attempt, = json.loads(self.ledger.read_text())['attempts'].values()
+        self.assertTrue(self.transport.retryable_zero_input(attempt))
+        self.now += 2
+        self.assertEqual(self.stream_step()['submit_phase'], 'submitted')
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        self.assertFalse(self.store.path.exists())
+
+    def test_stream_unknown_stays_consumed_after_deadline(self):
+        self.stream_fixture()
+        self.response = {'error': {'code': 'unknown'}}
+        self.assertEqual(self.stream_step()['submit_phase'], 'write_unknown')
+        self.other_floor()
+        self.now = self.deadline + 1
+        self.assertEqual(self.stream_step()['submit_phase'], 'pending')
+        self.assertEqual(self.sent, [('agent.prompt', 'fixture')])
+        self.assertEqual(self.original, self.store.path.read_bytes())

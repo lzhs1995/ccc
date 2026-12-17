@@ -586,6 +586,22 @@ class ProviderRetryStore:
             return {'identity': key, 'provider': provider, 'stamp': stamp,
                     'error_type': error_type, **({'herdr_429': True} if herdr_429 else {})}
 
+    def check_server_floor(self, provider):
+        """Read a committed server deadline without opening or consuming an episode."""
+        if not isinstance(provider, str) or not provider.strip():
+            return ProviderRetryDecision(True, 'provider_retry_ready')
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            return ProviderRetryDecision(True, 'provider_retry_ready')
+        with closing(sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True, timeout=.05)) as db:
+            # Empty or pre-migration ledgers have no server deadlines yet.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='server_floors'").fetchone():
+                row = db.execute('SELECT until FROM server_floors WHERE provider=?', (provider,)).fetchone()
+                if row and math.isfinite(row[0]) and row[0] > 0 and self.clock() < row[0]:
+                    return ProviderRetryDecision(False, 'provider_retry_server_floor', row[0])
+        return ProviderRetryDecision(True, 'provider_retry_ready')
+
     def reserve(self, evidence, attempt):
         """Atomically consume one remedy and serialize same-provider attempts."""
         if not attempt:

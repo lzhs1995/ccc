@@ -106,6 +106,48 @@ class OuterRetry(unittest.TestCase):
         return self.owner._provider_retry_gate(self.target, self.runtime, self.state if state else None,
                                                attempt=attempt, dry_run=attempt is None)
 
+    def ordinary_disconnect(self):
+        self.turn.update(model_provider='fixture', kind='task_complete',
+                         error={'message': 'stream disconnected before completion: network error'})
+        self.state = SimpleNamespace(error_type='stream', message_kind='codex')
+
+    def other_deadline(self):
+        cutoff = self.now + 45
+        writer = self.retry.ProviderRetryStore(self.store.path, clock=lambda: self.now)
+        writer.observe(str(uuid4()), 'fixture', str(uuid4()), 'rate_limit', '429 Too Many Requests',
+                       self.at, server_floor=cutoff, herdr_429=True)
+        return cutoff
+
+    def test_stream_observes_late_floor_without_using_a_budget(self):
+        self.ordinary_disconnect()
+        self.assertTrue(self.check())
+        self.assertFalse(self.store.path.exists())
+        cutoff = self.other_deadline()
+        before = self.store.path.read_bytes()
+        self.assertFalse(self.check('same-attempt'))
+        self.assertEqual(self.runtime.provider_retry_status['retry_at'], cutoff)
+        self.assertEqual(self.runtime.provider_retry_status['reason_code'], 'provider_retry_server_floor')
+        self.now = cutoff - .001
+        self.assertFalse(self.check())
+        self.now = cutoff
+        self.assertTrue(self.check('same-attempt'))
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_stream_no_unrelated_provider_or_unknown_binding_hold(self):
+        self.ordinary_disconnect()
+        self.other_deadline()
+        self.turn['model_provider'] = 'different'
+        self.assertTrue(self.check())
+        self.turn.pop('model_provider')
+        self.assertTrue(self.check())
+
+    def test_stream_busy_ledger_does_not_authorize_input(self):
+        self.ordinary_disconnect()
+        with patch.object(self.store, 'check_server_floor', side_effect=sqlite3.OperationalError('busy')):
+            self.assertFalse(self.check('same-attempt'))
+        self.assertEqual(self.runtime.provider_retry_status['reason_code'], 'provider_retry_ledger_unavailable')
+        self.assertTrue(self.check('same-attempt'))
+
     def test_queue_with_only_native_429_status_observes_wire_floor(self):
         self.turn['error']['message'] = 'busy'
         rows = self.path.read_text().splitlines()

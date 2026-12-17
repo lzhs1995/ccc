@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.15
+
+- Respect already-committed same-provider server retry deadlines (`server_floors`) for ordinary Codex `stream` disconnects via read-only `check_server_floor()` across both `cmux` and `Herdr` guards (`ccc_provider_retry`, `cmux_codex_watch`, `ccc_herdr_codex`), revalidating during preview, pre-write, and fallback without opening or consuming retry budgets (eliminating early stream sends during active `Retry-After` windows while leaving Goal, queue, compaction, AGY, and unrelated providers unchanged).
+- Verify phase-absent B50 short-check `OK` replies in `ccc_private_check` strictly when backed by a closed `simple_history`, exact matching native completed mirror (`id`, `turn_id`, `session_id`, `status == "completed"`, single `"OK"`), and error-free `task_complete`, while retaining the legacy `final_answer` path.
+
 ## 0.3.14
 
 - Support loopback upstream HTTP `409` continuation and unify native `429` short-message / `Retry-After` handling across both `cmux` and `Herdr` Codex guards (`cmux_codex_watch`, `ccc_provider_retry`, `ccc_codex_queue`, `ccc_codex_goal`, `ccc_observation`, `ccc_private_check`, `ccc_herdr_codex`, `ccc_recovery_progress`, `ccc_recovery_progress_runtime`):

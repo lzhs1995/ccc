@@ -162,6 +162,92 @@ class PublicCmuxRetryTests(unittest.TestCase):
         self.assertEqual(len(self.client.sent), 1)
         self.assertFalse(self.db.exists())
 
+    def install_peer_floor(self):
+        self.daemon._provider_retry.observe('peer', 'example', 'other-turn', 'rate_limit',
+                                            ERRORS['rate_limit'], self.now, server_floor=self.now + 45)
+
+    def test_stream_waits_for_peer_deadline_without_reserving(self):
+        self.turn['error'] = {'message': ERRORS['stream']}
+        self.prepare(error='stream')
+        self.install_peer_floor()
+        self.cycle()
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.runtime.send_attempt_id, '')
+        self.assertEqual(self.runtime.provider_retry_status['retry_at'], self.now + 45)
+        self.now += 44
+        self.cycle()
+        self.assertEqual(self.client.sent, [])
+        self.now += 1
+        self.cycle()
+        self.cycle()
+        self.assertEqual([x[-1] for x in self.client.sent], [core.MESSAGE])
+        self.assert_count(0)
+        self.probe.assert_not_called()
+
+    def test_stream_checks_peer_deadline_inside_input_lock(self):
+        from contextlib import contextmanager
+        message = 'Connection failed: error sending request'
+        self.turn['error'] = {'message': message, 'codex_error_info': 'other'}
+        self.prepare(error=message)
+        lock = core.workspace_input_lock
+
+        @contextmanager
+        def late_deadline(*args, **kwargs):
+            with lock(*args, **kwargs):
+                self.assertEqual(self.runtime.delivery_status, 'sending')
+                self.install_peer_floor()
+                yield
+
+        with patch.object(core, 'workspace_input_lock', late_deadline):
+            self.cycle()
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.runtime.delivery_status, 'cancelled')
+        self.assertEqual(self.runtime.provider_retry_status['reason_code'], 'provider_retry_server_floor')
+        self.now += 45
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.client.sent), 1)
+        self.assert_count(0)
+        self.probe.assert_not_called()
+
+    def test_stream_ignores_other_provider_deadline(self):
+        self.turn.update(error={'message': ERRORS['stream']}, model_provider='independent')
+        self.prepare(error='stream')
+        self.install_peer_floor()
+        self.cycle()
+        self.assertEqual(len(self.client.sent), 1)
+        self.assert_count(0)
+        self.probe.assert_not_called()
+
+    def test_stream_missing_provider_preserves_original_route(self):
+        self.turn.pop('model_provider')
+        self.turn['error'] = {'message': ERRORS['stream']}
+        self.prepare(error='stream')
+        self.install_peer_floor()
+        self.cycle()
+        self.assertEqual(len(self.client.sent), 1)
+        self.assert_count(0)
+        self.probe.assert_not_called()
+
+    def test_stream_requires_no_ledger_creation(self):
+        self.turn['error'] = {'message': ERRORS['stream']}
+        self.prepare(error='stream')
+        self.cycle()
+        self.assertEqual(len(self.client.sent), 1)
+        self.assertFalse(self.db.exists())
+        self.probe.assert_not_called()
+
+    def test_stream_ledger_unavailable_holds_without_reserving(self):
+        self.turn['error'] = {'message': ERRORS['stream']}
+        self.prepare(error='stream')
+        with patch.object(self.daemon._provider_retry, 'check_server_floor', side_effect=sqlite3.OperationalError):
+            self.cycle()
+        self.assertEqual(self.client.sent, [])
+        self.assertEqual(self.runtime.send_attempt_id, '')
+        self.assertEqual(self.runtime.provider_retry_status['reason_code'], 'provider_retry_ledger_unavailable')
+        self.assertFalse(self.db.exists())
+        self.probe.assert_not_called()
+
     def test_non_429_never_calls_probe(self):
         self.turn['error'] = {'message': ERRORS['high_demand']}
         self.prepare(error='high_demand')

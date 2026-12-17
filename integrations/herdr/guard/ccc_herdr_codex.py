@@ -2008,6 +2008,20 @@ def _rate_limit_ready(guard, endpoint, turn, process, row, old, *, error_type='r
     return True
 
 
+def _stream_floor_ready(guard, provider, row):
+    """Ordinary stream failures only inherit an existing provider deadline."""
+    try:
+        decision = guard.codex_provider_retry.check_server_floor(provider)
+    except (AttributeError, OSError, ValueError, TypeError, RuntimeError, sqlite3.Error):
+        row.update(continuation_eligible=False, recovery_reason='provider_retry_ledger_unavailable')
+        return False
+    if not decision.allowed:
+        row.update(continuation_eligible=False, recovery_reason=decision.reason_code,
+                   retry_at=decision.retry_at)
+        return False
+    return True
+
+
 def persist_ledger(path, ledger, row):
     """A persistence fault holds input on this row without discarding the fleet."""
     import ccc_herdr_guard as transport
@@ -2252,6 +2266,14 @@ def step(guard, snapshot, state):
             if (not compact_continue and error_type in {'rate_limit', LOCAL_UPSTREAM_409}
                     and not _rate_limit_ready(guard, endpoint, turn, native, row, old, error_type=error_type)):
                 continue
+            stream_provider = None
+            if (error_type == 'stream' and route == 'continue' and not compact_continue
+                    and turn.get('kind') == 'task_complete' and isinstance(turn.get('error'), dict)):
+                provider = turn.get('model_provider')
+                if isinstance(provider, str) and provider.strip():
+                    stream_provider = provider
+                    if not _stream_floor_ready(guard, stream_provider, row):
+                        continue
             interval = max(1.0, float(config.get('send_interval_sec', 1)))
             now_ts = time.time()
             if (route == 'goal_resume' and turn.get('error') is None
@@ -2312,6 +2334,9 @@ def step(guard, snapshot, state):
                     raise ValueError('Original completed-request source changed before input')
                 if fence(turn) != original_fence:
                     raise ValueError('Original native EOF fence changed before input')
+                # Both the first wire and a proven zero-input fallback revalidate here.
+                if stream_provider and not _stream_floor_ready(guard, stream_provider, row):
+                    raise ValueError(row['recovery_reason'])
             def before_write():
                 nonlocal repair, provider_reservation_started, before_write_complete, followup_base_operations
                 revalidate()
@@ -2383,7 +2408,10 @@ def step(guard, snapshot, state):
                 attempt.update(phase='submitted', submitted_at=time.time())
             transport.atomic(path, ledger)
             row.update(continuation_eligible=False, submit_phase=attempt['phase'],
-                       recovery_reason='original_codex_' + route + '_submission', send_count=len(related) + 1)
+                       recovery_reason=attempt.get('fallback_refused_reason')
+                       if stream_provider and attempt.get('fallback_refused_reason') in {
+                           'provider_retry_server_floor', 'provider_retry_ledger_unavailable'}
+                       else 'original_codex_' + route + '_submission', send_count=len(related) + 1)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, StopIteration, ImportError, sqlite3.Error, subprocess.SubprocessError) as error:
             if key in attempts:
                 attempt = attempts[key]
