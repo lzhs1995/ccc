@@ -54,6 +54,70 @@ def codex_footer_after_prompt(lines):
                 or (first.startswith(('~/', '/')) and ' · ' in first))
 
 
+_QUEUE_TITLE = re.compile(
+    r'•\s+(?:queued\s+follow-?up\s+inputs?|messages?\s+to\s+be\s+submitted'
+    r'(?:\s+after\s+next\s+tool\s+call)?(?:\s+\(press esc to interrupt and send immediately\))?)', re.I)
+_QUEUE_HINT = re.compile(r'(?:alt|⌥)\s*\+?\s*(?:up|↑)\s+(?:to\s+)?edit last queued message', re.I)
+
+
+def queue_header_rows(lines):
+    """Return the start and exclusive end of each complete native header."""
+    for start, line in enumerate(lines):
+        if not line.strip().startswith('•'):
+            continue
+        for stop in range(start + 1, min(len(lines), start + 3) + 1):
+            if not lines[stop - 1].strip():
+                break
+            if (stop < len(lines) and lines[stop].strip().startswith('↳')
+                    and _QUEUE_TITLE.fullmatch(' '.join(' '.join(lines[start:stop]).split()))):
+                yield start, stop
+                break
+
+
+class QueueDraftChanged(Exception):
+    """The composer ceased to be the draft created by this attempt."""
+
+
+def queue_frame(grid, kind, row, message):
+    """Input authority requires one whole entry, then one whole composer."""
+    closed = dict(empty=False, draft='', queued=[], editable=False)
+    if (row is None or not grid.cursor.visible or grid.raw.get('full') is False
+            or not message or any(c in message for c in '\r\n\t')):
+        return closed
+    below = list(grid.lines[row + 1:])
+    if below and below[0] == '─' * grid.columns:
+        below.pop(0)
+        if not below or not below[0].strip():
+            return closed
+        below[0] = re.sub(r'^( *gpt-[a-zA-Z0-9._-]+) default(?= +·|$)', r'\1', below[0], flags=re.I)
+    elif sum(bool(line.strip()) for line in below) != 1:
+        # Without a border, a second line might be a user's continuation.
+        return closed
+    if not codex_footer_after_prompt(below):
+        return closed
+    lines = grid.lines[:row]
+    headers = list(queue_header_rows(lines))
+    arrows = [i for i, line in enumerate(lines) if line.strip().startswith('↳')]
+    if headers or arrows:
+        if kind != 'empty' or len(headers) != 1 or len(arrows) != 1:
+            return closed
+        _, stop = headers[0]
+        entry = arrows[0]
+        if (entry != stop or lines[entry].strip() != '↳ ' + message or entry + 1 >= row
+                or not _QUEUE_HINT.fullmatch(lines[entry + 1].strip())):
+            return closed
+        return dict(empty=True, draft='', queued=[message], editable=True)
+    if (kind != 'composer_busy' or grid.lines[row] not in ('› ' + message, '» ' + message)
+            or grid.cursor.column != 2 + sum(2 if ord(c) > 127 else 1 for c in message)):
+        return closed
+    for span in grid.spans:
+        if span.row == row and span.text.strip():
+            style = grid.style(span.style_id)
+            if style.get('faint') or style.get('invisible') or span.column + span.cell_width > grid.cursor.column:
+                return closed
+    return dict(empty=False, draft=message, queued=[], editable=False)
+
+
 def epoch(value):
     return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
 
@@ -1133,7 +1197,7 @@ class QueueRecovery:
 
     def has_pending_draft(self, sid):
         with self.lock:
-            return bool(self.attempts and any(r.get("surface_id") == sid and r.get("phase") in {"edited", "unconfirmed"}
+            return bool(self.attempts and any(r.get("surface_id") == sid and r.get("phase") == "edited"
                                              for r in self.attempts.values()))
 
     def recover(self, target, runtime, *, read_view, edit_queued, enter, authorized, check_turn=None):
@@ -1156,50 +1220,55 @@ class QueueRecovery:
                 previous = self.attempts.get(key)
             if previous and previous.get("compact_proof") != evidence.get("compact_proof"):
                 return ""
-            if previous and previous["phase"] != "edit_refused":
-                # An acknowledged edit with no Enter attempted can be finished
-                # from its exact draft. A lost Enter acknowledgement cannot.
-                if previous["phase"] in {"edited", "unconfirmed"}:
-                    view = read_view()
-                    if (not view.get("busy") and not view.get("queued") and view.get("draft") == self.message
-                            and authorized() and self.evidence(target) == evidence
-                            and (check_turn is None or check_turn(evidence))):
-                        record = previous
-                        self.write_attempt(key, {**record, "phase": "submitting"})
-                        if enter() is False:
-                            self.write_attempt(key, record)
-                            return "queue_recovery_unconfirmed"
-                        self.write_attempt(key, {**record, "phase": "submitted", "submitted_at": time.time()})
-                        return "queue_recovery_submitted"
-                return "queue_recovery_unconfirmed" if previous["phase"] != "submitted" else ""
-            view = read_view()
-            if (not view.get("empty") or view.get("busy") or not view.get("editable")
-                    or view.get("queued") != [self.message] or not authorized()):
-                return ""
-            if self.evidence(target) != evidence or (check_turn is not None and not check_turn(evidence)):
-                return ""
-            record = {"surface_id": sid, "workspace_id": target["workspace_id"],
-                      **evidence, "phase": "editing", "at": time.time()}
-            self.write_attempt(key, record)
-            # Only an explicit pre-I/O refusal can release a key. Exceptions
-            # still retain the editing/submitting record across restarts.
-            if edit_queued() is False:
-                self.write_attempt(key, {**record, "phase": "edit_refused"})
-                return ""
-            self.write_attempt(key, {**record, "phase": "edited"})
-            time.sleep(0.15)
-            view = read_view()
-            if (view.get("busy") or view.get("queued") or view.get("draft") != self.message
-                    or not authorized() or self.evidence(target) != evidence
-                    or (check_turn is not None and not check_turn(evidence))):
-                self.write_attempt(key, {**record, "phase": "unconfirmed"})
+            message = self.message
+
+            def valid():
+                return self.evidence(target) == evidence and (check_turn is None or check_turn(evidence))
+
+            if previous and (previous.get('workspace_id') != target['workspace_id']
+                             or previous.get('signature') != evidence.get('signature')):
                 return "queue_recovery_unconfirmed"
-            self.write_attempt(key, {**record, "phase": "submitting"})
+            if previous and previous.get('message', self.message) != message:
+                return "queue_recovery_unconfirmed"
+            if previous and previous['phase'] not in {'edit_refused', 'edited'}:
+                # Legacy unconfirmed records cannot prove continuous ownership.
+                return "" if previous['phase'] == 'submitted' else "queue_recovery_unconfirmed"
+            if previous and previous['phase'] == 'edited':
+                record = previous
+            else:
+                view = read_view()
+                if (not view.get('empty') or view.get('busy') or not view.get('editable')
+                        or view.get('queued') != [message] or not authorized() or not valid()):
+                    return ""
+                record = {"surface_id": sid, "workspace_id": target["workspace_id"],
+                          **evidence, "message": message, "phase": "editing", "at": time.time()}
+                self.write_attempt(key, record)
+                if edit_queued() is False:
+                    # Only a proven refusal before input can release Edit.
+                    self.write_attempt(key, {**record, 'phase': 'edit_refused'})
+                    return ""
+                self.write_attempt(key, {**record, 'phase': 'edited'})
+                time.sleep(0.15)
+            view = read_view()
+            if view.get('queued') or view.get('draft') != message:
+                # Once an unrelated draft is observed, matching text later is
+                # insufficient evidence of ownership, including across restart.
+                self.write_attempt(key, {**record, 'phase': 'draft_changed'})
+                return "queue_recovery_unconfirmed"
+            if view.get('busy') or not authorized() or not valid():
+                return "queue_recovery_unconfirmed"
+            self.write_attempt(key, {**record, 'phase': 'submitting'})
             if enter() is False:
-                self.write_attempt(key, {**record, "phase": "edited"})
+                # The final guard refused before I/O. No exceptions or lost
+                # acknowledgements reach this path.
+                self.write_attempt(key, {**record, 'phase': 'edited'})
                 return "queue_recovery_unconfirmed"
-            self.write_attempt(key, {**record, "phase": "submitted", "submitted_at": time.time()})
+            self.write_attempt(key, {**record, 'phase': 'submitted', 'submitted_at': time.time()})
             return "queue_recovery_submitted"
+        except QueueDraftChanged:
+            if 'record' in locals():
+                self.write_attempt(key, {**record, 'phase': 'draft_changed'})
+            return 'queue_recovery_unconfirmed'
         except Exception:
             # Do not repeat a potentially delivered key. The pre-written record
             # survives both transport uncertainty and daemon restarts.

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.17
+
+- Harden Codex stranded-queue edit and submit boundaries across standalone `cmux`, embedded Herdr runtime, and paired runtime (`ccc_codex_queue`, `cmux_codex_watch`):
+  - Add strict `queue_header_rows()` and `queue_frame()` validation requiring a single complete queued entry, an explicit native edit hint (`alt/⌥ + up/↑ to edit last queued message`) directly following the entry, full single-line composer draft, exact cursor column, and recognized footer (failing closed on multi-line queued drafts or Codex `0.177.3` queues without an edit hint).
+  - Permanently retire attempts whose composer draft diverges (`draft_changed` via `QueueDraftChanged`) across restarts, stop reclaiming legacy `unconfirmed` records, keep lost Enter acknowledgements in `submitting` without replay, and only release `Edit` on a proven pre-I/O refusal (`edit_refused`).
+  - Enforce shared `server_floors` / provider deadlines for standalone loopback `409` queued recovery, re-inspect the entire composer immediately before sending keys, and bind paired `_provider_retry_gate(..., queue_origin=...)` to the original native turn before reserving `Enter` so session-ID switches never charge the new SID's budget.
+  - Add `tests/test_codex_queue_boundaries.py` covering both root and embedded runtime layouts with real temporary ledgers.
+
 ## 0.3.16
 
 - Extend conversation-only remote compaction cooldown continuation (`compaction_cooldown`, 1–3600 s per-session wait) to recognize exact proxy DNS (`proxyconnect tcp: dial tcp: lookup <dns>: no such host`) and same-upstream SOCKS EOF (`socks connect tcp <ipv4>:<port>-><upstream>:443: EOF`) failures across both `Herdr` and standalone `cmux` guards (`ccc_provider_retry`, `ccc_herdr_codex`, `cmux_codex_watch`, `ccc_codex_queue`):

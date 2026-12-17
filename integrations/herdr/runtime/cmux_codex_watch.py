@@ -55,7 +55,7 @@ import claude_provider_legacy_migration as provider_migration
 import ccc_observation as observation_health
 import ccc_claude_closeout as supervisor_closeout
 import ccc_network_client as network_health
-from ccc_codex_queue import codex_footer_after_prompt
+from ccc_codex_queue import QueueDraftChanged, codex_footer_after_prompt, queue_frame, queue_header_rows
 from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery, native_retry_status_kind
 from ccc_native_processes import (
     NativeProcessIndex, display_identity_matches, display_process,
@@ -10164,7 +10164,8 @@ class WatchDaemon:
         """Retry observation outages without changing authorization or delivery."""
         return observation_health.transient_observation_error(exc)
 
-    def _provider_retry_gate(self, target, runtime, state, *, attempt=None, dry_run=False):
+    def _provider_retry_gate(self, target, runtime, state, *, attempt=None, dry_run=False,
+                             queue_origin=None):
         """One persistent budget for plain, goal and queue error remedies."""
         from ccc_provider_retry import ProviderRetryDecision, ProviderRetryEvidenceError
         runtime.provider_retry_status = {}
@@ -10175,6 +10176,14 @@ class WatchDaemon:
         original = turn
         if not turn or turn.get('kind') == 'unknown':
             original = self._current_blocked_goal(target) or turn
+        if queue_origin is not None:
+            # Bind this read too. The process may have changed between the
+            # caller's last check and the reservation in this method.
+            first, evidence = queue_origin
+            if (turn != first or any(original.get(k) != evidence.get(k) for k in
+                    ('session_id', 'pid', 'process_start', 'turn_id'))
+                    or original.get('at') != evidence.get('completed_at')):
+                return False
         error = original.get('error')
         message = str(error.get('message') or '') if isinstance(error, dict) else ''
         error_type = self._resolved_native_error(target, original)
@@ -10321,26 +10330,15 @@ class WatchDaemon:
         def view():
             grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
             kind, row = _composer_status(grid)
-            lines = grid.lines[:row] if row is not None else grid.lines
-            headers = [i for i in range(len(lines)) if _queue_header_end(lines, i) is not None]
-            tail = lines[headers[-1]:] if headers else []
-            queued = [text.strip()[1:].strip() for text in tail if text.strip().startswith("↳")]
-            draft = ""
-            if row is not None:
-                spans = sorted((s for s in grid.spans if s.row == row and not grid.style(s.style_id).get("faint", False)), key=lambda s: s.column)
-                entered = [s for s in spans if 2 <= s.column < grid.cursor.column]
-                trailing = [s for s in spans if s.column >= grid.cursor.column]
-                if (all(s.column + s.cell_width <= grid.cursor.column for s in entered)
-                        and all(not s.text.strip() or _is_spinner_overlay_span(grid, s) for s in trailing)):
-                    draft = "".join(s.text for s in entered)
+            checked = queue_frame(grid, kind, row, queue_message)
+            headers = [i for i, _ in queue_header_rows(grid.lines[:row])]
             error = None
             if row is not None:
                 error, _, _ = _codex_error_scan(
                     grid, row, content_end=headers[-1] if headers else row)
             current_provider_block = (error is not None and not error.superseded
                                       and error.error_type in PROVIDER_BLOCKED)
-            return {"empty": kind == "empty", "draft": draft, "queued": queued,
-                    "editable": any("edit last queued message" in x and ("⌥" in x or "alt" in x.lower()) for x in tail),
+            return {**checked,
                     "busy": current_provider_block
                             or _menu_present(grid.lines) or _working_present(grid.lines)
                             or any(re.search(r"^[•●]?\s*Reconnecting\.{3}", x.strip()) for x in grid.lines)}
@@ -10360,9 +10358,15 @@ class WatchDaemon:
             return allowed and (not private_check or (
                 self._active_send_target(target) is not None and generation == self._config_mtime_ns))
 
+        def budget(*, preview=False):
+            return self._provider_retry_gate(target, runtime, None, attempt=provider_attempt,
+                                             dry_run=preview, queue_origin=(initial_turn, initial_evidence))
+
         def guarded_key(send, *, editing=False):
             def own_view():
                 checked = view()
+                if not editing and (checked.get('queued') or checked.get('draft') != queue_message):
+                    raise QueueDraftChanged()
                 expected = (checked.get("empty") and checked.get("editable")
                             and checked.get("queued") == [queue_message] if editing else
                             not checked.get("queued") and checked.get("draft") == queue_message)
@@ -10370,12 +10374,16 @@ class WatchDaemon:
 
             with workspace_input_lock(self.config_path, target["workspace_id"], shared=True):
                 if not authorized():
-                    raise CmuxError("workspace input no longer authorized")
-                if not self._provider_retry_gate(target, runtime, None, attempt=provider_attempt):
-                    raise CmuxError("provider retry cooldown or budget blocks queue input")
+                    return False
+                if (queue_evidence() != initial_evidence
+                        or (self.codex_queue_recovery.current_turn(target) or {}) != initial_turn
+                        or not budget(preview=True)):
+                    return False
                 if private_check:
                     if not own_view() or not authorized():
-                        raise CmuxError("原短检查队列或输入授权已改变；未发送按键")
+                        if editing:
+                            return False
+                        raise QueueDraftChanged()
                     generation = self._config_mtime_ns
                     tree = client.fresh_tree() if isinstance(client, SnapshotClient) else client.tree()
                     located = find_main_surface(tree, target["surface_id"])
@@ -10388,13 +10396,18 @@ class WatchDaemon:
                                 self.codex_queue_recovery.current_turn(target))
                             or self._active_send_target(target) is None or generation != self._config_mtime_ns
                             or not self.private_checks.snapshot_current(private_snapshot)):
-                        raise CmuxError("原短检查来源、位置或草稿已改变；未发送按键")
+                        if editing:
+                            return False
+                        raise QueueDraftChanged()
                 base = client.client if isinstance(client, SnapshotClient) else client
                 original_turn = self.codex_queue_recovery.current_turn(target)
                 original_evidence = queue_evidence()
+                if original_evidence != initial_evidence or (original_turn or {}) != initial_turn:
+                    return False
+
                 def connected_check():
                     if (not original_evidence or not authorized()
-                            or not self._provider_retry_gate(target, runtime, None, attempt=provider_attempt)
+                            or not budget(preview=True)
                             or queue_evidence() != original_evidence
                             or self.codex_queue_recovery.current_turn(target) != original_turn):
                         return False
@@ -10405,20 +10418,32 @@ class WatchDaemon:
                             or is_dock_surface(tree, target['surface_id']) or not own_view()):
                         return False
                     return (queue_evidence() == original_evidence
-                            and self._provider_retry_gate(target, runtime, None, attempt=provider_attempt)
+                            and budget(preview=editing)
                             and self.codex_queue_recovery.current_turn(target) == original_turn
                             and self._active_send_target(target) is not None and current(fresh=True)
                             and generation == self._config_mtime_ns
                             and self.config.get('mode') == 'armed' and not self.config.get('global_paused')
-                            and (not private_check or self.private_checks.snapshot_current(private_snapshot)))
+                            and (not private_check or self.private_checks.snapshot_current(private_snapshot))
+                            and own_view())
                 if isinstance(base, CmuxClient):
-                    with base.input_guard(connected_check):
-                        send()
+                    try:
+                        with base.input_guard(connected_check):
+                            send()
+                    except InputNotSentError:
+                        # A transport-certified pre-write refusal is distinct
+                        # from a changed draft or an ambiguous write.
+                        return False
                 else:
-                    if not original_evidence or not own_view() or not authorized():
+                    if (not original_evidence or not authorized() or queue_evidence() != initial_evidence
+                            or (self.codex_queue_recovery.current_turn(target) or {}) != initial_turn or not own_view()
+                            or not budget(preview=editing) or not own_view()):
+                        if editing:
+                            return False
                         raise CmuxError("原队列证据或输入授权已改变；未发送按键")
                     send()
+                return True
 
+        initial_turn = self.codex_queue_recovery.current_turn(target) or {}
         initial_evidence = queue_evidence()
         if not initial_evidence:
             # The caller records this returned state after reconciliation.
@@ -10432,7 +10457,7 @@ class WatchDaemon:
                          ('session_id', 'pid', 'process_start', 'completed_at', 'turn_id')}
         provider_attempt = 'queue:' + hashlib.sha256(json.dumps(
             [target['surface_id'], provider_turn], sort_keys=True).encode()).hexdigest()
-        if not self._provider_retry_gate(target, runtime, None, attempt=provider_attempt, dry_run=True):
+        if not budget(preview=True):
             queue_evidence()
             return queue_blocker or state
         outcome = self.codex_queue_recovery.recover(
