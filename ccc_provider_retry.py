@@ -56,8 +56,24 @@ BUDGET_POOL_SENTENCE = 'budgetpoolquotahasbeenexhausted.'
 BUDGET_POOL_BANNER_RE = re.compile(r'unexpectedstatus(?:code)?[:=]?402paymentrequired:' + re.escape(BUDGET_POOL_SENTENCE))
 
 
+# Both names must be DNS hostnames. No userinfo, port, query or path alternatives.
+_DNS_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+_DNS_NAME = rf'(?=[a-z0-9.-]{{1,253}}(?:/|:))(?:{_DNS_LABEL}\.)+[a-z]{{2,63}}'
+# Fold only the case-insensitive parts. The URL path must match at its own position.
+_RESPONSE_ENDPOINT = r'(?-i:/v1/responses)'
+_PROXY_DNS_LAST = (r'(?:[a-z0-9][a-z0-9._-]{0,127}:)?post"https://'
+                   + _DNS_NAME + _RESPONSE_ENDPOINT + r'":proxyconnecttcp:dialtcp:lookup'
+                   + _DNS_NAME + r':nosuchhost')
+
+
+_PROXY_SOCKS_LAST = (r'(?:[a-z0-9][a-z0-9._-]{0,127}:)?post"https://(?P<upstream>'
+                     + _DNS_NAME + ')' + _RESPONSE_ENDPOINT + r'":socksconnecttcp'
+                     r'(?P<ipv4>[0-9]{1,3}(?:\.[0-9]{1,3}){3}):(?P<port>[1-9][0-9]{0,4})'
+                     r'->(?P=upstream):443:eof')
+
+
 def compaction_cooldown_seconds(message):
-    """Recognize only the measured conversation-only no-summary cooldown.
+    """Recognize only the conversation-only no-summary or exact proxy transport cooldown.
 
     Require the complete native remote-compact envelope with null code/param.
     Extra fields, status wrappers, duplicate keys and other causes fail closed.
@@ -65,9 +81,9 @@ def compaction_cooldown_seconds(message):
     """
     if not isinstance(message, str) or len(message) > 8192:
         return None
-    compact = re.sub(r'\s+', '', message).lower().lstrip('■⚠└')
+    compact = re.sub(r'\s+', '', message).lstrip('■⚠└')
     prefix = 'errorrunningremotecompacttask:'
-    if not compact.startswith(prefix):
+    if not compact.lower().startswith(prefix):
         return None
     def unique_object(pairs):
         result = {}
@@ -78,7 +94,7 @@ def compaction_cooldown_seconds(message):
         return result
     try:
         payload = json.loads(compact[len(prefix):], object_pairs_hook=unique_object)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     error = payload.get('error') if isinstance(payload, dict) else None
     if (not isinstance(error, dict) or set(payload) != {'error'}
@@ -90,14 +106,23 @@ def compaction_cooldown_seconds(message):
     match = re.fullmatch(
         r'compaction:[a-z0-9][a-z0-9._:/-]{0,199}'
         r'failedtosummarisethisconversation[1-9]\d{0,5}timesinarow'
-        r'\(last:themodelwrotenosummary\);magpiedoesn\'taskitagainfor'
-        r'(?:(\d{1,3})m)?(\d{1,2})s,'
+        r'\(last:(?:themodelwrotenosummary|' + _PROXY_DNS_LAST + '|' + _PROXY_SOCKS_LAST + r')\);'
+        r'magpiedoesn\'taskitagainfor'
+        r'(?:(?P<minutes>[0-9]{1,3})m)?(?P<seconds>[0-9]{1,2})s,'
         r'soacompactionthatcan\'tsucceedisn\'tpaidforoverandover\.'
         r'pickanothermodelforthisconversation,oragroupwhosecompactionrulesendsittoonethatanswers',
-        error['message'])
-    if not match or int(match[2]) >= 60:
+        error['message'], flags=re.IGNORECASE | re.ASCII)
+    if not match or int(match['seconds']) >= 60:
         return None
-    seconds = int(match[1] or 0) * 60 + int(match[2])
+    if match['ipv4']:
+        import ipaddress
+        try:
+            ipaddress.IPv4Address(match['ipv4'])
+        except ValueError:
+            return None
+        if int(match['port']) > 65535:
+            return None
+    seconds = int(match['minutes'] or 0) * 60 + int(match['seconds'])
     return seconds if 0 < seconds <= 3600 else None
 
 
@@ -222,9 +247,21 @@ def native_failure_veto(error):
     """Recheck original HTTP evidence even if an older Goal reports a stream error."""
     if not isinstance(error, dict):
         return None
-    for code in _response_statuses(error):
+    statuses = _response_statuses(error)
+    for code in statuses:
         if str(code) in ('401', '403', '413'):
             return 'http_' + str(code)
+    # A remote compact cooldown is valid only without contrary HTTP evidence.
+    # Some app-server releases expose transport details under different names.
+    if compaction_cooldown_seconds(error.get('message')) is not None:
+        if statuses:
+            return 'http_400' if 400 in statuses else 'provider_error_unknown'
+        for key in ('codex_error_info', 'codexErrorInfo'):
+            info = error.get(key)
+            if isinstance(info, dict) and any(
+                    isinstance(detail, dict) and ('http_status_code' in detail or 'httpStatusCode' in detail)
+                    for detail in (info, *info.values())):
+                return 'provider_error_unknown'
     return _hard_failure(re.sub(r'\s+', '', str(error.get('message') or '')).lower())
 
 

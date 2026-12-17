@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.16
+
+- Extend conversation-only remote compaction cooldown continuation (`compaction_cooldown`, 1–3600 s per-session wait) to recognize exact proxy DNS (`proxyconnect tcp: dial tcp: lookup <dns>: no such host`) and same-upstream SOCKS EOF (`socks connect tcp <ipv4>:<port>-><upstream>:443: EOF`) failures across both `Herdr` and standalone `cmux` guards (`ccc_provider_retry`, `ccc_herdr_codex`, `cmux_codex_watch`, `ccc_codex_queue`):
+  - Enforce case-sensitive `/v1/responses` endpoint matching independent of model names, valid IPv4/port/443 upstream matching for SOCKS EOF, recursion-safe JSON envelope parsing, and fail-closed `native_failure_veto` whenever contrary HTTP status evidence (`http_status_code` / `httpStatusCode`, including streaming connection/disconnect errors) is present.
+  - Honor `compaction_cooldown` preview/budget pacing in `ccc_herdr_codex` without consuming retry attempts before deadline expiry or blocking unrelated sessions.
+  - Align standalone `cmux` watcher and queue recovery (`cmux_codex_watch`, `ccc_codex_queue`) with official Apple Silicon / Intel Darwin `codex` binary argv names (`CODEX_NATIVE_NAMES`), Codex `0.177.3` composer borders, default model status, and `/goal resume` command-hint verification, plus original-writer `compact_blocked_goal()` fallback when native compaction failures omit a `Turn error` log and post-paste `before_enter` re-verification.
+
 ## 0.3.15
 
 - Respect already-committed same-provider server retry deadlines (`server_floors`) for ordinary Codex `stream` disconnects via read-only `check_server_floor()` across both `cmux` and `Herdr` guards (`ccc_provider_retry`, `cmux_codex_watch`, `ccc_herdr_codex`), revalidating during preview, pre-write, and fallback without opening or consuming retry budgets (eliminating early stream sends during active `Retry-After` windows while leaving Goal, queue, compaction, AGY, and unrelated providers unchanged).

@@ -2263,7 +2263,7 @@ def step(guard, snapshot, state):
                                      compact_continue=compact_continue, completed_repair=repair if compact_continue else None)
             from ccc_provider_retry import LOCAL_UPSTREAM_409
             error_type = row.get('native_error_type')
-            if (not compact_continue and error_type in {'rate_limit', LOCAL_UPSTREAM_409}
+            if (not compact_continue and error_type in {'rate_limit', LOCAL_UPSTREAM_409, 'compaction_cooldown'}
                     and not _rate_limit_ready(guard, endpoint, turn, native, row, old, error_type=error_type)):
                 continue
             stream_provider = None

@@ -44,7 +44,7 @@ import ccc_observation as observation_health
 import ccc_network_client as network_health
 from ccc_codex_queue import codex_footer_after_prompt
 from ccc_codex_queue import (CODEX_NATIVE_NAMES, NativeCompletionWatcher, QueueRecovery,
-                             _retryable_completed_error)
+                             _retryable_completed_error, compact_card, compact_turn_proof, compact_blocked_goal)
 from ccc_provider_retry import bind_local_409, local_409_card
 from ccc_provider_retry import (LOCAL_UPSTREAM_409, conflict_kind, native_conflict_kind, native_failure_veto, native_rate_limit_kind,
                                 retry_after)
@@ -520,6 +520,7 @@ class ScreenState:
     network_wait_card: bool = False
     encrypted_request_id: str = ""
     local_409_card: str = ""
+    compact_card: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1002,6 +1003,8 @@ def _current_error_kind(error):
 
 
 def _match_error_block(block_text: str) -> str | None:
+    if compact_card(block_text):
+        return "compaction_cooldown"
     if NETWORK_WAIT_CARD_RE.fullmatch(block_text):
         return "stream"
     lower = re.sub(r"\s+", " ", block_text).strip().lower()
@@ -1228,6 +1231,52 @@ def _find_last_error(
             continue
         return ErrorScan(error_type, "\n".join(block), superseding_row is not None, superseding_row)
     return None
+
+
+def _compact_visible(grid, card, *, draft="", queued=False, goal=False):
+    """The original error must remain visible even after an edit or Goal paste."""
+    lines = grid.lines
+    kind, row = _composer_status(grid)
+    if not card or row is None or _menu_present(lines) or _current_working_present(lines):
+        return False
+    footer = list(lines[row + 1:])
+    # Codex 0.177 draws a full-width border below the composer. Only that
+    # exact border may precede its status bar, never arbitrary draft rows.
+    if footer and footer[0] == "─" * grid.columns:
+        footer.pop(0)
+        if not footer or not footer[0].strip():
+            return False
+        footer[0] = re.sub(r"^( *gpt-[a-zA-Z0-9._-]+) default(?= +·|$)", r"\1", footer[0])
+    if (not _is_codexish(lines, row) or not codex_footer_after_prompt(footer)
+            or goal != any("Goal stalled (/goal resume)" in s for s in lines[row + 1:row + 4])):
+        return False
+    if any(re.search(r"Goal (?:paused|achieved|hit usage limits)", s) for s in lines[row + 1:]):
+        return False
+    if draft:
+        if kind != "composer_busy" or lines[row].strip() != "› " + draft:
+            return False
+    elif kind != "empty":
+        return False
+    if queued != _queued_followup_present(lines, row):
+        return False
+    limit = row
+    if queued:
+        headers = [i for i, text in enumerate(lines[:row]) if QUEUED_FOLLOWUP_RE.search(text)]
+        arrows = [s.strip()[1:].strip() for s in lines[:row] if s.strip().startswith("↳")]
+        if len(headers) != 1 or arrows != [MESSAGE]:
+            return False
+        if not any(_is_error_marker(s) for s in lines[headers[0]:row]):
+            limit = headers[0]
+    ignored = _codex_status_chrome_rows(grid, row) | _spinner_chrome_rows(grid, row)
+    # The CLI shows exactly one selected command hint above the top border
+    # after OUR /goal resume paste. Do not accept it on the original screen.
+    if (goal and draft == "/goal resume" and row >= 2 and row - 1 in ignored
+            and grid.cursor.column == len("› /goal resume") and lines[row - 2] == "› resume"):
+        ignored = ignored | {row - 2}
+    error = _find_last_error(lines, limit, ignored_rows=ignored,
+        marker_validator=lambda index: any(s.row == index and s.column == 0 and s.text.strip()
+                                            for s in grid.spans))
+    return bool(error and not error.superseded and compact_card(error.block) == card)
 
 
 def _codex_status_chrome_rows(grid: Grid, composer_row: int) -> frozenset[int]:
@@ -2339,6 +2388,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         content_fingerprint=_short_hash(evidence_prefix + "\0" + evidence_error),
         network_wait_card=network_wait_card,
         local_409_card=local_409_card(error.block) if error.error_type == LOCAL_UPSTREAM_409 else "",
+        compact_card=compact_card(error.block) if error.error_type == "compaction_cooldown" else "",
         encrypted_request_id=encrypted_request.group(1) if encrypted_request else "",
         ignored_chrome_rows=tuple(sorted(chrome_rows)),
         allow_repeat=(
@@ -3965,7 +4015,7 @@ class CmuxClient:
         self._reject_unapproved_command(message)
         self._run(["send", "--workspace", workspace_id, "--surface", surface_id, message], timeout=8)
 
-    def resume_codex_goal(self, workspace_id: str, surface_id: str) -> None:
+    def resume_codex_goal(self, workspace_id: str, surface_id: str, *, before_enter=None) -> None:
         """Fixed native operation; caller proves this exact goal is stalled."""
         if not workspace_id or not surface_id:
             raise CmuxError("goal resume requires explicit workspace and surface UUIDs")
@@ -3982,6 +4032,8 @@ class CmuxClient:
             status, row = _composer_status(grid)
             if status == "composer_busy" and row is not None and grid.lines[row].strip() in {
                     "› /goal resume", "> /goal resume"}:
+                if before_enter is not None and not before_enter(grid):
+                    raise UncertainDeliveryError("native goal binding changed after paste; Enter withheld")
                 if self._control_rpc("surface.send_key", {
                     "workspace_id": workspace_id, "surface_id": surface_id, "key": "enter",
                 }) is None:
@@ -6947,14 +6999,32 @@ class WatchDaemon:
                     and (not self.config.get("network_guard", {}).get("enabled")
                          or self._network_turn_ready(target, runtime, self.codex_queue_recovery.current_turn(target))))
 
-        queued_turn = queue_attempt = None
+        queued_turn = queue_attempt = queue_proof = None
+
+        def queue_ready(*, submit=False, editing_expected=None):
+            if not queue_proof:
+                return self._native_rate_limit_ready(target, runtime, queued_turn,
+                                                     attempt=queue_attempt, preview=not submit)
+            grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
+            editing = _queued_followup_present(grid.lines, grid.cursor.row)
+            if (editing_expected is not None and editing != editing_expected
+                    or not _compact_visible(grid, compact_card(queued_turn["error"]["message"]),
+                    draft="" if editing else MESSAGE, queued=editing)):
+                return False
+            if queue_proof != compact_turn_proof(self.codex_queue_recovery.current_turn(target)):
+                return False
+            return self._compact_budget(runtime, queued_turn, attempt=queue_attempt, reserve=submit)
 
         def check_turn(evidence):
-            nonlocal queued_turn, queue_attempt
+            nonlocal queued_turn, queue_attempt, queue_proof
             turn = self.codex_queue_recovery.current_turn(target)
             if (not turn or turn.get("kind") != "task_complete" or turn.get("at") != evidence["completed_at"]
                     or any(turn.get(k) != evidence.get(k) for k in
                            ("pid", "process_start", "session_id", "turn_id", "signature"))):
+                return False
+            queue_proof = evidence.get("compact_proof")
+            if (queue_proof or compact_card((turn.get("error") or {}).get("message"))) and (
+                    not queue_proof or queue_proof != compact_turn_proof(turn)):
                 return False
             queued_turn = turn
             # Match QueueRecovery's durable key. If a pause arrived after
@@ -6964,14 +7034,13 @@ class WatchDaemon:
                         ("session_id", "pid", "process_start", "completed_at", "turn_id")}
             queue_attempt = "queue:" + hashlib.sha256(json.dumps(
                 [target["surface_id"], identity], sort_keys=True).encode()).hexdigest()
-            return self._native_rate_limit_ready(target, runtime, turn, attempt=queue_attempt, preview=True)
+            return queue_ready()
 
         def guarded_key(send, *, submit=False):
             with workspace_input_lock(self.config_path, target["workspace_id"], shared=True):
                 if (not authorized() or queued_turn is None
                         or self.codex_queue_recovery.current_turn(target) != queued_turn
-                        or not self._native_rate_limit_ready(target, runtime, queued_turn,
-                                                             attempt=queue_attempt, preview=not submit)
+                        or not queue_ready(submit=submit, editing_expected=not submit)
                         or not authorized()):
                     return False  # No key was sent. An exception from send remains uncertain.
                 send()
@@ -9314,7 +9383,7 @@ class WatchDaemon:
             return False
         if self._runtime_is_claude(runtime, state):
             return False
-        if state.kind == "queued_followup" and runtime.delivery_status in {"sending", "unknown"}:
+        if (state.kind == "queued_followup" or state.compact_card) and runtime.delivery_status in {"sending", "unknown"}:
             # A queued entry cannot identify which in-flight input was accepted.
             self._record_observation(surface_id, runtime, state)
             runtime.state = "delivery_unknown"
@@ -9568,6 +9637,12 @@ class WatchDaemon:
                     runtime.delivery_status = "cancelled"
                     self.save(wait=False)
                     return
+                if state.compact_card:
+                    grid = Grid.from_rpc(client.replay(target["workspace_id"], surface_id), surface_id)
+                    if not _compact_visible(grid, state.compact_card, goal=state.native_goal_stalled):
+                        runtime.delivery_status = "cancelled"
+                        self.save(wait=False)
+                        return
                 if not self._codex_turn_ready(target, runtime, state, reserved=True, reserve_retry=True):
                     runtime.delivery_status = "cancelled"
                     self.save(wait=False)
@@ -9575,7 +9650,19 @@ class WatchDaemon:
                 runtime.send_io_started_at = time.time()
                 runtime.detection_to_send_ms = round(max(0, runtime.send_io_started_at -
                     (runtime.candidate_observed_at or runtime.observed_at)) * 1000, 3)
-                if runtime.codex_goal_resume:
+                if state.compact_card and (self._active_send_target(target, is_current) is None
+                        or self.config.get("mode") != "armed" or self.config.get("global_paused")):
+                    runtime.delivery_status = "cancelled"
+                    self.save(wait=False)
+                    return
+                if runtime.codex_goal_resume and state.compact_card:
+                    def before_enter(grid):
+                        return (_compact_visible(grid, state.compact_card, draft="/goal resume", goal=True)
+                                and self._codex_turn_ready(target, runtime, state, reserved=True)
+                                and self._active_send_target(target, is_current) is not None
+                                and self.config.get("mode") == "armed" and not self.config.get("global_paused"))
+                    client.resume_codex_goal(str(target["workspace_id"]), surface_id, before_enter=before_enter)
+                elif runtime.codex_goal_resume:
                     client.resume_codex_goal(str(target["workspace_id"]), surface_id)
                 else:
                     client.send(str(target["workspace_id"]), surface_id, self._outgoing_message(state))
@@ -9675,6 +9762,63 @@ class WatchDaemon:
                     return None, floor[0]
         return None
 
+    def _compact_budget(self, runtime, turn, *, attempt=None, reserve=False):
+        """All routes share the original native timestamp, provider and stamp."""
+        from ccc_provider_retry import ProviderRetryDecision
+        try:
+            evidence = self._provider_retry.observe(
+                turn["session_id"], turn["model_provider"], turn["turn_id"],
+                "compaction_cooldown", turn["error"]["message"], turn["at"])
+            decision = self._provider_retry.evaluate(evidence, attempt, reserve=reserve)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
+            decision = ProviderRetryDecision(False, "provider_retry_ledger_unavailable")
+        runtime.provider_retry_status = {} if decision.allowed else dict(
+            reason_code=decision.reason_code, retry_at=decision.retry_at, checked_at=time.time())
+        return decision.allowed
+
+    def _compact_ready(self, target, runtime, state, *, reserved, reserve_retry):
+        # Never fall back to the legacy viewport-only or Goal-log-only paths.
+        turn = self.codex_queue_recovery.current_turn(target)
+        proof = compact_turn_proof(turn)
+        if (not proof or state.kind != "recoverable_error"
+                or state.compact_card != compact_card(turn["error"]["message"])):
+            return False
+        key = f"{turn['session_id']}:{turn['turn_id']}:{turn['at']}"
+        if state.native_goal_stalled:
+            from ccc_codex_goal import blocked_goal
+            lookup = self.codex_queue_recovery.process_lookup
+            label = lookup(target) if lookup else {}
+            if label.get("agent_kind") != "codex" or label.get("agent_pids") != [turn["pid"]]:
+                return False
+            goal = blocked_goal(target, turn["pid"])
+            if goal is None:
+                goal = compact_blocked_goal(target, turn)
+            if (not goal or not goal.get("goal_id") or not goal.get("at")
+                    or any(goal.get(k) != turn[k] for k in ("pid", "session_id", "turn_id"))
+                    or (turn.get("birth") and goal.get("birth") != turn["birth"])
+                    or not _retryable_completed_error(goal.get("error"))
+                    or compact_card(goal["error"].get("message")) != state.compact_card):
+                return False
+            proof = (proof, goal.get("compact_writer"), goal.get("log_id"))
+            key = f"goal:{goal['session_id']}:{goal['goal_id']}:{goal['turn_id']}:{goal['at']}"
+        if not self._network_turn_ready(target, runtime, turn):
+            return False
+        if reserved:
+            if (runtime.delivery_status != "sending" or not runtime.send_attempt_id
+                    or getattr(runtime, "_compact_preview", None) != proof
+                    or runtime.codex_sent_turn_key != key or runtime.codex_observed_turn_key != key
+                    or runtime.codex_goal_resume != state.native_goal_stalled):
+                return False
+        elif runtime.delivery_status in {"unknown", "sending"}:
+            return False
+        if not self._compact_budget(runtime, turn, attempt=runtime.send_attempt_id if reserved else None,
+                                    reserve=reserve_retry):
+            return False
+        runtime._compact_preview = proof
+        runtime.codex_observed_turn_key = key
+        runtime.codex_goal_resume = state.native_goal_stalled
+        return True
+
     def _native_rate_limit_ready(self, target, runtime, turn, *, attempt=None, preview=False):
         """Observe on every check. Reserve once at the last pre-input boundary."""
         from ccc_provider_retry import cmux_http_observed, cmux_http_retry, ProviderRetryDecision
@@ -9730,6 +9874,8 @@ class WatchDaemon:
         if state.message_kind != "codex":
             runtime.codex_goal_resume = False
             return True
+        if state.error_type == "compaction_cooldown":
+            return self._compact_ready(target, runtime, state, reserved=reserved, reserve_retry=reserve_retry)
         if state.error_type != "rate_limit":
             runtime.provider_retry_status = {}
         attempt = runtime.send_attempt_id if reserve_retry else None
