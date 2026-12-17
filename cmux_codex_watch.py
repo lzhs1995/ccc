@@ -520,6 +520,8 @@ class ScreenState:
     network_wait_card: bool = False
     encrypted_request_id: str = ""
     local_409_card: str = ""
+    # Ephemeral digest of a structurally complete single-line composer only.
+    queue_draft: bytes | None = dataclasses.field(default=None, repr=False, compare=False)
     compact_card: str = ""
 
 
@@ -2216,6 +2218,16 @@ def classify_text_prefilter(value: str | Iterable[str]) -> ScreenState:
     return ScreenState("idle", reason="no visible error candidate")
 
 
+def _queue_draft_digest(grid, row):
+    line = grid.lines[row]
+    if len(line) <= 2:
+        return None
+    text = line[2:]
+    if queue_frame(grid, 'composer_busy', row, text).get('draft') == text:
+        return hashlib.sha256(text.encode()).digest()
+    return None
+
+
 def classify_grid(grid: Grid) -> ScreenState:
     lines = grid.lines
     if _menu_present(lines):
@@ -2238,7 +2250,8 @@ def classify_grid(grid: Grid) -> ScreenState:
     if not _is_codexish(lines, composer_row):
         return ScreenState("non_codex_or_unknown", screen_signature=grid.signature(), reason="Codex UI fingerprint missing")
     if composer_kind == "composer_busy":
-        return ScreenState("composer_busy", screen_signature=grid.signature(), reason="composer contains user text")
+        return ScreenState("composer_busy", screen_signature=grid.signature(), reason="composer contains user text",
+                           queue_draft=_queue_draft_digest(grid, composer_row))
     chrome_rows = (_codex_status_chrome_rows(grid, composer_row)
                    | _spinner_chrome_rows(grid, composer_row)
                    | _codex_hook_failure_rows(grid, composer_row)
@@ -4079,11 +4092,13 @@ class CmuxClient:
         }) is None:
             self._run(["send-key", "--workspace", workspace_id, "--surface", surface_id, "escape"], timeout=8)
 
-    def edit_codex_queued_prompt(self, workspace_id: str, surface_id: str) -> None:
-        """Use Codex's displayed Alt+Up binding; caller verifies queue and draft."""
+    def edit_codex_queued_prompt(self, workspace_id: str, surface_id: str, *, edit_key: str = "alt+up") -> None:
+        """Send the pinned queue-edit binding once to the addressed composer."""
+        if edit_key not in ("alt+up", "shift+left"):
+            raise CmuxError("unrecognized Codex queue edit binding")
         if not workspace_id or not surface_id:
             raise CmuxError("queued edit requires explicit workspace and surface UUIDs")
-        self._run(["send-key", "--workspace", workspace_id, "--surface", surface_id, "alt+up"], timeout=8)
+        self._run(["send-key", "--workspace", workspace_id, "--surface", surface_id, edit_key], timeout=8)
 
     @staticmethod
     def _reject_unapproved_command(message: str) -> None:
@@ -6301,6 +6316,13 @@ class WatchDaemon:
             )
             return classify_grid(current_grid)
 
+        # A text-only idle prefilter cannot distinguish the original draft
+        # from a cleared composer. For an outstanding Edit inspect the grid.
+        if (prefilter.kind == 'idle' and not looks_like_claude
+                and getattr(self, 'codex_queue_recovery', None) is not None
+                and self.codex_queue_recovery.has_pending_draft(target['surface_id'])):
+            return replay_codex()
+
         if prefilter.kind in {"menu", "working"}:
             if claude_on:
                 label = self._candidate_process_label(target, client)
@@ -6963,15 +6985,41 @@ class WatchDaemon:
         return observation_health.transient_observation_error(exc)
 
     def _recover_stranded_codex_queue(self, target, runtime, state, client, current):
+        # Keep the first frame. A later replay may already show retyped text.
+        # Invalidation precedes all routing, budget and five-second probe gates.
+        recovery = self.codex_queue_recovery
+        if recovery.has_pending_draft(target['surface_id']):
+            recovery.observe_draft(target, state.queue_draft)
         if (state.kind != "queued_followup" and not (
                 state.kind == "composer_busy" and self.codex_queue_recovery.has_pending_draft(target["surface_id"])
         )) or self._runtime_is_claude(runtime, state):
             return state
 
+        # Bind Edit to the first accepted hint in this attempt. Keep the
+        # previous two-argument Alt+Up API for clients without custom keys.
+        edit_key = None
+        edit_sent = False
+
+        def edit():
+            nonlocal edit_sent
+            if edit_key == 'alt+up':
+                client.edit_codex_queued_prompt(target['workspace_id'], target['surface_id'])
+            elif edit_key == 'shift+left':
+                client.edit_codex_queued_prompt(target['workspace_id'], target['surface_id'], edit_key=edit_key)
+            else:
+                raise CmuxError('Codex queue edit binding unavailable')
+            edit_sent = True
+
         def view():
+            nonlocal edit_key
             grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
             kind, row = _composer_status(grid)
             checked = queue_frame(grid, kind, row, MESSAGE)
+            if (edit_key is not None and not edit_sent and checked.get('edit_key') != edit_key
+                    and _queued_followup_present(grid.lines, grid.cursor.row)):
+                raise QueueDraftChanged('Codex queue edit hint changed before input')
+            if checked.get('editable') and edit_key is None:
+                edit_key = checked.get('edit_key')
             return {**checked,
                     "busy": _menu_present(grid.lines) or _working_present(grid.lines)
                             or any(re.search(r"^[•●]?\s*Reconnecting\.{3}", x.strip()) for x in grid.lines)}
@@ -7015,6 +7063,9 @@ class WatchDaemon:
                                                      attempt=queue_attempt, preview=not submit)
             grid = Grid.from_rpc(client.replay(target["workspace_id"], target["surface_id"]), target["surface_id"])
             editing = _queued_followup_present(grid.lines, grid.cursor.row)
+            if (editing and edit_key is not None and not edit_sent
+                    and queue_frame(grid, *_composer_status(grid), MESSAGE).get('edit_key') != edit_key):
+                raise QueueDraftChanged('Codex queue edit hint changed during provider observation')
             if editing_expected is False or (editing_expected is None and not editing):
                 frame = queue_frame(grid, *_composer_status(grid), MESSAGE)
                 if frame.get('draft') != MESSAGE:
@@ -7072,7 +7123,7 @@ class WatchDaemon:
 
         outcome = self.codex_queue_recovery.recover(
             target, runtime, read_view=view,
-            edit_queued=lambda: guarded_key(lambda: client.edit_codex_queued_prompt(target["workspace_id"], target["surface_id"])),
+            edit_queued=lambda: guarded_key(edit),
             enter=lambda: guarded_key(lambda: client.send_key(target["workspace_id"], target["surface_id"], "enter"), submit=True),
             authorized=authorized, check_turn=check_turn,
         )

@@ -129,3 +129,44 @@ class QueueBoundaries(unittest.TestCase):
                     self.assertEqual(actual['draft'], '' if extra else msg)
                     if extra:
                         grid['row_spans'].pop()
+
+    def test_retyped_draft_after_observed_change_is_never_submitted(self):
+        for q, watch in self.layouts():
+            self.assertEqual(self.step(q, [self.entry, self.draft], Mock(side_effect=[True, False])), 'edited')
+            recovery = q.QueueRecovery(self.ledger, self.root / 'bindings', self.root, self.msg)
+            daemon = watch.WatchDaemon.__new__(watch.WatchDaemon)
+            daemon.codex_queue_recovery = recovery
+            daemon.config = dict(mode='armed', global_paused=True)
+            recovery.next_probe['surface-uuid'] = float('inf')
+            frame = watch.Grid.from_rpc(grid_payload([], composer='busy'), 'surface-uuid')
+            state = watch.classify_grid(frame)
+            self.assertEqual(state.kind, 'composer_busy')
+            daemon._recover_stranded_codex_queue(self.target, watch.TargetRuntime(), state, Mock(), Mock())
+            self.assertEqual(self.step(q, [self.draft]), 'draft_changed')
+            self.enter.assert_not_called()
+
+    def test_cleared_draft_before_replay_revokes_only_edited_record(self):
+        for q, watch in self.layouts():
+            self.assertEqual(self.step(q, [self.entry, self.draft], Mock(side_effect=[True, False])), 'edited')
+            recovery = q.QueueRecovery(self.ledger, self.root / 'bindings', self.root, self.msg)
+            daemon = watch.WatchDaemon.__new__(watch.WatchDaemon)
+            daemon.codex_queue_recovery = recovery
+            for surface in ('neighbor', 'surface-uuid'):
+                target = dict(self.target, surface_id=surface)
+                daemon._recover_stranded_codex_queue(target, watch.TargetRuntime(), watch.ScreenState('idle'), Mock(), Mock())
+                self.assertEqual(recovery.has_pending_draft('surface-uuid'), surface == 'neighbor')
+            self.assertEqual(self.step(q, [self.draft]), 'draft_changed')
+            self.enter.assert_not_called()
+
+    def test_delayed_edit_paint_never_repeats_the_key(self):
+        for q, _ in self.layouts():
+            self.assertEqual(self.step(q, [self.entry, self.entry, self.draft]), 'submitted')
+            self.edit.assert_called_once()
+            self.enter.assert_called_once()
+
+    def test_unchanged_queue_timeout_does_not_claim_future_draft(self):
+        for q, _ in self.layouts():
+            self.assertEqual(self.step(q, [self.entry] * 4), 'draft_changed')
+            self.assertEqual(self.step(q, [self.draft]), 'draft_changed')
+            self.edit.assert_called_once()
+            self.enter.assert_not_called()

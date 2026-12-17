@@ -103,10 +103,29 @@ def queue_frame(grid, kind, row, message):
             return closed
         _, stop = headers[0]
         entry = arrows[0]
-        if (entry != stop or lines[entry].strip() != '↳ ' + message or entry + 1 >= row
-                or not _QUEUE_HINT.fullmatch(lines[entry + 1].strip())):
+        if entry != stop or lines[entry].strip() != '↳ ' + message or entry + 1 >= row:
             return closed
-        return dict(empty=True, draft='', queued=[message], editable=True)
+        hint = lines[entry + 1].strip()
+        if _QUEUE_HINT.fullmatch(hint):
+            if any('⇧← edit last queued message' in line for line in lines[entry + 2:]):
+                return closed
+            edit_key = 'alt+up'
+        elif lines[entry + 1] == '    ⇧← edit last queued message':
+            # Only the observed ordinary queue has this binding. An interrupt
+            # header, extra answer, or contradictory hint cannot grant Edit.
+            start = headers[0][0]
+            tail = lines[entry + 2:]
+            if (start + 1 != stop or lines[start] != '• Queued follow-up inputs'
+                    or lines[entry] != '  ↳ ' + message
+                    or grid.raw.get('full') is not True
+                    or grid.cursor.row != row or grid.cursor.column != 2
+                    or any(line.strip() for line in tail[:-1])
+                    or tail and tail[-1].strip() and tail[-1] != '─' * grid.columns):
+                return closed
+            edit_key = 'shift+left'
+        else:
+            return closed
+        return dict(empty=True, draft='', queued=[message], editable=True, edit_key=edit_key)
     if (kind != 'composer_busy' or grid.lines[row] not in ('› ' + message, '» ' + message)
             or grid.cursor.column != 2 + sum(2 if ord(c) > 127 else 1 for c in message)):
         return closed
@@ -1195,6 +1214,21 @@ class QueueRecovery:
             temp.write_text(json.dumps(self.attempts) + "\n")
             temp.replace(self.ledger)
 
+    def observe_draft(self, target, fingerprint):
+        """Retire a displaced draft on the first observed frame, even while paused."""
+        sid = target['surface_id']
+        with self.lock:
+            pending = [(key, item) for key, item in (self.attempts or {}).items()
+                       if item.get('surface_id') == sid and item.get('phase') == 'edited']
+            if not pending:
+                return
+            for key, item in pending:
+                message = item.get('message', self.message)
+                if (target.get('workspace_id') == item.get('workspace_id')
+                        and message and fingerprint == hashlib.sha256(message.encode()).digest()):
+                    continue
+                self.write_attempt(key, {**item, 'phase': 'draft_changed'})
+
     def has_pending_draft(self, sid):
         with self.lock:
             return bool(self.attempts and any(r.get("surface_id") == sid and r.get("phase") == "edited"
@@ -1235,6 +1269,7 @@ class QueueRecovery:
                 return "" if previous['phase'] == 'submitted' else "queue_recovery_unconfirmed"
             if previous and previous['phase'] == 'edited':
                 record = previous
+                view = read_view()
             else:
                 view = read_view()
                 if (not view.get('empty') or view.get('busy') or not view.get('editable')
@@ -1248,8 +1283,18 @@ class QueueRecovery:
                     self.write_attempt(key, {**record, 'phase': 'edit_refused'})
                     return ""
                 self.write_attempt(key, {**record, 'phase': 'edited'})
-                time.sleep(0.15)
-            view = read_view()
+                # The transport may acknowledge the key one redraw before the
+                # TUI updates. Only re-read the exact original queue, bounded
+                # by two additional frames. Never resend Edit or poll a draft.
+                original_view = view
+                for delay in (0.15, 0.1, 0.2):
+                    time.sleep(delay)
+                    view = read_view()
+                    if view != original_view or view.get('busy'):
+                        break
+                    if not authorized() or not valid():
+                        break
+
             if view.get('queued') or view.get('draft') != message:
                 # Once an unrelated draft is observed, matching text later is
                 # insufficient evidence of ownership, including across restart.
