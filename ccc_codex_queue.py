@@ -21,7 +21,8 @@ import uuid
 import weakref
 
 from ccc_provider_retry import (BLOCKED as PROVIDER_BLOCKED, LOCAL_UPSTREAM_409,
-                                native_conflict_kind, native_failure_veto, native_rate_limit_kind, structured_error_type)
+                                compaction_cooldown_seconds, local_409_proof, native_conflict_kind,
+                                native_failure_veto, native_rate_limit_kind, structured_error_type)
 
 
 _FOOTER_ID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{4,12}'
@@ -108,6 +109,94 @@ def task_snapshot(path, session_id):
             "signature": [after.st_ino, after.st_size, after.st_mtime_ns]}
 
 
+def compact_card(message):
+    """Hash only a complete, case-preserving card. Ignore terminal wraps."""
+    if compaction_cooldown_seconds(message) is None:
+        return ""
+    return hashlib.sha256("".join(message.split()).lstrip("■⚠└").encode()).hexdigest()
+
+
+def compact_turn_proof(turn):
+    """Bind the same native fields as 409, with a mandatory dated provider."""
+    if not isinstance(turn, dict) or turn.get("kind") != "task_complete":
+        return ""
+    error = turn.get("error")
+    if (not isinstance(error, dict) or not compact_card(error.get("message"))
+            or not _retryable_completed_error(error)
+            or not all(isinstance(turn.get(k), str) and turn[k].strip()
+                       for k in ("session_id", "turn_id", "model_provider"))
+            or type(turn.get("pid")) is not int or turn["pid"] <= 0
+            or not all(type(turn.get(k)) in (int, float) for k in ("at", "process_start"))
+            or not 0 < turn["process_start"] <= turn["at"] <= time.time() + 1
+            or not isinstance(turn.get("signature"), list) or len(turn["signature"]) != 3
+            or not all(type(n) is int and n > 0 for n in turn["signature"])):
+        return ""
+    return local_409_proof(turn)
+
+
+def compact_blocked_goal(target, turn):
+    """The native failed turn can lack a Turn error log on Codex 0.177.
+
+    Require the same writer to hold the original rollout, lock and Goal DB.
+    Only the blocked transition adjacent to this failure can be resumed.
+    """
+    from contextlib import closing
+    import sqlite3
+    import ccc_guard_scope as scope
+    from ccc_codex_goal import linked
+    try:
+        if not compact_turn_proof(turn):
+            return None
+        pid = turn["pid"]
+        process = scope.process(pid)
+        if (not process or process.get("remote") or process.get("backend")
+                or process["birth"] != turn.get("birth") or process["birth"][0] != turn["process_start"]
+                or process["surface_id"] != target["surface_id"]
+                or process["environment_workspace_id"] != target["workspace_id"]):
+            return None
+        sid = str(uuid.UUID(turn["session_id"]))
+        path = Path(turn["transcript_path"])
+        if not path.is_absolute() or path.is_symlink() or not path.name.endswith("-" + sid + ".jsonl"):
+            return None
+        files = process_writable_files(pid, identities=True)
+        locks = [p for p in files if p.parent.name == "thread-writer-locks" and p.suffix == ".lock"]
+        if len(locks) != 1 or locks[0].stem != sid:
+            return None
+        lock = locks[0]
+        root = lock.parent.parent
+        database = root / "goals_1.sqlite"
+        sessions = root / "sessions"
+        if (not path.resolve(strict=True).is_relative_to(sessions.resolve(strict=True))
+                or [p for p in files if p.name == database.name] != [database]
+                or [p for p in files if p.suffix == ".jsonl" and p.is_relative_to(sessions)] != [path]):
+            return None
+        def pinned(current):
+            return all(p in files and current.get(p) == files[p] and not p.is_symlink()
+                       and linked(p, files[p]) for p in (database, lock, path))
+        if not pinned(files):
+            return None
+        def revision():
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=.05)) as db:
+                return db.execute("SELECT goal_id,status,updated_at_ms FROM thread_goals "
+                                  "WHERE thread_id=? LIMIT 2", (sid,)).fetchall()
+        rows = revision()
+        if (len(rows) != 1 or rows[0][1] != "blocked" or type(rows[0][2]) is not int
+                or not 0 <= round(turn["at"] * 1000) - rows[0][2] <= 1000
+                or not 0 <= time.time() - rows[0][2] / 1000 < 86400):
+            return None
+        gid = str(uuid.UUID(rows[0][0]))
+        snapshot = task_snapshot(path, sid)
+        if (not snapshot or any(snapshot.get(k) != turn.get(k) for k in
+                ("kind", "turn_id", "signature", "at", "error", "model_provider"))
+                or scope.process(pid) != process or not pinned(process_writable_files(pid, identities=True))
+                or revision() != rows or task_snapshot(path, sid) != snapshot):
+            return None
+        return dict(turn, kind="goal_blocked", goal_id=gid, at=rows[0][2] / 1000,
+                    compact_writer=[files[p] for p in (database, lock, path)])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error):
+        return None
+
+
 def _retryable_completed_error(error):
     if not isinstance(error, dict):
         return False
@@ -121,6 +210,9 @@ def _retryable_completed_error(error):
         return False
     if blocker := native_failure_veto(error):
         return False
+    if kind == "compaction_cooldown":
+        return (not any(k in error for k in ("http_status_code", "httpStatusCode", "status_code", "status"))
+                and all(error.get(k) in (None, "other") for k in ("codex_error_info", "codexErrorInfo")))
     conflict = native_conflict_kind(error)
     if conflict is not None and conflict != 'session_binding_invalid':
         return conflict == LOCAL_UPSTREAM_409
@@ -425,7 +517,7 @@ def _process_placement_args(data):
         end = data.find(b"\0", position)
         if end < 0:
             return None
-        if index == 0 and data[position:end].rsplit(b"/", 1)[-1] != b"codex":
+        if index == 0 and data[position:end].rsplit(b"/", 1)[-1].decode("utf-8") not in CODEX_NATIVE_NAMES:
             return None
         position = end + 1
     placement = {}
@@ -769,7 +861,13 @@ class QueueRecovery:
         if (not _retryable_completed_error(turn.get("error"))
                 or not 5 <= time.time() - turn["at"] <= 24 * 3600):
             return None
-        return {"session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],
+        compact = {}
+        if compact_card(turn["error"].get("message")):
+            proof = compact_turn_proof(turn)
+            if not proof:
+                return None
+            compact = {"compact_proof": proof}
+        return {**compact, "session_id": turn["session_id"], "pid": turn["pid"], "process_start": turn["process_start"],
                 "completed_at": turn["at"], "turn_id": turn["turn_id"], "signature": turn["signature"]}
 
     @staticmethod
@@ -1050,12 +1148,14 @@ class QueueRecovery:
             return ""
         try:
             evidence = self.evidence(target)
-            if not evidence:
+            if not evidence or (evidence.get("compact_proof") and check_turn is None):
                 return ""
             turn = {k: evidence.get(k) for k in ("session_id", "pid", "process_start", "completed_at", "turn_id")}
             key = hashlib.sha256(json.dumps([sid, turn], sort_keys=True).encode()).hexdigest()
             with self.lock:
                 previous = self.attempts.get(key)
+            if previous and previous.get("compact_proof") != evidence.get("compact_proof"):
+                return ""
             if previous and previous["phase"] != "edit_refused":
                 # An acknowledged edit with no Enter attempted can be finished
                 # from its exact draft. A lost Enter acknowledgement cannot.
