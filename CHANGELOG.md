@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.18
+
+- Enforce continuous draft ownership, bounded post-Edit paint polling, and exact `⇧←` default queue-edit keybinding support for Codex stranded-queue recovery across standalone `cmux`, embedded Herdr runtime, and paired runtime (`ccc_codex_queue`, `cmux_codex_watch`):
+  - Revoke any pending `edited` queue attempt (`draft_changed`) as soon as an observed full composer frame diverges or clears — even while paused, throttled, or waiting on provider cooldown — so manually retyping the same text later can never reclaim a revoked attempt.
+  - After an acknowledged `Edit` key, poll up to three read-only frames (`150 ms`, `100 ms`, `200 ms`) when the original queued entry and empty composer remain intact under valid identity and authorization, without ever sending a second `Edit` key or submitting if the draft diverges, the queue never clears, or an acknowledgement is lost.
+  - Recognize exact ordinary queue edit hint `⇧←` on complete frames while preserving `Alt+Up`, retiring attempts if the edit hint changes, and refusing any key on pending steers without an edit hint.
+  - Expand `tests/test_codex_queue_boundaries.py` (12 tests) and add `tests/test_codex_queue_binding.py` (7 tests).
+
 ## 0.3.17
 
 - Harden Codex stranded-queue edit and submit boundaries across standalone `cmux`, embedded Herdr runtime, and paired runtime (`ccc_codex_queue`, `cmux_codex_watch`):
