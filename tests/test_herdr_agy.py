@@ -116,6 +116,111 @@ class Agy524(unittest.TestCase):
         with self.log.open('a') as f:
             f.write(self.receipt_submit)
 
+    def _grow_transcript(self, step=12, amount=600 * 1024):
+        with self.transcript.open('a') as f:
+            for n in range(0, amount, 8192):
+                f.write(json.dumps(dict(step_index=step+n//8192, type='GENERIC', source='MODEL',
+                                        status='DONE', content='x'*min(8192, amount-n)))+'\n')
+
+    def test_window_submitted_receipt_after_transcript_growth(self):
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self._grow_transcript()
+        self.assertEqual(self.tick(), 'native_received')
+        self.tick()
+        previous, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        self.assertIs(previous['sender_proven'], False)
+        self.assertEqual(self.sends, [('agent.prompt', self.m.PROMPT)])
+
+    def test_window_queued_receipt_with_log_and_transcript_growth(self):
+        self._queued_fixture()
+        self._grow_transcript(step=14)
+        size = self.log.stat().st_size
+        small = size - len(self.log.read_bytes().splitlines(True)[0])
+        with patch.object(self.m, 'LOG_TAIL_LIMIT', small), patch.object(self.m, 'LOG_MAX_TAIL_LIMIT', size):
+            self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_window_limit_needs_complete_original_line(self):
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self._grow_transcript()
+        size = self.transcript.stat().st_size
+        with patch.object(self.m, 'RECEIPT_TRANSCRIPT_LIMIT', size-1, create=True):
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        with patch.object(self.m, 'RECEIPT_TRANSCRIPT_LIMIT', size, create=True):
+            self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_window_rejects_changed_evidence(self):
+        self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        self._grow_transcript()
+        stable = self.transcript.read_bytes()
+        self.transcript.write_bytes(stable.replace(b'USER_INPUT', b'USER_OTHER', 1))
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.transcript.write_bytes(stable)
+        old_tail = self.m.tail
+        for change in ('pin', 'overlap', 'length'):
+            def reread(path, *args, **kwargs):
+                pin, start, data = old_tail(path, *args, **kwargs)
+                if path == self.transcript and kwargs.get('limit', 0) > 512 * 1024:
+                    if change == 'pin':
+                        return (pin[0], pin[1]+1), start, data
+                    if change == 'overlap':
+                        return pin, start, data.replace(b'xxxxxxxx', b'yyyyyyyy')
+                    return pin, start, data + b'{}\n'
+                return pin, start, data
+            with self.subTest(change=change), patch.object(self.m, 'tail', side_effect=reread):
+                self.assertNotIn(self.tick(), ('native_observed', 'native_received'))
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
+    def test_window_never_widens_an_unknown_write_or_another_session(self):
+        self.disconnect = True
+        self.tick()
+        self.confirm()
+        self._grow_transcript()
+        previous, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
+        self.assertEqual(previous['phase'], 'write_unknown')
+        submitted = dict(previous, phase='submitted')
+        with patch.object(self.m, 'tail', wraps=self.m.tail) as calls:
+            self.assertEqual(self.tick(), 'pending_no_replay')
+            for field, value in [('sid', str(uuid.uuid4())), ('lock', {}), ('log', [0,0]), ('transcript', [0,0])]:
+                other = dict(submitted, native=dict(previous['native'], **{field:value}))
+                self.m.native(self.g.process(731), self.files, pending=[other], min_offset=previous['log_end'])
+            self.m.native(self.g.process(731), self.files)
+            self.assertTrue(all(c.kwargs.get('limit', 0) <= 512 * 1024 for c in calls.call_args_list
+                                if c.args[0] == self.transcript))
+        self.assertEqual(len(self.sends), 1)
+
+    def test_window_competing_input_inside_wire_interval(self):
+        from datetime import datetime, timezone
+        start = datetime(2026, 1, 10, 12, tzinfo=timezone.utc).timestamp()+.7
+        with patch.object(self.m.time, 'time', return_value=start):
+            self.assertEqual(self.tick(), 'submitted')
+        self.confirm()
+        tr = self.transcript.read_text()
+        log = self.log.read_text()
+        other = json.loads(tr.splitlines()[-1])
+        other.update(step_index=12, created_at=datetime.fromtimestamp(start+.325, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        stamp = datetime.fromtimestamp(start+.325).strftime('%m%d %H:%M:%S.%f')
+        for pad in (False, True):
+            for side in ('log', 'transcript'):
+                self.transcript.write_text(tr + (json.dumps(other)+'\n' if side=='transcript' else ''))
+                self.log.write_text(log + (self.submit.replace('0101 12:00:00.010000', stamp) if side=='log' else ''))
+                if pad:
+                    self._grow_transcript(step=13)
+                with self.subTest(pad=pad, side=side):
+                    self.assertEqual(self.tick(), 'pending_no_replay')
+        other.update(created_at=datetime.fromtimestamp(start+10, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+        late = datetime.fromtimestamp(start+10).strftime('%m%d %H:%M:%S.%f')
+        self.transcript.write_text(tr + json.dumps(other)+'\n')
+        self.log.write_text(log + self.submit.replace('0101 12:00:00.010000', late))
+        self._grow_transcript(step=13)
+        self.assertEqual(self.tick(), 'native_received')
+        self.assertEqual(len(self.sends), 1)
+
     def test_once_then_receipt(self):
         self.assertEqual(self.tick(),'submitted')
         self.assertEqual(self.tick(),'pending_no_replay')
@@ -869,6 +974,42 @@ class Agy524(unittest.TestCase):
         self.assertEqual(self.tick(), 'native_received')
         self.assertEqual(len(self.sends), 1)
 
+    def test_server_sending_zero_tags_preserves_source_and_cardinality(self):
+        msg = 'Sending user message to conversation ' + self.sid + ' (items=1, media=0, tags=0)'
+        send = 'I0101 12:02:04.000000  100 server.go:19] ' + msg + '\n'
+        fwd = send.replace('server.go', 'conversation_manager.go').replace('Sending', 'Forwarding')
+        old = send.replace(', tags=0', '')
+        for line in (send, old, fwd.replace(', tags=0', '')):
+            with self.subTest(accepted=line):
+                event, = self.m.log_events(line.encode())
+                self.assertEqual(event[1:3], ('prefix', ('Sending' if 'Sending' in line else 'Forwarding', self.sid)))
+        for line in (fwd, 'E' + send[1:], send.replace('server.go', 'conversation_manager.go'),
+                     send.replace('items=1', 'items=2'), send.replace('media=0', 'media=1'),
+                     send.replace('tags=0', 'tags=1'), send.replace('tags=0', 'tags=00'),
+                     send.replace('tags=0', 'tags=0, tags=0'), send.replace('tags=0', 'tags=0, other=0'),
+                     send.replace('media=0, tags=0', 'tags=0, media=0'), send.replace(', tags', ',  tags'),
+                     send.replace('tags=0', 'tags=0 ')):
+            with self.subTest(rejected=line):
+                event, = self.m.log_events(line.encode())
+                self.assertEqual(event[1], 'veto')
+
+    def test_updated_server_receipt_reconciles_once_without_replay(self):
+        self.assertEqual(self.tick(), 'submitted')
+        prefix = self.log.read_text()
+        self.confirm()
+        fwd = ('I' + self.receipt_clock + '  100 conversation_manager.go:19] Forwarding user message to '
+               'conversation ' + self.sid + ' (items=1, media=0)\n')
+        send = fwd.replace('conversation_manager.go', 'server.go').replace('Forwarding', 'Sending')
+        send = send.replace('media=0)', 'media=0, tags=0)')
+        for other in (send.replace(self.sid, str(uuid.uuid4())), send + send, send + fwd,
+                      send.replace('tags=0', 'tags=1'), fwd.replace('media=0)', 'media=0, tags=0)') + send):
+            self.log.write_text(prefix + other + self.receipt_submit)
+            self.assertEqual(self.tick(), 'pending_no_replay')
+        self.log.write_text(prefix + fwd + send + self.receipt_submit)
+        self.assertEqual(self.tick(), 'native_received')
+        self.tick()
+        self.assertEqual(len(self.sends), 1)
+
     def test_progress_must_retain_prior_record(self):
         self.assertEqual(self.tick(), 'submitted')
         self.confirm()
@@ -1331,8 +1472,56 @@ class Agy524(unittest.TestCase):
         )
         self._survey_transport()
         self.assertEqual(self.tick(), 'survey_submitted')
-        self.assertEqual(self.sent_keys, [{'pane_id': 'p3', 'text': '0', 'keys': []}])
+        self.assertEqual(self.sent_keys, [{'pane_id': 'p3', 'keys': ['0']}])
         self.assertEqual(self.tick(), 'survey_pending_no_replay')
+        self.assertEqual(len(self.sent_keys), 1)
+        self.assertFalse(self.sends)
+
+    def test_survey_key_is_not_a_text_paste_and_unknown_writes_never_replay(self):
+        def lost():
+            raise ConnectionError('missing response')
+        self._survey_524(on_key=lost)
+        self.assertEqual(self.tick(), 'evidence_unavailable_ConnectionError')
+        self.assertEqual(self.sent_keys, [dict(pane_id='p3', keys=['0'])])
+        record = self.m.load(self.home/self.m.LEDGER)
+        item, = record['surveys'].values()
+        self.assertEqual(item['phase'], 'write_unknown')
+        self.assertEqual(item['params'], dict(pane_id='p3', text='0', keys=[]))
+        self.assertEqual(item['wire_params'], self.sent_keys[0])
+        self.assertEqual(self.tick(), 'survey_pending_no_replay')
+        for draft in ('0', '00', ' 0', '0  ', 'untouched'):
+            self.frame = self.empty_frame.replace('>', '> ' + draft)
+            self.assertEqual(self.tick(), 'draft_or_unknown')
+        self.assertFalse(self.sends)
+        self.assertEqual(len(self.sent_keys), 1)
+
+    def test_survey_legacy_receipts_readable_but_never_resent(self):
+        self._survey_524()
+        self.assertEqual(self.tick(), 'survey_submitted')
+        path = self.home/self.m.LEDGER
+        data = self.m.load(path)
+        item, = data['surveys'].values()
+        self.assertEqual(item.pop('wire_params'), dict(pane_id='p3', keys=['0']))
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.m.load(path), data)
+        self.assertEqual(self.tick(), 'survey_pending_no_replay')
+        self.assertEqual(len(self.sent_keys), 1)
+        self.assertFalse(self.sends)
+
+    def test_survey_wire_shape_bound_to_pane_and_one_digit(self):
+        self._survey_524()
+        self.assertEqual(self.tick(), 'survey_submitted')
+        path = self.home/self.m.LEDGER
+        data = self.m.load(path)
+        item, = data['surveys'].values()
+        for bad in (None, {}, dict(pane_id='p4', keys=['0']), dict(pane_id='p3', keys=[0]),
+                    dict(pane_id='p3', keys=['0', 'enter']), dict(pane_id='p3', keys=['enter']),
+                    dict(pane_id='p3', keys=['0'], text='0')):
+            with self.subTest(bad=bad):
+                item['wire_params'] = bad
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(self.m.Hold, 'invalid_survey'):
+                    self.m.load(path)
         self.assertEqual(len(self.sent_keys), 1)
         self.assertFalse(self.sends)
 
@@ -1357,7 +1546,7 @@ class Agy524(unittest.TestCase):
             item, = ledger['surveys'].values()
             self.assertEqual((item['phase'], item['input_operations'], item['wire_requests']),
                              ('write_unknown', 1, 1))
-            self.assertEqual(item['params'], envelope['params'])
+            self.assertEqual(item.get('wire_params', item['params']), envelope['params'])
             peer.recv.return_value = (json.dumps(dict(id=envelope['id'], result={})) + '\n').encode()
             if on_key:
                 on_key()
@@ -1801,6 +1990,8 @@ class Agy524(unittest.TestCase):
                      [dict(reply,content='<USER_REQUEST>\nmanual reply'),model],
                      [reply,model,dict(reply,step_index=13)]):
             self.assertEqual(exercise(rows, valid),'pending_no_replay')
+        self.assertEqual(exercise([reply,dict(model, content='x'*600000),dict(model, step_index=13)], valid),
+                         'pending_no_replay')
         self.assertEqual(exercise([reply,model],valid),'native_observed')
         record, = self.m.load(self.home/self.m.LEDGER)['attempts'].values()
         self.assertTrue(record['superseded_by_human'])

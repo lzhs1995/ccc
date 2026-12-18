@@ -55,7 +55,7 @@ import claude_provider_legacy_migration as provider_migration
 import ccc_observation as observation_health
 import ccc_claude_closeout as supervisor_closeout
 import ccc_network_client as network_health
-from ccc_codex_queue import QueueDraftChanged, codex_footer_after_prompt, queue_frame, queue_header_rows
+from ccc_codex_queue import QueueDraftChanged, codex_footer_after_prompt, draft_observation, queue_frame, queue_header_rows
 from ccc_codex_queue import NativeCompletionWatcher, QueueRecovery, native_retry_status_kind
 from ccc_native_processes import (
     NativeProcessIndex, display_identity_matches, display_process,
@@ -793,7 +793,8 @@ class ScreenState:
     # before a subsequent replay can replace a conflicting user draft.
     goal_echo: tuple[int, str] | None = None
     local_409_card: str = ""
-    # Ephemeral digest of a structurally complete single-line composer only.
+    # Ephemeral only. None indicates uncertainty and b'' proves displacement.
+    queue_draft_exact: bool = dataclasses.field(default=False, repr=False, compare=False)
     queue_draft: bytes | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
@@ -3065,21 +3066,16 @@ def _codex_error_scan(
     return error, chrome_rows, marker_row
 
 
-def _queue_draft_digest(grid, row):
-    line = grid.lines[row]
-    if len(line) <= 2:
-        return None
-    text = line[2:]
-    if queue_frame(grid, 'composer_busy', row, text).get('draft') == text:
-        return hashlib.sha256(text.encode()).digest()
-    return None
-
-
 def classify_grid(grid: Grid) -> ScreenState:
     lines = grid.lines
     if _menu_present(lines, grid):
         return ScreenState("menu", screen_signature=grid.signature(), reason="interactive menu")
     composer_kind, composer_row = _composer_status(grid)
+    observed = draft_observation(grid, composer_kind, composer_row)
+    # A moved cursor can disprove ownership but cannot authorize Enter.
+    exact = bool(observed and queue_frame(grid, composer_kind, composer_row,
+                                         lines[composer_row][2:]).get('draft'))
+    draft = dict(queue_draft=observed, queue_draft_exact=exact)
     # The renamed queue banner contains "esc to interrupt".  That used to match
     # Working first, so the queue gate never ran and high-demand stalls looked
     # busy while Codex already held 任务请继续.
@@ -3087,26 +3083,25 @@ def classify_grid(grid: Grid) -> ScreenState:
     if composer_kind != "composer_busy" and _queued_followup_present(lines, queue_row):
         return ScreenState(
             "queued_followup",
-            screen_signature=grid.signature(),
+            screen_signature=grid.signature(), **draft,
             reason="Codex already holds queued follow-up input",
         )
     if _current_working_present(lines):
         return ScreenState("working", screen_signature=grid.signature(), reason="Codex is working")
     if composer_kind == "incompatible" or composer_row is None:
-        return ScreenState("incompatible", screen_signature=grid.signature(), reason="composer cursor/prompt not verified")
+        return ScreenState("incompatible", screen_signature=grid.signature(), **draft, reason="composer cursor/prompt not verified")
     if not _is_codexish(lines, composer_row):
         return ScreenState("non_codex_or_unknown", screen_signature=grid.signature(), reason="Codex UI fingerprint missing")
     occupied = composer_kind == "composer_busy"
-    digest = _queue_draft_digest(grid, composer_row) if occupied else None
-    busy = ScreenState("composer_busy", screen_signature=grid.signature(), reason="composer contains user text",
-                       message_kind="codex", queue_draft=digest)
+    busy = ScreenState("composer_busy", screen_signature=grid.signature(), **draft, reason="composer contains user text",
+                       message_kind="codex")
     if occupied and _queued_followup_present(lines, composer_row):
         return dataclasses.replace(busy, reason="composer contains user text and Codex holds queued input")
     error, chrome_rows, marker_row = _codex_error_scan(grid, composer_row)
     if error is None:
         if occupied:
             return busy
-        return ScreenState("idle", screen_signature=grid.signature(), reason="empty composer without current recoverable error", message_kind="codex")
+        return ScreenState("idle", screen_signature=grid.signature(), **draft, reason="empty composer without current recoverable error", message_kind="codex")
     goal_stalled = any('Goal stalled (/goal resume)' in line
                        for line in lines[composer_row + 1:composer_row + 4])
     goal_candidate = goal_stalled and error.error_type not in PROVIDER_BLOCKED
@@ -3125,7 +3120,7 @@ def classify_grid(grid: Grid) -> ScreenState:
             "error_superseded",
             message_kind="codex",
             error_type=error.error_type,
-            screen_signature=grid.signature(),
+            screen_signature=grid.signature(), **draft,
             reason=f"{error.error_type} recovery blocked by {evidence_kind} at row {evidence_row} (sha256 {evidence_hash})",
             evidence_row=evidence_row,
             evidence_fingerprint=evidence_hash,
@@ -3137,7 +3132,7 @@ def classify_grid(grid: Grid) -> ScreenState:
             "token_exhausted",
             error_type=error.error_type,
             fingerprint=_short_hash(_stable_error_block(error.block)),
-            screen_signature=grid.signature(),
+            screen_signature=grid.signature(), **draft,
             reason="provider token out of quota; needs a new key or a top-up",
             ignored_chrome_rows=tuple(sorted(chrome_rows)),
         )
@@ -3145,7 +3140,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         return ScreenState(
             "provider_blocked", error_type=error.error_type,
             fingerprint=_short_hash(_stable_error_block(error.block)),
-            screen_signature=grid.signature(),
+            screen_signature=grid.signature(), **draft,
             reason=PROVIDER_BLOCKED_REASONS[error.error_type],
             message_kind="codex",
         )
@@ -3167,7 +3162,7 @@ def classify_grid(grid: Grid) -> ScreenState:
         "composer_busy" if occupied else "recoverable_error",
         error_type=error.error_type,
         fingerprint=fingerprint,
-        screen_signature=grid.signature(),
+        screen_signature=grid.signature(), **draft,
         reason=(f"user draft preserved; native Goal proof required for {error.error_type}"
                 if occupied else f"current {error.error_type} error block"),
         message_kind="codex",
@@ -3187,7 +3182,6 @@ def classify_grid(grid: Grid) -> ScreenState:
                              or bool(_codex_new_activity_rows(grid, composer_row))),
         native_goal_only=occupied,
         goal_echo=_goal_echo(grid) if occupied else None,
-        queue_draft=digest,
     )
 
 
@@ -8908,7 +8902,12 @@ class WatchDaemon:
                 client.replay(str(target["workspace_id"]), str(target["surface_id"])),
                 str(target["surface_id"]),
             )
-            return self._native_goal_error_state(target, classify_grid(current_grid), current_grid)
+            observed = classify_grid(current_grid)
+            routed = self._native_goal_error_state(target, observed, current_grid)
+            if routed is observed:
+                return observed
+            return dataclasses.replace(routed, queue_draft=observed.queue_draft,
+                                       queue_draft_exact=observed.queue_draft_exact)
 
         def idle_codex(prefilter_state):
             if (getattr(self, 'jev_classifier', None) is not None
@@ -10296,7 +10295,15 @@ class WatchDaemon:
         # Invalidation precedes all routing, budget and five-second probe gates.
         recovery = self.codex_queue_recovery
         if recovery.has_pending_draft(target['surface_id']):
+            if self._runtime_is_claude(runtime, state) or target.get('source') == 'claude_auto':
+                return state
             recovery.observe_draft(target, state.queue_draft)
+            if state.queue_draft is None or (state.queue_draft and not state.queue_draft_exact):
+                # Do not let a later read replace a missing first observation.
+                if state.kind == 'recoverable_error':
+                    return ScreenState('queue_recovery_unconfirmed', message_kind='codex',
+                                       reason='cannot verify the pending composer')
+                return state
         if target.get("source") == "claude_auto":
             return state
         if (state.kind != "queued_followup" and not (
@@ -10415,6 +10422,8 @@ class WatchDaemon:
         def guarded_key(send, *, editing=False):
             def own_view():
                 checked = view()
+                if not editing and checked.get('draft_unknown'):
+                    return False
                 if not editing and (checked.get('queued') or checked.get('draft') != queue_message):
                     raise QueueDraftChanged()
                 expected = (checked.get("empty") and checked.get("editable")
