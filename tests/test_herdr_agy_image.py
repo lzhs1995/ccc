@@ -161,6 +161,31 @@ class ImageContinuity(unittest.TestCase):
             self.assertEqual(self.tick(), 'agy_image_changed')
         self.assertFalse(self.fx.sends)
 
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('clang') and shutil.which('codesign'),
+                         'Darwin linker and code signing tools required')
+    def test_real_darwin_image_without_lc_uuid(self):
+        # The kernel may report an all-zero UUID for a valid executable.
+        self.stack.close()
+        target = self.fx.home / 'no-uuid'
+        helper = b'extern int getchar(void); int main(void) { getchar(); return 0; }\n'
+        subprocess.run(['clang', '-x', 'c', '-', '-Wl,-no_uuid', '-o', str(target)],
+                       input=helper, check=True, timeout=30)
+        subprocess.run(['codesign', '--force', '--sign', '-', str(target)],
+                       check=True, capture_output=True, timeout=15)
+        with subprocess.Popen([str(target)], stdin=subprocess.PIPE) as child:
+            before, path = self.m._image_kernel(child.pid, deleted=False)
+            self.assertEqual(path, str(target))
+            self.assertEqual(before[:2], (target.stat().st_dev, target.stat().st_ino))
+            self.assertEqual(before[2][:16], bytes(16))
+            self.assertTrue(any(before[2][16:24]))
+            self.assertTrue(any(bytes.fromhex(before[3])))
+            with self.assertRaises(self.m.Hold):
+                self.m._image_kernel(child.pid, deleted=True)
+            target.unlink()
+            self.assertEqual(self.m._image_kernel(child.pid, deleted=True), (before, None))
+            with self.assertRaises(self.m.Hold):
+                self.m._image_kernel(child.pid, deleted=False)
+
     @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('rg'), 'Darwin isolated process probe')
     def test_real_darwin_unlinked_vnode(self):
         # A harmless local helper receives no data. This tests only the kernel evidence.
