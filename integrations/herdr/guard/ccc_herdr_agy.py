@@ -1599,12 +1599,12 @@ def _image_kernel(pid, *, deleted):
     require(csops(pid, 0, ctypes.byref(status), 4) == 0 and status.value & 1
             and not status.value & 0x10000000  # CS_DEBUGGED
             and csops(pid, 5, cdhash, 20) == 0 and any(cdhash.raw), 'agy_image_signature')
-    # Darwin proc_uniqidentifierinfo includes the executable UUID, unique
-    # process identifier and idversion. Reject an unknown kernel ABI.
+    # Mach-O images without LC_UUID have 16 zero bytes. Require the kernel
+    # process unique ID and retain the entire record for identity comparisons.
     unique = ctypes.create_string_buffer(56)
     region = ctypes.create_string_buffer(1272)  # proc_regionwithpathinfo
     require(lib.proc_pidinfo(pid, 17, 0, unique, len(unique)) == len(unique)
-            and any(unique.raw[:16]) and any(unique.raw[16:24])
+            and any(unique.raw[16:24])
             and lib.proc_pidinfo(pid, 8, 0, region, len(region)) == len(region), 'agy_image_region')
     protection, = struct.unpack_from('=I', region.raw)
     dev, mode, links, inode = struct.unpack_from('=IHHQ', region.raw, 96)

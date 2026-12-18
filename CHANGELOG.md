@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.22
+
+- Fix Darwin AGY image attestation for Mach-O executables without an optional `LC_UUID` load command (`integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy_image.py`):
+  - Require a nonzero kernel `p_uniqueid` (and retain the full 56-byte `proc_uniqidentifierinfo` record, `csops` `CDHash`, `codesign --verify --strict`, and `proc_regionwithpathinfo` vnode/link checks) instead of rejecting binaries whose `p_uuid` is 16 zero bytes, allowing live `agy.real` processes to attest (`attested`) for future self-update `ENOENT` recovery.
+  - Add `test_real_darwin_image_without_lc_uuid` compiling and unlinking a real `-Wl,-no_uuid` signed Mach-O binary on macOS.
+
 ## 0.3.21
 
 - Refactor AGY continuation into a resilient, self-healing state machine with AnyRouter consecutive-524 backoff and post-update image continuity (`integrations/herdr/guard/ccc_herdr_agy.py`, `+5` new test modules, 200 AGY unit tests):
