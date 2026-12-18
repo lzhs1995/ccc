@@ -15,6 +15,8 @@ import uuid
 
 PROMPT = '任务请继续'
 LEDGER = 'herdr-agy-input-ledger.json'
+TRANSCRIPT_TAIL_LIMIT = 512 * 1024
+RECEIPT_TRANSCRIPT_LIMIT = 4 * 1024 * 1024
 LOG_TAIL_LIMIT = 4 * 1024 * 1024
 LOG_MAX_TAIL_LIMIT = 32 * 1024 * 1024
 LOG_APPEND_DELTA_LIMIT = 256 * 1024
@@ -263,7 +265,7 @@ def screen_survey_plain(text, extra_502_eof_prefixes=()):
         return None
 
 
-def tail(path, held=None, limit=512 * 1024, *, allow_append=False):
+def tail(path, held=None, limit=TRANSCRIPT_TAIL_LIMIT, *, allow_append=False):
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid()
             and not before.st_mode & 0o022 and path.resolve(strict=True) == path,
@@ -347,9 +349,11 @@ def log_events(data, offset=0, extra_502_eof_prefixes=(), *, receipt_attempt=Non
         elif msg.startswith(('Sending user message to conversation ',
                              'Forwarding user message to conversation ')):
             m = re.fullmatch(r'(Forwarding|Sending) user message to conversation (' + UUID +
-                             r') [(]items=1, media=0[)]', msg)
+                             r') [(]items=1, media=0(, tags=0)?[)]', msg)
             expected_source = {'Forwarding': 'conversation_manager.go', 'Sending': 'server.go'}
-            if m and level == 'I' and where == expected_source[m[1]]:
+            # Only the server's Sending line has a verified zero-tag variant.
+            if (m and level == 'I' and where == expected_source[m[1]]
+                    and (m[3] is None or m[1] == 'Sending')):
                 yield offset, 'prefix', (m[1], m[2]), None
             else:
                 yield offset, 'veto', None, None
@@ -651,6 +655,31 @@ def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
     return proof
 
 
+def _pending_transcript(path, initial, identity, pending):
+    """Recover a displaced receipt anchor only for one submitted input on this store."""
+    pin, start, data = initial
+    if not start:
+        return initial
+    matching = [a for a in pending if a['native']['sid'] == identity['sid']]
+    if len(matching) != 1:
+        return initial
+    prior = matching[0]
+    if (prior['phase'] != 'submitted' or prior['native'] != identity
+            or prior.get('input_operations') != 1):
+        return initial
+    end = prior['position']['end']
+    distance = start + len(data) - end
+    if end > start or distance >= RECEIPT_TRANSCRIPT_LIMIT:
+        return initial
+    # The complete original row fit in the ordinary window at submission.
+    limit = min(RECEIPT_TRANSCRIPT_LIMIT, distance + TRANSCRIPT_TAIL_LIMIT)
+    wider = tail(path, limit=limit)
+    new_pin, new_start, block = wider
+    require(new_pin == pin and new_start + len(block) == start + len(data)
+            and block.endswith(data), 'unstable_tail')
+    return wider if new_start < end else initial
+
+
 def native(process, files, *, min_offset=None, pending=(), extra_502_eof_prefixes=()):
     """Resolve AGY's current store via kernel-held files, including profile homes."""
     locks = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
@@ -684,7 +713,9 @@ def native(process, files, *, min_offset=None, pending=(), extra_502_eof_prefixe
         if need_expand and LOG_TAIL_LIMIT < LOG_MAX_TAIL_LIMIT:
             exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
             require(exp_pin == log_pin, 'writer_replaced')
-    pin, start, data = tail(transcript)
+    initial = tail(transcript)
+    identity = dict(sid=sid, log=list(log_pin), transcript=list(initial[0]), lock=files[lock])
+    pin, start, data = _pending_transcript(transcript, initial, identity, pending)
     if off and min_offset is not None and not need_expand and LOG_TAIL_LIMIT < LOG_MAX_TAIL_LIMIT:
         # Only queued receipts need a pre-error submit chain. Never widen a
         # direct receipt merely because there are fewer than nine submits.
@@ -708,13 +739,14 @@ def native(process, files, *, min_offset=None, pending=(), extra_502_eof_prefixe
                         if sum(end < attempt['log_end'] for end, *_ in chain) < needed:
                             exp_pin, off, log_data = tail(log, files[log], limit=LOG_MAX_TAIL_LIMIT, allow_append=True)
                             require(exp_pin == log_pin, 'writer_replaced')
-                            pin2, start, data = tail(transcript)
-                            require(pin2 == pin, 'writer_replaced')
+                            # Recheck the same transcript after extending the log. Do not
+                            # silently drop an older receipt by reverting to the short tail.
+                            again = tail(transcript, limit=max(TRANSCRIPT_TAIL_LIMIT, len(data)))
+                            require(again == (pin, start, data), 'unstable_tail')
                     break
             break
     item = json.loads(data.splitlines()[-1])
     require(type(item.get('step_index')) is int, 'missing_native_step')
-    identity = dict(sid=sid, log=list(log_pin), transcript=list(pin), lock=files[lock])
     position = dict(step=item['step_index'], end=start+len(data), last=digest(data.splitlines()[-1]))
     return identity, position, (log_pin, off, log_data), (pin, start, data)
 
@@ -827,11 +859,10 @@ def _receipt_timing(item, times, window):
             and ('.' not in item['created_at'] or start <= received <= end))
 
 
-def _queued_receipt(a, log, events, failure, prior, rows):
+def _queued_receipt(a, log, events, failure, prior, rows, window):
     """Reconcile late transcript rows only against the exact pre-error submit chain."""
     if a['phase'] != 'submitted' or a['wire_requests'] != 1 or a.get('sequence_hash'):
         return False
-    window = _receipt_window(a)
     sid = a['native']['sid']
     start = a['write_started_at']
     anchor = json.loads(prior)
@@ -870,16 +901,16 @@ def _queued_receipt(a, log, events, failure, prior, rows):
     times = [_logged_at(log, event, start) for event in after]
     if not _receipt_timing(rows[-1], times, window) or int(times[0]) != int(received):
         return False
-    return _uncontested(log, events[failure+4:], received)
+    return _uncontested(log, events[failure+4:], received, window[1])
 
 
-def _uncontested(log, subsequent, received):
-    # A later event cannot hide a second input within the receipt second.
+def _uncontested(log, subsequent, received, deadline=None):
+    # Exclude contenders in the receipt second and, for wire receipts, through the deadline.
     last = int(received) + 1
     for event in subsequent:
         if event[1] in ('prefix', 'submit', 'veto'):
             when = _logged_at(log, event, received)
-            if when < last:
+            if when < last or (deadline is not None and when <= deadline):
                 return False
             last = when
     return True
@@ -934,19 +965,21 @@ def receipt(attempt, proof, extra_502_eof_prefixes=()):
         return False
     try:
         received = _input_time(rows[-1])
+        # A competing input can fall in the same wire window across a second boundary.
+        window = _receipt_window(attempt)
         last = int(received) + 1
         step = rows[-1]['step_index']
         for raw in remaining:
             other = json.loads(raw)
             if other.get('type') == 'USER_INPUT' or other.get('source') == 'USER_EXPLICIT':
                 stamp = _input_time(other)
-                if stamp < last or other['step_index'] <= step:
+                if stamp < last or stamp <= window[1] or other['step_index'] <= step:
                     return False
                 last, step = stamp, other['step_index']
         if len(rows) > 1:
             if system_count:
                 return False
-            return _queued_receipt(attempt, log, events, failure, prior[-1], rows)
+            return _queued_receipt(attempt, log, events, failure, prior[-1], rows, window)
         prefixes = []
         for n, event in enumerate(events[failure+1:], failure+1):
             _, kind, value, _ = event
@@ -957,10 +990,9 @@ def receipt(attempt, proof, extra_502_eof_prefixes=()):
                 continue
             if kind != 'submit' or value != (identity['sid'], attempt['trajectory']):
                 return False
-            window = _receipt_window(attempt)
             times = [_logged_at(log, e, window[0]) for e in events[failure+1:n+1]]
             return (_receipt_timing(rows[0], times, window)
-                    and _uncontested(log, events[n+1:], received))
+                    and _uncontested(log, events[n+1:], received, window[1]))
     except (KeyError, TypeError, ValueError, OSError, OverflowError):
         return False
     return False
@@ -971,7 +1003,9 @@ def superseded(attempt, proof, extra_502_eof_prefixes=()):
     identity, pos, log, transcript = proof
     _, offset, data = transcript
     cursor = attempt['position']['end'] - offset
-    if (identity != attempt['native'] or not 0 < cursor < len(data)
+    # The larger window is reserved for exact receipts, never human supersession.
+    if (len(data) > TRANSCRIPT_TAIL_LIMIT or identity != attempt['native']
+            or not 0 < cursor < len(data)
             or pos['end'] != offset + len(data) or data[cursor-1:cursor] != b'\n'):
         return False
     prior = data[:cursor].splitlines()
@@ -1111,8 +1145,12 @@ def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
     require(not any(a['native']['sid'] == ev['native']['sid'] and a['phase'] in
                     ('intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(len(attempts) < 2048 and len(surveys) < 2048, 'ledger_full')
+    # A text paste may be bracketed by the terminal. Send exactly the survey key.
+    # Keep the logical v1 shape readable by older guards after a rollback.
     params = dict(pane_id=row['pane_id'], text='0', keys=[])
+    wire_params = dict(pane_id=row['pane_id'], keys=['0'])
     item = surveys[key] = dict(event=ev, target=target, frame=digest(text.encode()), params=params,
+                               wire_params=wire_params,
                                phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
                                input_operations=0, wire_requests=0)
     this_cycle.add(key)
@@ -1125,7 +1163,7 @@ def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
         # Recheck pauses, native progress and the two frames after durable reservation.
         require(verify() == ev, 'changed_before_write')
 
-    response = wire.request(endpoint, row['server'], 'pane.send_input', params,
+    response = wire.request(endpoint, row['server'], 'pane.send_input', wire_params,
                             guard.scope, before_write=before_write)
     require(item['phase'] == 'write_unknown', 'survey_missing_admission')
     if not isinstance(response, dict) or 'error' in response or not isinstance(response.get('result'), dict):
@@ -1482,6 +1520,8 @@ def load(path):
                         event['failure_hash'], event['submit_hash'], event['position']['last']))
                 and isinstance(item['params']['pane_id'], str)
                 and item['params'] == dict(pane_id=item['params']['pane_id'], text='0', keys=[])
+                and ('wire_params' not in item or item['wire_params'] == dict(
+                    pane_id=item['params']['pane_id'], keys=['0']))
                 and type(item['input_operations']) is int and type(item['wire_requests']) is int
                 and item['input_operations'] == item['wire_requests'] == int(started)
                 and ('write_started_at' in item) == started, 'invalid_survey')
@@ -1863,11 +1903,42 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     ev = dict(event, native=identity, position=position)
     ev_key = event_key(ev)
 
+    def verify_survey_binding():
+        # A durable reservation may outlive a pause, foreground switch or redraw.
+        def current_policy():
+            current = json.loads(Path(guard.guard_config['ccc_config']).read_bytes())
+            require(_cmux_policy_ok(guard, current, ws_id, sf_id, wire), 'disabled_or_paused')
+            return current
+
+        found = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, current_policy(), wire)
+        require([v for v in found if v['surface_id'] == sf_id] == [item], 'placement_changed')
+        require(real == guard.process(pid), 'generation_changed')
+        require(_extra_502_eof_prefixes(guard.guard_config) == extra, 'changed_before_write')
+        current, pos, active_log, history = native(
+            real, queue.process_writable_files(pid, identities=True), extra_502_eof_prefixes=extra)
+        require(current == identity and pos == position, 'old_error_or_native_progress')
+        require(provenance(active_log, current['sid'], card, history, extra) == event,
+                'old_error_or_native_progress')
+        require(read_text() == text1, 'screen_changed')
+        require(real == guard.process(pid), 'generation_changed')
+        current_policy()
+
+    survey = ledger.get('surveys', {}).get(ev_key)
+    if survey is not None:
+        require(survey['event'] == ev and survey['target'] == digest(json.dumps(binding, sort_keys=True).encode())
+                and survey['params']['pane_id'] == sf_id, 'different_original')
+        if not survey_mode:
+            require(ev_key not in this_cycle, 'survey_wait_next_cycle')
+
     if survey_mode:
         surveys = ledger.setdefault('surveys', {})
         if ev_key in surveys:
             return 'survey_already_sent'
-        require(len(surveys) < 2048, 'ledger_full')
+        require(ev_key not in attempts, 'already_recorded')
+        require(ev_key not in this_cycle and identity['sid'] not in this_cycle, 'session_pending')
+        require(not any(a['native']['sid'] == identity['sid'] and a['phase'] in (
+            'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
+        require(len(attempts) < 2048 and len(surveys) < 2048, 'ledger_full')
         target_hash = digest(json.dumps(binding, sort_keys=True).encode())
         entry = {
             'phase': 'intent', 'intent_id': uuid.uuid4().hex, 'event': ev,
@@ -1876,14 +1947,17 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
             'input_operations': 0, 'wire_requests': 0,
         }
         surveys[ev_key] = entry
+        this_cycle.update((ev_key, identity['sid']))
         save()
+        verify_survey_binding()
         entry.update(phase='write_unknown', input_operations=1, wire_requests=1, write_started_at=time.time())
         save()
+        verify_survey_binding()
         r = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, '0'], timeout=5)
         if r.returncode == 0:
             entry['phase'] = 'submitted'
             save()
-            return 'survey_dismissed'
+            return 'survey_submitted'
         save()
         return 'write_unknown'
 
@@ -1902,9 +1976,14 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
              input_operations=0, wire_requests=0, input_cas_available=False)
     attempts[ev_key] = a
     save()
-    require(read_text() == text1, 'changed_before_write')
+    if survey is None:
+        require(read_text() == text1, 'changed_before_write')
+    else:
+        verify_survey_binding()
     a.update(input_operations=1, wire_requests=1, phase='write_unknown', write_started_at=time.time())
     save()
+    if survey is not None:
+        verify_survey_binding()
     r1 = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, PROMPT], timeout=5)
     if r1.returncode != 0:
         a['host_response'] = {'error': r1.stderr[:120]}

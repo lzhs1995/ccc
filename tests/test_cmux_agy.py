@@ -101,6 +101,15 @@ class CmuxAgyTest(unittest.TestCase):
         self.assertEqual(agy.screen_survey_plain(survey), ('generation', self.tid, 840))
 
     def test_step_cmux_agy_submits_once_and_skips_herdr_surfaces(self):
+        self._submit_and_reconcile(tagged=False)
+
+    def test_step_cmux_agy_tagged_receipt_never_replays(self):
+        self._submit_and_reconcile(tagged=True)
+
+    def test_step_cmux_agy_tagged_receipt_beyond_transcript_tail(self):
+        self._submit_and_reconcile(tagged=True, grow_after_receipt=True)
+
+    def _submit_and_reconcile(self, *, tagged, grow_after_receipt=False):
         rule = '─' * 60
         footer = '? for shortcuts                 Gemini 4 Neon · medium'
         screen_text = '\n'.join([
@@ -194,11 +203,190 @@ class CmuxAgyTest(unittest.TestCase):
                     'status': 'DONE', 'created_at': datetime.fromtimestamp(when, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
                     'content': '<USER_REQUEST>\n任务请继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>',
                 }) + '\n')
-            with self.log.open('a') as f:
-                f.write(self.submit.replace('1214 23:01:00.000000', clock))
+                if grow_after_receipt:
+                    # Keep valid JSONL rows in the tail while moving the original input outside it.
+                    receipt_end = f.tell()
+                    for step in range(842, 917):
+                        f.write(json.dumps({
+                            'step_index': step, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+                            'status': 'DONE', 'content': 'x' * 8192,
+                        }) + '\n')
+                    self.assertGreater(f.tell() - receipt_end, 512 * 1024)
+            submit = self.submit.replace('1214 23:01:00.000000', clock)
+            prefix = self.log.read_text()
+            if tagged:
+                line = (f'I{clock}  100 server.go:19] Sending user message to conversation '
+                        f'{self.sid} (items=1, media=0, tags=0)\n')
+                self.log.write_text(prefix + line.replace('tags=0', 'tags=1') + submit)
+                rejected = {'panel_inventory': []}
+                agy.step(guard, rejected, state, wire)
+                self.assertEqual(rejected['agy_524']['panels'][0]['status'], 'pending_no_replay')
+                self.assertEqual(len(sent), 2)
+                prefix += line
+            self.log.write_text(prefix + submit)
             snapshot3 = {'panel_inventory': []}
             agy.step(guard, snapshot3, state, wire)
             self.assertEqual(snapshot3['agy_524']['panels'][0]['status'], 'native_received')
+            self.assertEqual(len(sent), 2)
+
+            if grow_after_receipt:
+                original = agy.load(state / agy.LEDGER)['attempts']
+                self.assertEqual([a['phase'] for a in original.values()], ['native_received'])
+                after = {'panel_inventory': []}
+                agy.step(guard, after, state, wire)
+                self.assertNotEqual(after['agy_524']['panels'][0]['status'], 'native_received')
+                self.assertEqual(agy.load(state / agy.LEDGER)['attempts'], original)
+                self.assertEqual(len(sent), 2)
+
+    def _survey_fixture(self):
+        # Real parsers and on-disk ledger, synthetic files and transport.
+        rule = '─' * 60
+        head = ['⚠ ' + agy.PREFIX + 'generating and executing' + agy.SUFFIX,
+                f'Error ID: {self.tid}-840', '']
+        footer = '? for shortcuts                 Gemini 4 Neon · medium'
+        survey = '\n'.join(head + [agy.SURVEY_LINE1_PLAIN, agy.SURVEY_LINE2_PLAIN, '', footer])
+        empty = '\n'.join(head + [rule, '>', rule, footer])
+        pid = 6278
+        surface = dict(id=self.sf, foreground_pgids=[pid],
+                       processes=[dict(pid=pid, pgid=pid, path=str(self.exe))])
+        workspace = dict(id=self.ws, panes=[dict(surfaces=[surface])])
+        process = dict(pid=pid, birth=[100, 1], executable=str(self.exe), argv=[str(self.exe)])
+        panel = SimpleNamespace(frame=survey, empty=empty, process=process, surface=surface,
+                                workspace=workspace, returncode=0, saved=None, sent=[], cycle=set())
+        item = dict(workspace_id=self.ws, surface_id=self.sf, pid=pid)
+        guard = SimpleNamespace(
+            guard_config=dict(armed=True, agy_524=True, agy_binary=str(self.exe),
+                              agy_pin=self.agy_pin, ccc_config=str(self.ccc_cfg)),
+            process=lambda _: dict(panel.process))
+        wire = SimpleNamespace(PROTECTED_PID=0, PROTECTED_SURFACE='PROTECTED',
+                               retryable_zero_input=lambda _: False)
+        files = {p: dict(device=p.stat().st_dev, inode=p.stat().st_ino) for p in (self.log, self.lock)}
+        path = self.root / agy.LEDGER
+
+        def run(_, args, timeout=6):
+            if args[:2] == ['--json', '--id-format']:
+                top = dict(windows=[dict(workspaces=[workspace])])
+                return SimpleNamespace(returncode=0, stdout=json.dumps(top))
+            if args[0] == 'read-screen':
+                return SimpleNamespace(returncode=0, stdout=panel.frame)
+            self.assertIn(args[0], ('send', 'send-key'))
+            panel.sent.append(args)
+            return SimpleNamespace(returncode=panel.returncode, stderr='')
+
+        def tick():
+            ledger = agy.load(path)
+            config = json.loads(self.ccc_cfg.read_text())
+
+            def save():
+                path.write_text(json.dumps(ledger))
+                path.chmod(0o600)
+                self.assertEqual(agy.load(path), ledger)
+                if panel.saved:
+                    panel.saved(ledger)
+
+            with (mock.patch.object(agy, '_cmux_run', side_effect=run),
+                  mock.patch('ccc_codex_queue.process_writable_files', return_value=files)):
+                return agy._cmux_panel(guard, self.cmux_bin, item, config, wire, ledger, save, panel.cycle)
+
+        panel.tick = tick
+        panel.load = lambda: agy.load(path)
+        return panel
+
+    def test_cmux_survey_requires_later_empty_frame_and_preserves_zero(self):
+        p = self._survey_fixture()
+        self.assertEqual(p.tick(), 'survey_submitted')
+        skip = ['send', '--workspace', self.ws, '--surface', self.sf, '0']
+        self.assertEqual(p.sent, [skip])
+        p.frame = p.empty
+        with self.assertRaisesRegex(agy.Hold, '^survey_wait_next_cycle$'):
+            p.tick()
+        p.cycle.clear()
+        p.frame = p.empty.replace('\n>\n', '\n> 0\n')
+        with self.assertRaisesRegex(agy.Hold, '^draft_or_unknown$'):
+            p.tick()
+        self.assertEqual(p.sent, [skip])
+        p.frame = p.empty
+        self.assertEqual(p.tick(), 'submitted')
+        self.assertEqual(p.sent, [skip, skip[:-1] + [agy.PROMPT],
+                                  ['send-key', '--workspace', self.ws, '--surface', self.sf, 'enter']])
+
+    def test_cmux_survey_unknown_not_replayed_after_restart(self):
+        p = self._survey_fixture()
+        p.returncode = 1
+        self.assertEqual(p.tick(), 'write_unknown')
+        p.cycle.clear()
+        self.assertEqual(p.tick(), 'survey_already_sent')
+        self.assertEqual(len(p.sent), 1)
+        self.assertEqual(next(iter(p.load()['surveys'].values()))['phase'], 'write_unknown')
+
+    def test_cmux_survey_rereads_after_each_reservation(self):
+        for phase in ('intent', 'write_unknown'):
+            with self.subTest(phase=phase):
+                p = self._survey_fixture()
+
+                def change(ledger):
+                    if next(iter(ledger['surveys'].values()))['phase'] == phase:
+                        p.frame = p.empty.replace('\n>\n', '\n> 0\n')
+
+                p.saved = change
+                with self.assertRaisesRegex(agy.Hold, '^screen_changed$'):
+                    p.tick()
+                self.assertEqual(p.sent, [])
+                self.assertEqual(next(iter(p.load()['surveys'].values()))['phase'], phase)
+                (self.root / agy.LEDGER).unlink()
+
+    def test_cmux_survey_hot_pause_after_reservation(self):
+        p = self._survey_fixture()
+
+        def pause(ledger):
+            if next(iter(ledger['surveys'].values()))['phase'] == 'write_unknown':
+                self.ccc_cfg.write_text(json.dumps(dict(mode='armed', global_paused=True)))
+
+        p.saved = pause
+        with self.assertRaisesRegex(agy.Hold, '^disabled_or_paused$'):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_survey_rejects_new_foreground(self):
+        p = self._survey_fixture()
+        p.saved = lambda _: p.surface.update(foreground_pgids=[9999])
+        with self.assertRaisesRegex(agy.Hold, '^placement_changed$'):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_survey_rejects_reused_pid(self):
+        p = self._survey_fixture()
+        p.saved = lambda _: p.process.update(birth=[200, 1])
+        with self.assertRaisesRegex(agy.Hold, '^generation_changed$'):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_survey_rejects_native_progress(self):
+        p = self._survey_fixture()
+        p.saved = lambda _: self.tr.write_text(self.tr.read_text().replace('839', '840'))
+        with self.assertRaises(agy.Hold):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_survey_different_workspace_cannot_continue_old_event(self):
+        p = self._survey_fixture()
+        self.assertEqual(p.tick(), 'survey_submitted')
+        self.ws = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEE3'
+        other = self._survey_fixture()
+        other.frame = other.empty
+        with self.assertRaisesRegex(agy.Hold, '^different_original$'):
+            other.tick()
+        self.assertEqual(other.sent, [])
+
+    def test_cmux_survey_changed_event_cannot_continue(self):
+        p = self._survey_fixture()
+        self.assertEqual(p.tick(), 'survey_submitted')
+        p.cycle.clear()
+        p.frame = p.empty
+        self.tr.write_text(self.tr.read_text().replace('"ok"', '"changed"'))
+        with self.assertRaisesRegex(agy.Hold, '^different_original$'):
+            p.tick()
+        self.assertEqual(len(p.sent), 1)
 
     def test_agy_autoupdate_old_binary_and_codesign_verification(self):
         agy_bin = str(self.exe)

@@ -78,23 +78,115 @@ class QueueDraftChanged(Exception):
     """The composer ceased to be the draft created by this attempt."""
 
 
-def queue_frame(grid, kind, row, message):
-    """Input authority requires one whole entry, then one whole composer."""
-    closed = dict(empty=False, draft='', queued=[], editable=False)
-    if (row is None or not grid.cursor.visible or grid.raw.get('full') is False
-            or not message or any(c in message for c in '\r\n\t')):
-        return closed
+def _bordered_multiline(grid):
+    """The cursor may be on a continuation row with no prompt glyph."""
+    cursor = grid.cursor.row
+    border = '─' * grid.columns
+    start = next((r + 1 for r in range(cursor - 1, -1, -1) if grid.lines[r] == border), None)
+    if start is None or not grid.lines[start].startswith(('› ', '» ')):
+        return False
+    end = next((r for r in range(cursor + 1, grid.rows) if grid.lines[r] == border), None)
+    if end is None or end <= start + 1 or not any(s.strip() for s in grid.lines[start + 1:end]):
+        return False
+    return _composer_extent(grid, end - 1) is not None
+
+
+def _composer_extent(grid, row):
+    """Return the first footer/border row and reject ambiguous geometry."""
+    if (row is None or not grid.cursor.visible
+            or grid.raw.get('full', True) is not True):
+        return None
     below = list(grid.lines[row + 1:])
     if below and below[0] == '─' * grid.columns:
         below.pop(0)
         if not below or not below[0].strip():
-            return closed
+            return None
         below[0] = re.sub(r'^( *gpt-[a-zA-Z0-9._-]+) default(?= +·|$)', r'\1', below[0], flags=re.I)
-    elif sum(bool(line.strip()) for line in below) != 1:
-        # Without a border, a second line might be a user's continuation.
-        return closed
+        end = row + 1
+    else:
+        occupied = [i for i, line in enumerate(below, row + 1) if line.strip()]
+        if len(occupied) != 1:
+            return None
+        end = occupied[0]
     if not codex_footer_after_prompt(below):
+        return None
+    # _render_lines strips whitespace. A separate span between prompt and
+    # footer can be part of a draft even when the rendered line looks empty.
+    if any(row < sp.row < end for sp in grid.spans):
+        return None
+    return end
+
+
+def _explicit_suffix(grid, row, *, bare_prompt=False):
+    """Rendered lines trim whitespace. Check the final occupied cells as well."""
+    last = max((sp for sp in grid.spans if sp.row == row and sp.text),
+               key=lambda sp: sp.column + sp.cell_width, default=None)
+    if last is None or not last.text[-1].isspace():
+        return False
+    if bare_prompt and last.column + last.cell_width == 2:
+        return False
+    # A single dim placeholder may fill the composer width. This exception
+    # never applies to a standalone space, a queue row, or an edited draft.
+    if (bare_prompt and last.column == 2 and last.column + last.cell_width == grid.columns
+            and grid.style(last.style_id).get('faint') and not grid.style(last.style_id).get('invisible')
+            and last.text.rstrip(' ') == 'Ask Codex to do anything'
+            and len(last.text) == last.cell_width
+            and all(sp is last or sp.row != row or sp.column + sp.cell_width <= 2 for sp in grid.spans)):
+        return False
+    return True
+
+
+def draft_observation(grid, kind, row):
+    """None is inconclusive, b'' is displaced, a digest identifies visible text."""
+    if not grid.cursor.visible or grid.raw.get('full', True) is not True:
+        return None
+    if row is None:
+        return b'' if _bordered_multiline(grid) else None
+    if grid.cursor.row != row or kind not in ('empty', 'composer_busy'):
+        return None
+    if _composer_extent(grid, row) is None:
+        # A whitespace-only second line can also belong to a draft. Require
+        # a recognizable footer before treating it as a displacement.
+        if (row + 2 < grid.rows and not grid.lines[row + 1].strip()
+                and any(sp.row == row + 1 and sp.text for sp in grid.spans)
+                and any(grid.lines[row + 2:]) and codex_footer_after_prompt(grid.lines[row + 2:])):
+            return b''
+        # A second visible input line followed by the actual status line
+        # disproves the one-line draft, even if the cursor never moved.
+        tail = [s for s in grid.lines[row + 1:] if s.strip()]
+        if (_bordered_multiline(grid) or (len(tail) > 1 and tail[0] != '─' * grid.columns
+                                          and codex_footer_after_prompt(tail[-1:]))):
+            return b''
+        return None
+    if kind == 'empty':
+        return b''
+    line = grid.lines[row]
+    if not line.startswith(('› ', '» ')):
+        return None
+    text = line[2:]
+    if not text:
+        return None
+    # Moving left is inconclusive. A cursor beyond the visible text or a
+    # trailing space can disprove ownership even when the trimmed text matches.
+    if (_explicit_suffix(grid, row)
+            or grid.cursor.column > 2 + sum(2 if ord(c) > 127 else 1 for c in text)):
+        return b''
+    for sp in grid.spans:
+        if sp.row == row and (grid.style(sp.style_id).get('faint')
+                               or grid.style(sp.style_id).get('invisible')):
+            return None
+    # A moved cursor cannot authorize Enter. Different visible text still
+    # revokes ownership before a pause, throttle or later repaint.
+    return hashlib.sha256(text.encode()).digest()
+
+
+def queue_frame(grid, kind, row, message):
+    """Input authority requires one whole entry, then one whole composer."""
+    closed = dict(empty=False, draft='', queued=[], editable=False)
+    if not message or any(c in message for c in '\r\n\t'):
         return closed
+    if grid.cursor.row != row or _composer_extent(grid, row) is None:
+        return {**closed, 'draft_unknown': draft_observation(grid, kind, row) is None}
     lines = grid.lines[:row]
     headers = list(queue_header_rows(lines))
     arrows = [i for i, line in enumerate(lines) if line.strip().startswith('↳')]
@@ -104,6 +196,9 @@ def queue_frame(grid, kind, row, message):
         _, stop = headers[0]
         entry = arrows[0]
         if entry != stop or lines[entry].strip() != '↳ ' + message or entry + 1 >= row:
+            return closed
+        if (grid.cursor.column != 2 or _explicit_suffix(grid, entry)
+                or _explicit_suffix(grid, entry + 1) or _explicit_suffix(grid, row, bare_prompt=True)):
             return closed
         hint = lines[entry + 1].strip()
         if _QUEUE_HINT.fullmatch(hint):
@@ -128,12 +223,15 @@ def queue_frame(grid, kind, row, message):
         return dict(empty=True, draft='', queued=[message], editable=True, edit_key=edit_key)
     if (kind != 'composer_busy' or grid.lines[row] not in ('› ' + message, '» ' + message)
             or grid.cursor.column != 2 + sum(2 if ord(c) > 127 else 1 for c in message)):
+        observed = draft_observation(grid, kind, row)
+        return {**closed, 'draft_unknown': observed in (None, hashlib.sha256(message.encode()).digest())}
+    if _explicit_suffix(grid, row):
         return closed
     for span in grid.spans:
-        if span.row == row and span.text.strip():
+        if span.row == row:
             style = grid.style(span.style_id)
             if style.get('faint') or style.get('invisible') or span.column + span.cell_width > grid.cursor.column:
-                return closed
+                return {**closed, 'draft_unknown': True}
     return dict(empty=False, draft=message, queued=[], editable=False)
 
 
@@ -1225,7 +1323,7 @@ class QueueRecovery:
             for key, item in pending:
                 message = item.get('message', self.message)
                 if (target.get('workspace_id') == item.get('workspace_id')
-                        and message and fingerprint == hashlib.sha256(message.encode()).digest()):
+                        and (fingerprint is None or (message and fingerprint == hashlib.sha256(message.encode()).digest()))):
                     continue
                 self.write_attempt(key, {**item, 'phase': 'draft_changed'})
 
@@ -1268,6 +1366,9 @@ class QueueRecovery:
                 # Legacy unconfirmed records cannot prove continuous ownership.
                 return "" if previous['phase'] == 'submitted' else "queue_recovery_unconfirmed"
             if previous and previous['phase'] == 'edited':
+                # Older releases persisted edited on transport ACK alone.
+                if previous.get('echo_verified') is not True:
+                    return 'queue_recovery_unconfirmed'
                 record = previous
                 view = read_view()
             else:
@@ -1282,7 +1383,9 @@ class QueueRecovery:
                     # Only a proven refusal before input can release Edit.
                     self.write_attempt(key, {**record, 'phase': 'edit_refused'})
                     return ""
-                self.write_attempt(key, {**record, 'phase': 'edited'})
+                # The edit may have been accepted without any observable echo.
+                # On timeout or restart this phase permits neither key.
+                self.write_attempt(key, {**record, 'phase': 'awaiting_echo'})
                 # The transport may acknowledge the key one redraw before the
                 # TUI updates. Only re-read the exact original queue, bounded
                 # by two additional frames. Never resend Edit or poll a draft.
@@ -1295,12 +1398,19 @@ class QueueRecovery:
                     if not authorized() or not valid():
                         break
 
+            if view.get('draft_unknown'):
+                return 'queue_recovery_unconfirmed'
             if view.get('queued') or view.get('draft') != message:
                 # Once an unrelated draft is observed, matching text later is
                 # insufficient evidence of ownership, including across restart.
                 self.write_attempt(key, {**record, 'phase': 'draft_changed'})
                 return "queue_recovery_unconfirmed"
-            if view.get('busy') or not authorized() or not valid():
+            if view.get('busy'):
+                return 'queue_recovery_unconfirmed'
+            if record.get('phase') != 'edited':
+                record = {**record, 'phase': 'edited', 'echo_verified': True}
+                self.write_attempt(key, record)
+            if not authorized() or not valid():
                 return "queue_recovery_unconfirmed"
             self.write_attempt(key, {**record, 'phase': 'submitting'})
             if enter() is False:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.19
+
+- Fix AGY native receipt reconciliation, survey dismissal key transport, and expanded receipt lookback (`ccc_herdr_agy`, `tests/test_herdr_agy`, `tests/test_cmux_agy`):
+  - Recognize the exact `I/server.go Sending (items=1, media=0, tags=0)` native log prefix so valid AGY continuations are no longer vetoed into permanent `pending_no_replay`.
+  - Send AGY survey dismissal as a single-byte digit key (`0`) rather than bracketed paste (1 byte vs 13 bytes under bracketed paste mode), and recheck screen/policy/foreground before pure-`cmux` survey reservation without same-cycle prompt follow-up.
+  - Expand transcript lookback up to `4 MiB` (leaving normal `512 KiB` scans unchanged) strictly for reconciling an existing submitted pending attempt's exact native receipt while denying competing transcript/log inputs across the full wire window and never using expanded reads for human supersession.
+- Harden Codex stranded-queue echo verification and cursor-trailing whitespace handling (`ccc_codex_queue`, `cmux_codex_watch`, root & `integrations/herdr/runtime`, `tests/test_codex_queue_boundaries`):
+  - Keep `awaiting_echo` until the complete echoed draft is verified (Edit ACK alone cannot authorize a later identical draft); retire attempts on explicit trailing spaces, faint/hidden blanks, or confirmed cursor displacement so matching text later cannot re-authorize them.
+
 ## 0.3.18
 
 - Enforce continuous draft ownership, bounded post-Edit paint polling, and exact `⇧←` default queue-edit keybinding support for Codex stranded-queue recovery across standalone `cmux`, embedded Herdr runtime, and paired runtime (`ccc_codex_queue`, `cmux_codex_watch`):
