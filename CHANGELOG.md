@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.21
+
+- Refactor AGY continuation into a resilient, self-healing state machine with AnyRouter consecutive-524 backoff and post-update image continuity (`integrations/herdr/guard/ccc_herdr_agy.py`, `+5` new test modules, 200 AGY unit tests):
+  - **Self-healing deduplication & supersession**: Share `SID + trajectory + native failure index` tracking across Herdr and pure-`cmux`; reconcile original receipts via original logs and continuous transcripts first, then retire prior pending attempts to `native_observed` / `superseded` (with zero sends on the reconciliation cycle) once an independent newer submission reaches model completion or a screen-matched native failure under exited/replaced PID proof.
+  - **Structured `Sending (...)` parser & bounded card folding**: Tolerate field reordering and verified zero-valued extensions (`tags`, `files`, `images`, `attachments`) alongside `items=1, media=0` while rejecting duplicate/conflicting/unknown keys; bound wrapped card reconstruction (up to 8 body lines, 3 ID lines) and recheck before write.
+  - **Self-update `ENOENT` image continuity**: Allow processes previously signature-verified in the running observer to continue after CLI self-updates unlink the old binary path when kernel image identity, process birth, foreground PTY, unique SID lock, and transcript continuity all remain intact (single foreground process required for pure-`cmux`; read-only fallback otherwise).
+  - **Consecutive-524 error-anchored backoff with stagger (integrating P2 `cooldown.patch`)**: For Herdr AnyRouter generation/summary 524 failures when prior backoff `> 0`, anchor cooldown at the verified log error timestamp and stagger by `0..min(30, delay//3)` s (`15–20`, `30–40`, `60–80`, `120–150`, `300–330` s), keeping first-error recovery immediate and resetting on `MODEL DONE`, while retaining `_receipt_cycle()` hook intact.
+
 ## 0.3.20
 
 - Add opt-in zero-input AGY historical receipt reconciliation (`_receipt_cycle` in `integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy_reconcile.py`):

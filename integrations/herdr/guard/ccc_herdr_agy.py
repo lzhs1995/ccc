@@ -1,4 +1,4 @@
-"""Two AGY 524 errors only, in authenticated Herdr panes. Never select by title."""
+"""Allowlisted AGY failures in authenticated Herdr and cmux terminals. Never select by title."""
 from __future__ import annotations
 
 import hashlib
@@ -114,28 +114,80 @@ def digest(data):
 
 
 MAX_CARD_ROWS = 8
+MAX_ID_ROWS = 3
+MAX_CARD_CHARS = 4096
+_EOF_SCREEN_HEAD = re.compile(EOF_502_PREFIX.replace(' ', ' +'))
+
+
+def _ink_joins(rows):
+    """Ink may break a word or consume one space between words."""
+    parts = [part.lstrip(' ') for part in rows]
+    for seps in itertools.product(('', ' '), repeat=len(parts) - 1):
+        yield parts[0] + ''.join(sep + part for sep, part in zip(seps, parts[1:]))
+
+
+def _screen_message(message):
+    # Only fixed display text can lose padding. Preserve the pinned relay verbatim.
+    head = _EOF_SCREEN_HEAD.match(message)
+    if head:
+        relay, marker, tail = message[head.end():].rpartition('EOF ')
+        if marker:
+            return EOF_502_PREFIX + relay + re.sub(' +', ' ', marker + tail)
+        return message
+    return re.sub(' +', ' ', message).replace('Message:,', 'Message: ,')
 
 
 def _match_wrapped_card(raw_seg, clean_seg, extra_502_eof_prefixes=()):
     """Require a unique full allowlisted message across at most seven physical breaks."""
-    if not 1 <= len(clean_seg) <= MAX_CARD_ROWS or not all(clean_seg):
+    if (not 1 <= len(clean_seg) <= MAX_CARD_ROWS or not all(clean_seg)
+            or sum(map(len, raw_seg)) > MAX_CARD_CHARS):
         return None
 
     def messages():
         if len(clean_seg) > 1:
-            yield ''.join(SGR.sub('', x) for x in raw_seg)[2:]
-        for seps in itertools.product(('', ' '), repeat=len(clean_seg) - 1):
-            yield clean_seg[0][2:] + ''.join(sep + part for sep, part in zip(seps, clean_seg[1:]))
+            yield ''.join(SGR.sub('', x) for x in raw_seg).lstrip(' ')[2:].lstrip(' ')
+        for joined in _ink_joins(clean_seg):
+            yield joined[2:].lstrip(' ')
 
     matched = kind = None
-    for message in messages():
-        candidate = match_allowed(message, extra_502_eof_prefixes)
-        if candidate is not None:
-            # Different pinned relay strings can map to the same 502 kind.
-            if matched is not None and matched != message:
-                return None
-            matched, kind = message, candidate
+    for text in messages():
+        for message in (text, _screen_message(text)):
+            candidate = match_allowed(message, extra_502_eof_prefixes)
+            if candidate is not None:
+                # Different pinned relay strings can map to the same 502 kind.
+                if matched is not None and matched != message:
+                    return None
+                matched, kind = message, candidate
     return kind
+
+
+def _colored_fragment(row, color):
+    """Require each complete card fragment in the pinned color."""
+    prefix = f'\x1b[0m\x1b[38;5;{color}m'
+    row = row.lstrip(' ')
+    if not row.startswith(prefix):
+        return False
+    content = row[len(prefix):].rstrip(' ').removesuffix('\x1b[0m')
+    return bool(content.strip(' ')) and '\x1b' not in content
+
+
+def _latest_error_id(lines, end, raw=None):
+    """Read only the adjacent ID block. Do not extend a complete ID with later digits."""
+    for start in range(end, max(0, end - MAX_ID_ROWS), -1):
+        row = lines[start]
+        require(row and len(row) <= 128, 'no_latest_error_id')
+        if raw is not None:
+            require(_colored_fragment(raw[start], 8), 'no_latest_error_id')
+        if not row.lstrip(' ').startswith('E'):
+            continue
+        for stop in range(start, end + 1):
+            for joined in _ink_joins(lines[start:stop + 1]):
+                m = ID.fullmatch(re.sub(' +', ' ', joined))
+                if m:
+                    require(stop == end, 'no_latest_error_id')
+                    return start, m
+        break
+    raise Hold('no_latest_error_id')
 
 
 def _parse_error_card_above(raw, lines, end_idx, extra_502_eof_prefixes=()):
@@ -144,11 +196,10 @@ def _parse_error_card_above(raw, lines, end_idx, extra_502_eof_prefixes=()):
         i -= 1
     while i >= 0 and not lines[i]:
         i -= 1
-    m = ID.fullmatch(lines[i]) if i >= 1 else None
-    require(m and raw[i].startswith('\x1b[0m\x1b[38;5;8mError ID: '), 'no_latest_error_id')
+    i, m = _latest_error_id(lines, i, raw)
     for j in range(i - 1, max(-1, i - MAX_CARD_ROWS - 1), -1):
-        require(raw[j].startswith('\x1b[0m\x1b[38;5;1m'), 'untrusted_error_card')
-        if lines[j].startswith('⚠ '):
+        require(_colored_fragment(raw[j], 1), 'untrusted_error_card')
+        if lines[j].lstrip(' ').startswith('⚠ '):
             kind = _match_wrapped_card(raw[j:i], lines[j:i], extra_502_eof_prefixes)
             if kind is not None:
                 return kind, m[1], int(m[2])
@@ -213,11 +264,10 @@ def _parse_error_card_above_plain(lines, end_idx, extra_502_eof_prefixes=()):
         i -= 1
     while i >= 0 and not lines[i]:
         i -= 1
-    m = ID.fullmatch(lines[i]) if i >= 1 else None
-    require(m, 'no_latest_error_id')
+    i, m = _latest_error_id(lines, i)
     for j in range(i - 1, max(-1, i - MAX_CARD_ROWS - 1), -1):
         require(bool(lines[j]), 'untrusted_error_card')
-        if lines[j].startswith('⚠ '):
+        if lines[j].lstrip(' ').startswith('⚠ '):
             kind = _match_wrapped_card(lines[j:i], lines[j:i], extra_502_eof_prefixes)
             if kind is not None:
                 return kind, m[1], int(m[2])
@@ -330,6 +380,23 @@ def _recorded_502(attempt, offset, line, msg):
                              r'Status: UNAVAILABLE, Details: \[\]', msg) is not None)
 
 
+_SENDING_FIELDS = {'items': '1', 'media': '0', 'tags': '0',
+                   'files': '0', 'images': '0', 'attachments': '0'}
+
+
+def _sending_counts(body):
+    """Closed set of explicit counts. Never let a second occurrence mask a conflict."""
+    if len(body) > 128:
+        return False
+    seen = set()
+    for field in body.split(', '):
+        key, sep, value = field.partition('=')
+        if not sep or key in seen or _SENDING_FIELDS.get(key) != value:
+            return False
+        seen.add(key)
+    return {'items', 'media'} <= seen
+
+
 def log_events(data, offset=0, extra_502_eof_prefixes=(), *, receipt_attempt=None):
     duplicate = None
     for line in data.splitlines(keepends=True):
@@ -349,11 +416,11 @@ def log_events(data, offset=0, extra_502_eof_prefixes=(), *, receipt_attempt=Non
         elif msg.startswith(('Sending user message to conversation ',
                              'Forwarding user message to conversation ')):
             m = re.fullmatch(r'(Forwarding|Sending) user message to conversation (' + UUID +
-                             r') [(]items=1, media=0(, tags=0)?[)]', msg)
-            expected_source = {'Forwarding': 'conversation_manager.go', 'Sending': 'server.go'}
-            # Only the server's Sending line has a verified zero-tag variant.
-            if (m and level == 'I' and where == expected_source[m[1]]
-                    and (m[3] is None or m[1] == 'Sending')):
+                             r') [(]([^()]*)[)]', msg)
+            if (m and level == 'I'
+                    and ((m[1] == 'Sending' and where == 'server.go' and _sending_counts(m[3]))
+                         or (m[1] == 'Forwarding' and where == 'conversation_manager.go'
+                             and m[3] == 'items=1, media=0'))):
                 yield offset, 'prefix', (m[1], m[2]), None
             else:
                 yield offset, 'veto', None, None
@@ -998,82 +1065,210 @@ def receipt(attempt, proof, extra_502_eof_prefixes=()):
     return False
 
 
-def superseded(attempt, proof, extra_502_eof_prefixes=()):
-    """A later independent human request plus model work is observation only."""
-    identity, pos, log, transcript = proof
-    _, offset, data = transcript
-    cursor = attempt['position']['end'] - offset
-    # The larger window is reserved for exact receipts, never human supersession.
-    if (len(data) > TRANSCRIPT_TAIL_LIMIT or identity != attempt['native']
-            or not 0 < cursor < len(data)
-            or pos['end'] != offset + len(data) or data[cursor-1:cursor] != b'\n'):
+def _previous_owner_gone(guard, prior, leader):
+    """Only a verified newer process may reconcile a predecessor on this SID."""
+    from ccc_request_recovery import process_absent
+    pid, old = prior['pid'], prior['birth']
+    if (type(pid) is not int or not 1 < pid < 2**31 or not callable(getattr(guard.scope, 'birth', None))
+            or not all(isinstance(v, list) and len(v) == 2 and all(type(n) is int for n in v)
+                       for v in (old, leader['birth'])) or leader['birth'] <= old
+            or guard.scope.birth(leader['pid']) != leader['birth']):
         return False
-    prior = data[:cursor].splitlines()
-    if not prior or digest(prior[-1]) != attempt['position']['last']:
-        return False
+    birth = guard.scope.birth(pid)
+    return birth > old if birth is not None else process_absent(pid)
+
+
+def _file_version(path, pin):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+            and not st.st_mode & 0o022 and path.resolve(strict=True) == path
+            and (st.st_dev, st.st_ino) == tuple(pin), 'changed_evidence')
+    return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _store_paths(leader, identity):
+    import ccc_codex_queue as queue
+    files = queue.process_writable_files(leader['pid'], identities=True)
+    locks = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
+    logs = [p for p in files if p.parent.name == 'log' and re.fullmatch(r'cli-[0-9_]+\.log', p.name)]
+    require(len(locks) == len(logs) == 1, 'ambiguous_native_files')
+    lock, log = locks[0], logs[0]
+    root = lock.parent.parent
+    require(lock.stem == identity['sid'] and files[lock] == identity['lock']
+            and root.name == 'antigravity-cli' and log.parent.parent == root
+            and files[log] == dict(device=identity['log'][0], inode=identity['log'][1]), 'mixed_store')
+    tr = root / 'brain' / lock.stem / '.system_generated/logs/transcript.jsonl'
+    return lock, log, tr
+
+
+def _old_proof(a, observed, leader, extra):
+    """Reopen only the original inode in the current kernel-bound profile.
+
+    The ledger never supplies a pathname. Do not read arbitrary archived logs
+    or carry a previous generation's authority over to the active terminal.
+    """
+    cur, pos, _, tr = observed
+    old = a['native']
+    lock, active, path = _store_paths(leader, cur)
+    found = None
+    with os.scandir(active.parent) as entries:
+        for i, entry in enumerate(entries):
+            require(i < 4096, 'history_scan_limit')
+            if entry.inode() == old['log'][1] and re.fullmatch(r'cli-[0-9_]+\.log', entry.name):
+                require(found is None, 'ambiguous_previous_log')
+                found = Path(entry.path)
+    if found is None:
+        return None
+
+    def versions():
+        return (_file_version(found, old['log']), _file_version(path, old['transcript']),
+                _file_version(lock, (old['lock']['device'], old['lock']['inode'])))
+
+    before = versions()
+    require(before[1][0] == pos['end'], 'changed_evidence')
+    log = tail(found, dict(device=old['log'][0], inode=old['log'][1]), limit=LOG_MAX_TAIL_LIMIT)
+    tr = _pending_transcript(path, tr, old, [a])
+    stop, end = a['log_end'] - log[1], a['position']['end'] - tr[1]
+    if not (0 < stop < len(log[2]) and 0 < end < len(tr[2])):
+        return None
+    events = list(log_events(log[2][:stop], log[1], extra, receipt_attempt=a))
+    if not events or events[-1] != (a['log_end'], 'error', a['kind'], a['failure_hash']):
+        return None
+    start = next((e for e in reversed(events[:-1]) if e[1] != 'error'), None)
+    if not start or start[1:] != ('submit', (old['sid'], a['trajectory']), a['submit_hash']):
+        return None
+    original = old, pos, log, tr
+    ok = receipt(a, original, extra)
+    require(before == versions() and (lock, active, path) == _store_paths(leader, cur), 'changed_evidence')
+    return original if ok else None
+
+
+def _progress_evidence(a, observed, extra, read_card):
+    """Identify a later independent turn. It is never a delivery receipt."""
+    identity, pos, log, tr = observed
+    _, deadline = _receipt_window(a)
+    pin, off, block = tr
+    cursor = a['position']['end'] - off
+    if (len(block) > TRANSCRIPT_TAIL_LIMIT or list(pin) != a['native']['transcript'] or not 0 < cursor < len(block)
+            or pos['end'] != off + len(block) or block[cursor-1:cursor] != b'\n'):
+        return None
+    anchor = block[:cursor].splitlines()[-1]
+    if digest(anchor) != a['position']['last'] or json.loads(anchor)['step_index'] != a['index'] - 1:
+        return None
+    user = model = None
+    for n, raw in enumerate(block[cursor:].splitlines(), a['index'] + 1):
+        row = json.loads(raw)
+        if (type(row['step_index']) is not int or row['step_index'] != n or row.get('status') != 'DONE'):
+            return None
+        source, kind = row.get('source'), row.get('type')
+        if source == 'SYSTEM' and kind in ('SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE'):
+            continue
+        if source == 'USER_EXPLICIT' and kind == 'USER_INPUT':
+            text = _request_text(row.get('content'))
+            stamp = _input_time(row)
+            if not text or not text.strip() or user and stamp < int(user[0]) + 1:
+                return None
+            user, model = (stamp, n, text.strip()), None
+        elif source == 'MODEL' and kind in ('PLANNER_RESPONSE', 'GENERIC') and user:
+            model = _input_time(row)
+            if model < user[0]:
+                return None
+        else:
+            return None
+    if (not user or user[0] <= deadline or user[2] == PROMPT or pos['step'] != n
+            or max(user[0], model or 0) > time.time() + 2):
+        return None
+    events = list(log_events(log[2], log[1], extra, receipt_attempt=a))
+    if identity['log'] == a['native']['log']:
+        target = (a['log_end'], 'error', a['kind'], a['failure_hash'])
+        if target not in events:
+            return None
+        events = events[events.index(target)+1:]
+    submits = [i for i, e in enumerate(events) if e[1] == 'submit']
+    if not submits:
+        return None
+    last = submits[-1]
+    if (events[last][2] != (identity['sid'], a['trajectory']) or events[last][3] == a['submit_hash']
+            or len(submits) > 1 and _logged_at(log, events[submits[-2]], user[0]) >= int(user[0])):
+        return None
+    first = last
+    while first > 0 and events[first-1][1] == 'prefix':
+        first -= 1
+    prefix = [e[2] for e in events[first:last]]
+    valid = ((), ('Sending',), ('Forwarding',), ('Forwarding', 'Sending'))
+    if (prefix not in ([(v, identity['sid']) for v in group] for group in valid)
+            or any(e[1] == 'veto' for e in events[(submits[-2]+1 if len(submits) > 1 else 0):last])):
+        return None
+    times = [_logged_at(log, e, user[0]) for e in events[first:last+1]]
+    if times != sorted(times) or times[0] <= deadline or int(times[-1]) != int(user[0]):
+        return None
+    result = dict(step=user[1], submit_hash=events[last][3], position=pos)
+    if model and len(events) == last + 1:
+        return dict(result, reason='independent_model')
+    if len(events) != last + 2 or events[-1][1] != 'error':
+        return None
+    card = read_card()
+    event = provenance(log, identity['sid'], card, tr, extra)
+    failed_at = _logged_at(log, events[-1], user[0])
+    if (card != read_card() or event['index'] != pos['step'] + 1 or event['index'] <= a['index']
+            or event['trajectory'] != a['trajectory'] or event['failure_hash'] == a['failure_hash']
+            or not times[-1] <= failed_at <= time.time() + 2):
+        return None
+    return dict(result, reason='independent_failure', next_event=event_key(dict(event, native=identity)))
+
+
+def _resolve_pending(guard, wire, pending, observed, leader, binding, save, this_cycle, read_card, recheck):
+    """Both hosts consume the same event once. Resolution never authorizes input."""
+    require(len(pending) == 1, 'ambiguous_pending')
+    a, = pending
+    sid = a['native']['sid']
+    require(sid not in this_cycle, 'session_pending')
+    this_cycle.add(sid)
+    # The one-shot repair owns its exact targets, including disputed entries.
+    plan = guard.guard_config.get('agy_receipt_repair')
+    if plan is not None and (not isinstance(plan, dict) or event_key(a) in plan):
+        return 'pending_no_replay'
+    if proven_unwritten(a):
+        a['phase'] = 'prewrite_refused'
+        save()
+        return 'recovered_before_write'
+    identity, pos, _, _ = observed
+    if (a['phase'] not in ('submitted', 'write_unknown') or a.get('input_operations') != 1
+            or dict(identity, log=a['native']['log']) != a['native']
+            or pos['end'] <= a['position']['end']):
+        return 'pending_no_replay'
+    extra = _extra_502_eof_prefixes(guard.guard_config)
+    original = a['processes'][0]
+    same = (original['pid'], original['birth']) == (leader['pid'], leader['birth'])
+    if same and (a['binding'] != binding or original != leader):
+        return 'pending_no_replay'
+    if not same and not _previous_owner_gone(guard, original, leader):
+        return 'pending_no_replay'
     try:
-        _, deadline = _receipt_window(attempt)
-        _, off, raw_log = log
-        events = list(log_events(raw_log, off, extra_502_eof_prefixes, receipt_attempt=attempt))
-        failure = next((i for i, event in enumerate(events) if event == (
-            attempt['log_end'], 'error', attempt['kind'], attempt['failure_hash'])), None)
-        if failure is None:
-            return False
-        # A late queued row, a disputed continuation, or a different native
-        # trajectory cannot retire the outstanding attempt via this fallback.
-        rows = iter(data[cursor:].splitlines())
-        for step, raw in enumerate(rows, attempt['index'] + 1):
-            item = json.loads(raw)
-            if (type(item.get('step_index')) is not int or item['step_index'] != step
-                    or item.get('status') != 'DONE'):
-                return False
-            if item.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT') and item.get('source') == 'SYSTEM':
-                continue
-            text = _request_text(item.get('content'))
-            if (item.get('type') != 'USER_INPUT' or item.get('source') != 'USER_EXPLICIT'
-                    or not text or not text.strip() or text.strip() == PROMPT):
-                return False
-            user_time = _input_time(item)
-            break
+        if identity == a['native']:
+            received = receipt(a, observed, extra)
         else:
-            return False
-        if user_time <= deadline:
-            return False
-        suffix = events[failure + 1:]
-        prefixes = []
-        for n, event in enumerate(suffix):
-            if event[1] == 'prefix' and event[2][1] == identity['sid']:
-                prefixes.append(event[2][0])
-                continue
-            if (prefixes not in ([], ['Sending'], ['Forwarding'], ['Forwarding', 'Sending'])
-                    or event[1:3] != ('submit', (identity['sid'], attempt['trajectory']))):
-                return False
-            times = [_logged_at(log, e, user_time) for e in suffix[:n+1]]
-            if (times[0] <= deadline or times != sorted(times) or int(times[-1]) != int(user_time)
-                    or not _uncontested(log, suffix[n+1:], user_time)):
-                return False
-            break
+            received = _old_proof(a, observed, leader, extra) is not None
+        if received:
+            accepted = a['phase'] == 'submitted' and wire.single_input_wire_proven(a)
+            update = dict(phase='native_received' if accepted else 'native_observed')
         else:
-            return False
-        for index, raw in enumerate(rows, step + 1):
-            model = json.loads(raw)
-            if (type(model.get('step_index')) is not int or model['step_index'] != index
-                    or model.get('status') != 'DONE'):
-                return False
-            if model.get('type') in ('SYSTEM_MESSAGE', 'CHECKPOINT') and model.get('source') == 'SYSTEM':
-                continue
-            if (model.get('source') != 'MODEL' or model.get('type') not in ('PLANNER_RESPONSE', 'GENERIC')
-                    or _input_time(model) < user_time):
-                return False
-            for rest in rows:
-                later = json.loads(rest)
-                if later.get('type') == 'USER_INPUT' or later.get('source') == 'USER_EXPLICIT':
-                    if _input_time(later) < int(user_time) + 1 or later['step_index'] <= index:
-                        return False
-            return True
-    except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
-        return False
-    return False
+            progress = _progress_evidence(a, observed, extra, read_card)
+            if not progress:
+                return 'pending_no_replay'
+            update = dict(phase='native_observed', resolution='superseded',
+                          superseded_by_human=True, successor=progress)
+        if not same or identity != a['native'] or not received:
+            fresh = recheck()
+            if fresh[:2] != observed[:2] or fresh[2][:2] != observed[2][:2]:
+                return 'pending_no_replay'
+            if not received and _progress_evidence(a, fresh, extra, read_card) != progress:
+                return 'pending_no_replay'
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, IndexError, OverflowError):
+        return 'pending_no_replay'
+    a.update(update, received_at=time.time(), sender_proven=False)
+    save()
+    return a['phase']
 
 
 def policy(guard, endpoint):
@@ -1142,6 +1337,7 @@ def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
         return 'survey_pending_no_replay'
     attempts = ledger['attempts']
     require(key not in attempts, 'already_recorded')
+    require(ev['native']['sid'] not in this_cycle, 'session_pending')
     require(not any(a['native']['sid'] == ev['native']['sid'] and a['phase'] in
                     ('intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(len(attempts) < 2048 and len(surveys) < 2048, 'ledger_full')
@@ -1153,7 +1349,7 @@ def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
                                wire_params=wire_params,
                                phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
                                input_operations=0, wire_requests=0)
-    this_cycle.add(key)
+    this_cycle.update((key, ev['native']['sid']))
     save()
 
     def before_write():
@@ -1380,6 +1576,221 @@ def select_agy_process(guard, terminal, agy_binary, wire=None):
     return leader
 
 
+def _image_kernel(pid, *, deleted):
+    """Pin the Darwin main text vnode, process instance and live code directory."""
+    import ctypes
+    import errno
+    import struct
+    import sys
+    require(sys.platform == 'darwin' and type(pid) is int and 1 < pid < 2**31,
+            'agy_image_unavailable')
+    lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    csops = ctypes.CDLL(None, use_errno=True).csops
+    path = ctypes.create_string_buffer(4096)
+    ctypes.set_errno(0)
+    count = lib.proc_pidpath(pid, path, len(path))
+    error = ctypes.get_errno()
+    if deleted:
+        require(count == 0 and error == errno.ENOENT, 'agy_image_not_unlinked')
+    else:
+        require(0 < count < len(path), 'agy_image_unavailable')
+    status = ctypes.c_uint32()
+    cdhash = ctypes.create_string_buffer(20)
+    require(csops(pid, 0, ctypes.byref(status), 4) == 0 and status.value & 1
+            and not status.value & 0x10000000  # CS_DEBUGGED
+            and csops(pid, 5, cdhash, 20) == 0 and any(cdhash.raw), 'agy_image_signature')
+    # Darwin proc_uniqidentifierinfo includes the executable UUID, unique
+    # process identifier and idversion. Reject an unknown kernel ABI.
+    unique = ctypes.create_string_buffer(56)
+    region = ctypes.create_string_buffer(1272)  # proc_regionwithpathinfo
+    require(lib.proc_pidinfo(pid, 17, 0, unique, len(unique)) == len(unique)
+            and any(unique.raw[:16]) and any(unique.raw[16:24])
+            and lib.proc_pidinfo(pid, 8, 0, region, len(region)) == len(region), 'agy_image_region')
+    protection, = struct.unpack_from('=I', region.raw)
+    dev, mode, links, inode = struct.unpack_from('=IHHQ', region.raw, 96)
+    require(protection & 7 == 5 and stat.S_ISREG(mode) and dev and inode
+            and links == (0 if deleted else 1), 'agy_image_region')
+    image = (dev, inode, unique.raw, cdhash.raw.hex())
+    return image, None if deleted else os.fsdecode(path.value)
+
+
+def _image_signature(guard, exe, image):
+    """A configured stat pin alone never qualifies a deleted image."""
+    team = guard.guard_config.get('agy_codesign_team_id', 'EQHXZ8M8AV')
+    ident = guard.guard_config.get('agy_codesign_identifier', 'cli')
+    info = exe.lstat()
+    require(exe.resolve(strict=True) == exe and stat.S_ISREG(info.st_mode)
+            and info.st_uid in (os.geteuid(), 0) and not info.st_mode & 0o022
+            and info.st_nlink == 1 and (info.st_dev, info.st_ino) == image[:2]
+            and team and ident, 'agy_image_signature')
+    key = (image[:2], image[3], info.st_size, info.st_mtime_ns, info.st_ctime_ns, team, ident)
+    if getattr(guard, '_agy_signed_image', None) == key:
+        return
+    # Verify the Team ID and identifier in the same validation as the signature.
+    require(re.fullmatch('[A-Z0-9]{10}', team) and re.fullmatch('[a-zA-Z0-9._-]+', ident),
+            'agy_image_signature')
+    requirement = f'=anchor apple generic and certificate leaf[subject.OU] = "{team}" and identifier "{ident}"'
+    checked = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', '-R', requirement, str(exe)],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+    require(checked.returncode == 0, 'agy_image_signature')
+    report = subprocess.run(['/usr/bin/codesign', '-dv', '--verbose=4', str(exe)],
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+    after = exe.lstat()
+    require(report.returncode == 0 and b'CDHash=' + image[3].encode('ascii') in report.stderr.splitlines()
+            and os.path.samestat(info, after) and info.st_ctime_ns == after.st_ctime_ns
+            and exe.resolve(strict=True) == exe, 'agy_image_signature')
+    guard._agy_signed_image = key
+
+
+def _image_store(pid, argv, prior=None):
+    """Recheck the unique writable store and the previous complete transcript row."""
+    import ccc_codex_queue as queue
+    files = queue.process_writable_files(pid, identities=True)
+    lock, = [p for p in files if p.parent.name == 'presence' and p.suffix == '.lock']
+    log, = [p for p in files if p.parent.name == 'log' and re.fullmatch(r'cli-[0-9_]+[.]log', p.name)]
+    root = lock.parent.parent
+    sid = str(uuid.UUID(lock.stem))
+    require(root.name == 'antigravity-cli' and root == log.parent.parent and sid == lock.stem,
+            'agy_image_store')
+    choices = [a.split('=', 1)[1] for a in argv if a.startswith('--conversation=')]
+    choices.extend(argv[i+1] if i+1 < len(argv) else '' for i, a in enumerate(argv)
+                   if a in ('--conversation', '-c'))
+    require(not choices or choices == [sid], 'process_conversation_conflict')
+    transcript = root / 'brain' / sid / '.system_generated/logs/transcript.jsonl'
+    def pin(path):
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o022
+                and path.resolve(strict=True) == path, 'agy_image_store')
+        return dict(device=st.st_dev, inode=st.st_ino)
+    require(pin(lock) == files[lock] and pin(log) == files[log], 'agy_image_store')
+    tr = pin(transcript)
+    identity = dict(sid=sid, log=files[log], lock=files[lock], transcript=tr)
+    if prior is None:
+        _, start, data = tail(transcript)
+        row = data.splitlines(keepends=True)[-1]
+        require(type(json.loads(row)['step_index']) is int and row.endswith(b'\n'), 'agy_image_store')
+        anchor = (start + len(data) - len(row), len(row), digest(row))
+    else:
+        previous, anchor = prior
+        require(identity == previous, 'agy_image_store')
+    offset, size, checksum = anchor
+    with transcript.open('rb') as stream:
+        st = os.fstat(stream.fileno())
+        require((st.st_dev, st.st_ino) == (tr['device'], tr['inode']) and st.st_size >= offset + size
+                and (not offset or os.pread(stream.fileno(), 1, offset-1) == b'\n')
+                and digest(os.pread(stream.fileno(), size, offset)) == checksum
+                and pin(transcript) == tr, 'agy_image_anchor')
+    return identity, anchor
+
+
+def _image_terminal(guard, wire, row, terminal, pid):
+    """Require the original Herdr server's master and the leader's input PTY."""
+    tty, shell = terminal['tty'], terminal['shell_pid']
+    require(re.fullmatch('ttys[0-9]+', tty) and terminal['foreground_pgid'] == pid
+            and shell != pid and shell > 1 and pid != wire.PROTECTED_PID
+            and row['cmux_surface_id'] != wire.PROTECTED_SURFACE, 'agy_image_pty')
+    server = row['server']
+    before = guard.scope.birth(shell)
+    node = os.stat('/dev/' + tty, follow_symlinks=False)
+    require(stat.S_ISCHR(node.st_mode) and before and guard.scope.birth(server['pid']) == server['birth']
+            and os.getsid(pid) == shell == os.getsid(shell), 'agy_image_pty')
+    for owner in (shell, pid):
+        info = guard.native_info(owner)
+        require(info.pid == owner and info.ids[0] == os.geteuid() and info.misc[3] == node.st_rdev
+                and info.misc[4] == pid and wire._pty_node(guard.native, owner, 0)
+                == ('/dev/' + tty, 3, True, node.st_rdev), 'agy_image_pty')
+    master = wire._paired_master(guard.native, server['pid'], node.st_rdev)
+    require(guard.scope.birth(shell) == before and guard.scope.birth(server['pid']) == server['birth'],
+            'agy_image_pty')
+    return (terminal['binding'], tty, node.st_dev, node.st_ino, node.st_rdev, shell, before, master)
+
+
+def _image_policy(guard):
+    config = guard.guard_config
+    return (config['agy_binary'], config.get('agy_codesign_team_id', 'EQHXZ8M8AV'),
+            config.get('agy_codesign_identifier', 'cli'))
+
+
+def _remember_image(guard, row, wire):
+    """Capture only independent, signed evidence. Failure leaves normal AGY policy intact."""
+    term = row['native_terminal_observation']
+    leader = _snapshot_leader(term, guard.guard_config['agy_binary'])
+    pid = leader['pid']
+    cache = getattr(guard, '_agy_images', {})
+    old = cache.get(row['key'])
+    if old and old['leader'] == leader and old['pty'][0] == term['binding']:
+        return
+    cache.pop(row['key'], None)
+    require(select_agy_process(guard, term, guard.guard_config['agy_binary'], wire) == leader,
+            'agy_image_group')
+    real = guard.process(pid)
+    image, path = _image_kernel(pid, deleted=False)
+    require(real['pid'] == pid and real['birth'] == leader['birth'] and real['pgid'] == pid
+            and real['executable'] == path == leader['executable']
+            and _valid_agy_argv0(real['argv'][0], Path(path), guard.guard_config['agy_binary']),
+            'agy_image_unavailable')
+    _image_signature(guard, Path(path), image)
+    pty = _image_terminal(guard, wire, row, term, pid)
+    store = _image_store(pid, real['argv'])
+    require(_image_kernel(pid, deleted=False) == (image, path) and guard.process(pid) == real,
+            'agy_image_changed')
+    if len(cache) >= 128:
+        cache.pop(next(iter(cache)))
+    cache[row['key']] = dict(leader=dict(leader), image=image, pty=pty, store=store,
+                             policy=_image_policy(guard), args=digest(json.dumps(real['argv']).encode()))
+    guard._agy_images = cache
+
+
+class _ImageObserver:
+    """A local observer for this one AGY pane. Never replace the host's process reader."""
+    def __init__(self, guard, record):
+        self.guard = guard
+        self.record = record
+
+    def __getattr__(self, name):
+        return getattr(self.guard, name)
+
+    def process(self, pid):
+        leader = self.record['leader']
+        if pid != leader['pid']:
+            return self.guard.process(pid)
+        require(self.record['policy'] == _image_policy(self.guard), 'agy_image_policy')
+        require(self.scope.birth(pid) == leader['birth'], 'agy_image_generation')
+        require(_image_kernel(pid, deleted=True)[0] == self.record['image'], 'agy_image_changed')
+        argv, environment = self.scope.arguments(pid)
+        info = self.native_info(pid)
+        require(info.pid == pid and info.ids[0] == os.geteuid() and info.misc[1] == info.misc[4] == pid
+                and [info.start_sec, info.start_usec] == leader['birth']
+                and digest(json.dumps(argv).encode()) == self.record['args']
+                and self.scope.arguments(pid) == (argv, environment)
+                and self.scope.birth(pid) == leader['birth']
+                and _image_kernel(pid, deleted=True)[0] == self.record['image'], 'agy_image_generation')
+        return dict(leader, ppid=info.ppid, pgid=pid, argv=argv, environment=environment)
+
+    def check(self, row, wire, terminal, real):
+        require(self.record['leader'] == select_agy_process(self, terminal, self.guard_config['agy_binary'], wire)
+                and self.record['pty'] == _image_terminal(self, wire, row, terminal, real['pid']),
+                'agy_image_placement')
+        _image_store(real['pid'], real['argv'], self.record['store'])
+        require(self.process(real['pid']) == real, 'agy_image_changed')
+
+
+def _recover_image(guard, row, wire):
+    """Retry terminal observation only for an already attested, unlinked AGY leader."""
+    record = getattr(guard, '_agy_images', {}).get(row['key'])
+    require(record is not None, 'agy_image_unattested')
+    endpoint = wire.endpoint_for(guard.config, row['session'])
+    wire.verify_membership(guard, endpoint, row['server'])
+    pane = dict(pane_id=row['pane_id'], terminal_id=row['terminal_id'], tab_id=row['inner_tab_id'],
+                workspace_id=row['inner_workspace_id'])
+    observer = _ImageObserver(guard, record)
+    leader = record['leader']
+    real = observer.process(leader['pid'])
+    terminal = wire.terminal_program_observation(observer, endpoint, pane, row['server'])
+    observer.check(row, wire, terminal, real)
+    return observer, dict(row, native_terminal_observation=terminal)
+
+
 def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset=None, pending=()):
     import ccc_codex_queue as queue
     require(row['cmux_surface_id'] == endpoint['cmux_surface_id']
@@ -1405,14 +1816,23 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
     real = guard.process(proc['pid'])
     exe = Path(real['executable'])
     argv0 = real['argv'][0]
-    require(is_agy_executable_path(str(exe), agy_binary) and exe.resolve(strict=True) == exe
+    require(is_agy_executable_path(str(exe), agy_binary)
             and real['birth'] == proc['birth'] and str(exe) == proc['executable']
             and _valid_agy_argv0(argv0, exe, agy_binary),
             'other_executable')
-    _verify_agy_binary(exe, guard.guard_config)
+    if type(guard) is _ImageObserver:
+        guard.check(row, wire, current, real)
+    else:
+        require(exe.resolve(strict=True) == exe, 'other_executable')
+        _verify_agy_binary(exe, guard.guard_config)
     proof = native(real, queue.process_writable_files(proc['pid'], identities=True),
                    min_offset=min_log_offset, pending=pending,
                    extra_502_eof_prefixes=_extra_502_eof_prefixes(guard.guard_config))
+    if type(guard) is _ImageObserver:
+        require(proof[0] == dict(guard.record['store'][0],
+                log=list(guard.record['store'][0]['log'].values()),
+                transcript=list(guard.record['store'][0]['transcript'].values())), 'agy_image_store')
+        guard.check(row, wire, current, real)
     require(real == guard.process(proc['pid']), 'generation_changed')
     # A stale Herdr display SID can outlive a CLI. Only the unique current
     # presence lock, active log, argv and foreground process may establish identity.
@@ -1428,7 +1848,7 @@ def _candidate_with_transcript(guard, endpoint, row, wire):
                        _extra_502_eof_prefixes(guard.guard_config))
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     require(card_read(guard, endpoint, row, wire) == card, 'screen_changed')
-    return dict(event, native=identity, position=position), transcript
+    return dict(event, native=identity, position=position), transcript, log
 
 
 def candidate(guard, endpoint, row, wire):
@@ -1491,6 +1911,33 @@ def consecutive_backoff_seconds(attempts, sid, transcript, current_pos):
         return 0, 0.0
     delay = CONSECUTIVE_BACKOFF[min(streak - 1, len(CONSECUTIVE_BACKOFF) - 1)]
     return delay, anchor(prior[0])
+
+
+def _anyrouter_retry_deadline(ev, log, last_at, delay):
+    """Extend only an existing Herdr cooldown. Keep the event and ledger unchanged."""
+    original = last_at + delay
+    if not delay or ev['kind'] not in ('generation', 'summary'):
+        return original
+    native_id = ev['native']
+    # Match the verified, open presence file by identity. A pane title is insufficient.
+    root = Path.home() / '.local/share/agy-key-cards/anyrouter/antigravity-cli'
+    lock = root / 'presence' / (native_id['sid'] + '.lock')
+    try:
+        st = lock.lstat()
+        if (not stat.S_ISREG(st.st_mode) or lock.resolve(strict=True) != lock or
+                native_id['lock'] != dict(device=st.st_dev, inode=st.st_ino)):
+            return original
+        # provenance() already matched this exact error and byte offset in this log.
+        now = time.time()
+        failed_at = _logged_at(log, (ev['log_end'],), now)
+    except (OSError, ValueError, OverflowError, RuntimeError):
+        return original
+    if not last_at < failed_at <= now + 2:
+        return original
+    # Same error, same offset across polls and observer restarts. Never move the deadline.
+    spread = min(30, delay // 3)
+    offset = int(event_key(ev)[:8], 16) % (spread + 1)
+    return failed_at + delay + offset
 
 
 def load(path):
@@ -1570,56 +2017,38 @@ def proven_unwritten(attempt):
             and 'host_response' not in attempt and 'received_at' not in attempt)
 
 
+def _open_attempts(attempts):
+    return [a for a in attempts.values() if a['phase'] in ('intent', 'submitted', 'write_unknown')]
+
+
+def _log_floor(pending, key):
+    return min((a['log_end'] for a in pending if a['key'] == key), default=None)
+
+
 def panel(guard, row, wire, ledger, save, this_cycle):
     ep = wire.endpoint_for(guard.config, row['session'])
     leader = _snapshot_leader(row['native_terminal_observation'], guard.guard_config.get('agy_binary'))
     attempts = ledger['attempts']
-    # A crash before the first request can leave an unwritten intent on a
-    # retired pane. Resolve it by SID, without transferring any write authority.
-    pending = [a for a in attempts.values() if a['phase'] == 'intent' or (
-        a['key'] == row['key'] and a['phase'] in ('submitted', 'write_unknown'))]
+    pending = _open_attempts(attempts)
     if pending:
-        pending_floor = min((a['log_end'] for a in pending
-                             if a.get('key') == row['key'] and isinstance(a.get('log_end'), int)),
-                            default=None)
-        observed = observation(guard, ep, row, wire, reconciling=True,
-                               min_log_offset=pending_floor, pending=pending)
-        # A reused pane cannot acknowledge a different conversation. Its old
-        # attempt remains in the ledger and still blocks the original SID.
-        pending = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
-        retired = [a for a in attempts.values()
-                   if a['key'] == row['key'] and a['native']['sid'] != observed[0]['sid']
+        def observe_pending():
+            return observation(guard, ep, row, wire, reconciling=True,
+                               min_log_offset=_log_floor(pending, row['key']), pending=pending)
+        observed = observe_pending()
+        sid = observed[0]['sid']
+        retired = [a for a in pending if a['key'] == row['key'] and a['native']['sid'] != sid
                    and proven_unwritten(a)]
         for item in retired:
             item['phase'] = 'prewrite_refused'
         if retired:
             save()
-    if pending:
-        require(len(pending) == 1, 'ambiguous_pending')
-        previous = pending[0]
-        if proven_unwritten(previous):
-            previous['phase'] = 'prewrite_refused'
-            save()
-            return 'recovered_before_write'
-        if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
-                and previous['binding'] == dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
-                and previous['processes'] == [leader]):
-            if receipt(previous, observed, _extra_502_eof_prefixes(guard.guard_config)):
-                accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
-                # The CLI transcript does not echo the sender's request ID. An identical
-                # manual reply after a disconnect is an observation, never delivery proof.
-                previous.update(phase='native_received' if accepted else 'native_observed',
-                                received_at=time.time(), sender_proven=False)
-                save()
-                return previous['phase']
-            if superseded(previous, observed, _extra_502_eof_prefixes(guard.guard_config)):
-                previous.update(phase='native_observed', received_at=time.time(),
-                                sender_proven=False, superseded_by_human=True)
-                save()
-                return 'native_observed'
-        return 'pending_no_replay'
+        current = [a for a in pending if a['native']['sid'] == sid]
+        if current:
+            binding = dict(row['native_terminal_observation']['binding'], socket=ep['socket'])
+            return _resolve_pending(guard, wire, current, observed, leader, binding, save, this_cycle,
+                                    lambda: card_read(guard, ep, row, wire), observe_pending)
     try:
-        ev, transcript = _candidate_with_transcript(guard, ep, row, wire)
+        ev, transcript, failure_log = _candidate_with_transcript(guard, ep, row, wire)
     except Hold as exc:
         if str(exc) == 'draft_or_unknown':
             status = _try_dismiss_survey(guard, ep, row, wire, ledger, save, this_cycle)
@@ -1648,10 +2077,13 @@ def panel(guard, row, wire, ledger, save, this_cycle):
     else:
         delay, last_at = consecutive_backoff_seconds(attempts, ev['native']['sid'], transcript, ev['position'])
         if delay > 0:
-            require(time.time() >= last_at + delay, 'consecutive_524_backoff')
+            deadline = _anyrouter_retry_deadline(ev, failure_log, last_at, delay)
+            require(time.time() >= deadline, 'consecutive_524_backoff')
     require(not any(a['native']['sid'] == ev['native']['sid'] and a['phase'] in (
         'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(len(attempts) < 2048, 'ledger_full')
+    require(ev['native']['sid'] not in this_cycle, 'session_pending')
+    this_cycle.add(ev['native']['sid'])
     terminal = row['native_terminal_observation']
     a = dict(ev, key=row['key'], binding=dict(terminal['binding'], socket=ep['socket']),
              processes=[leader], message=PROMPT, refusals=history,
@@ -1669,9 +2101,17 @@ def panel(guard, row, wire, ledger, save, this_cycle):
         a.update(input_operations=1, wire_requests=1, phase='write_unknown', write_started_at=time.time())
         save()
 
+    def persist_wire():
+        save()
+        # Both transport routes persist a prospective request after admission.
+        # Recheck after that last durable write, never while recording a reply.
+        wires = a.get('wire_subattempts')
+        if wires and wires[-1]['phase'] == 'write_unknown' and 'host_response' not in wires[-1]:
+            revalidate()
+
     try:
         response = wire.submit_with_fallback(ep, row['server'], row['pane_id'], PROMPT,
-                                              guard.scope, a, save, before, revalidate)
+                                              guard.scope, a, persist_wire, before, revalidate)
         a['host_response'] = response
         if 'error' in response:
             if wire.zero_input_refusal(a, response):
@@ -1856,13 +2296,29 @@ def _normal_cycle(guard, snapshot, wire, ledger, save, report):
         agy_binary = guard.guard_config.get('agy_binary')
         has_agy = (isinstance(processes, list) and bool(agy_binary)
                    and any(isinstance(p, dict) and is_agy_executable_path(p.get('executable'), agy_binary) for p in processes))
-        if not has_agy:
+        missing = (not has_agy and row.get('reported_agent') in (None, 'agy')
+                   and isinstance(terminal, dict) and terminal.get('phase') == 'unknown'
+                   and terminal.get('reason') == 'native executable path unavailable'
+                   and row.get('key') in getattr(guard, '_agy_images', {}))
+        if not (has_agy or missing):
             if row.get('reported_agent') == 'agy':
                 report['panels'].append(dict(result, status='no_verified_foreground'))
             continue
         report['panels'].append(result)
         try:
-            result['status'] = panel(guard, row, wire, ledger, save, this_cycle)
+            observer = guard
+            if missing:
+                observer, row = _recover_image(guard, row, wire)
+                result['image_continuity'] = 'verified_unlinked'
+            elif getattr(guard, 'native', None) is not None:
+                # A missing witness may only disable future unlinked recovery.
+                try:
+                    _remember_image(guard, row, wire)
+                    result['image_continuity'] = 'attested'
+                except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
+                        RuntimeError, subprocess.SubprocessError):
+                    result['image_continuity'] = 'not_attested'
+            result['status'] = panel(observer, row, wire, ledger, save, this_cycle)
         except Hold as exc:
             result['status'] = str(exc)
         except Exception as exc:
@@ -1902,13 +2358,14 @@ def _cmux_run(cmux_bin, args, timeout=6):
     )
 
 
-def _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire):
+def _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire, *, images=None):
     res = _cmux_run(cmux_bin, ['--json', '--id-format', 'both', 'top', '--all', '--processes'], timeout=8)
     if res.returncode != 0:
         return []
     top = json.loads(res.stdout)
     excluded = set(ccc_config.get('discovery_excluded_surface_ids', []))
     out = []
+    surfaces, leaders = [], []
     for win in top.get('windows') or []:
         for ws in win.get('workspaces') or []:
             ws_id = ws.get('id')
@@ -1917,18 +2374,105 @@ def _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire):
             for pane in ws.get('panes') or []:
                 for sf in pane.get('surfaces') or []:
                     sf_id = sf.get('id')
+                    surfaces.append(sf_id)
                     if not sf_id or sf_id in excluded or sf_id == wire.PROTECTED_SURFACE:
                         continue
                     fg = sf.get('foreground_pgids') or []
                     if len(fg) != 1 or not isinstance(fg[0], int):
                         continue
                     fg_pid = fg[0]
-                    agys = [p for p in (sf.get('processes') or [])
-                            if p.get('pid') == fg_pid and p.get('pgid') == fg_pid
-                            and is_agy_executable_path(p.get('path'), agy_binary)]
-                    if len(agys) == 1:
+                    if type(fg_pid) is not int or fg_pid <= 1:
+                        continue
+                    leaders.append(fg_pid)
+                    matches = [p for p in (sf.get('processes') or []) if p.get('pid') == fg_pid]
+                    if len(matches) != 1 or matches[0].get('pgid') != fg_pid:
+                        continue
+                    path = matches[0].get('path')
+                    witness = (images or {}).get((ws_id, sf_id))
+                    if (is_agy_executable_path(path, agy_binary) or
+                            (path in (None, '') and witness and witness['leader']['pid'] == fg_pid)):
                         out.append({'workspace_id': ws_id, 'surface_id': sf_id, 'pid': fg_pid})
-    return out
+    return [i for i in out if surfaces.count(i['surface_id']) == 1 and leaders.count(i['pid']) == 1]
+
+
+def _cmux_image_pty(guard, wire, item, real):
+    """Require a unique foreground process on this original controlling PTY."""
+    import ctypes
+    pid = item['pid']
+    require(real['pid'] == real['pgid'] == pid and real['birth'] == guard.scope.birth(pid)
+            and pid != wire.PROTECTED_PID and item['surface_id'] != wire.PROTECTED_SURFACE,
+            'agy_image_generation')
+    env = real['environment']
+    require(env.get('CMUX_WORKSPACE_ID') == item['workspace_id']
+            and env.get('CMUX_SURFACE_ID') == item['surface_id']
+            and env.get('HERDR_ENV') != '1' and not env.get('HERDR_PANE_ID')
+            and not env.get('HERDR_SOCKET_PATH'), 'agy_image_placement')
+    tty = wire.native_terminal_name(guard, real)
+    require(re.fullmatch('ttys[0-9]+', tty), 'agy_image_pty')
+    path = '/dev/' + tty
+    st = os.stat(path, follow_symlinks=False)
+    require(stat.S_ISCHR(st.st_mode) and wire._pty_node(guard.native, pid, 0)
+            == (path, 3, True, st.st_rdev), 'agy_image_pty')
+    # PROC_PGRP_ONLY. Do not authorize another PTY reader, even a child.
+    pids = (ctypes.c_int * 64)()
+    count = guard.native._proc_listpids(2, pid, pids, ctypes.sizeof(pids))
+    require(count == ctypes.sizeof(ctypes.c_int) and pids[0] == pid, 'agy_image_group')
+    return (tty, st.st_dev, st.st_ino, st.st_rdev, os.getsid(pid))
+
+
+def _cmux_remember_image(guard, wire, item, real, leader):
+    cache = getattr(guard, '_cmux_agy_images', {})
+    key = (item['workspace_id'], item['surface_id'])
+    if cache.get(key, {}).get('leader') == leader:
+        return
+    cache.pop(key, None)
+    pid = item['pid']
+    image, path = _image_kernel(pid, deleted=False)
+    require(real['executable'] == path == leader['executable'], 'agy_image_changed')
+    _image_signature(guard, Path(path), image)
+    pty = _cmux_image_pty(guard, wire, item, real)
+    store = _image_store(pid, real['argv'])
+    require(_image_kernel(pid, deleted=False) == (image, path) and guard.process(pid) == real
+            and _cmux_image_pty(guard, wire, item, real) == pty, 'agy_image_changed')
+    if len(cache) >= 128:
+        cache.pop(next(iter(cache)))
+    cache[key] = dict(leader=dict(leader), image=image, pty=pty, store=store,
+                      policy=_image_policy(guard), args=digest(json.dumps(real['argv']).encode()))
+    guard._cmux_agy_images = cache
+
+
+def _cmux_image_check(observer, wire, item, real, identity=None):
+    record = observer.record
+    require(_cmux_image_pty(observer, wire, item, real) == record['pty'], 'agy_image_placement')
+    native_store, _ = _image_store(item['pid'], real['argv'], record['store'])
+    if identity is not None:
+        pins = {name: [native_store[name]['device'], native_store[name]['inode']]
+                for name in ('log', 'transcript')}
+        require(dict(native_store, **pins) == identity, 'agy_image_store')
+    require(observer.process(item['pid']) == real, 'agy_image_changed')
+
+
+def _cmux_prompt_echoes(text):
+    """Derive exact whole-frame echoes from a verified empty cmux composer."""
+    # read-screen uses universal newlines. Preserve the complete original
+    # frame, including blank lines, status tray and trailing spaces.
+    body = text.rstrip('\n')
+    lines = body.split('\n')
+    hint = '? for shortcuts'
+    require(len(lines) >= 4 and lines[-1].startswith(hint), 'draft_or_unknown')
+    lower = len(lines) - 2
+    rule = lines[lower].rstrip(' ')
+    if _valid_status_tray_plain(lines[lower - 1].rstrip(' ')):
+        lower -= 1
+        while lower >= 2 and _valid_status_tray_plain(lines[lower].rstrip(' ')):
+            lower -= 1
+    require(lower >= 2 and RULE.fullmatch(rule)
+            and lines[lower].rstrip(' ') == lines[lower - 2].rstrip(' ') == rule
+            and lines[lower - 1] == '>', 'draft_or_unknown')
+    lines[lower - 1] = '> ' + PROMPT
+    full = '\n'.join(lines) + text[len(body):]
+    lines[-1] = ' ' * len(hint) + lines[-1][len(hint):]
+    return full, '\n'.join(lines) + text[len(body):]
 
 
 def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle):
@@ -1939,52 +2483,65 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     binding = {'key': key, 'host': 'cmux', 'cmux_workspace_id': ws_id, 'cmux_surface_id': sf_id}
     extra = _extra_502_eof_prefixes(guard.guard_config)
 
-    real = guard.process(pid)
-    exe = Path(real['executable'])
-    argv0 = real['argv'][0]
     agy_binary = guard.guard_config['agy_binary']
-    require(is_agy_executable_path(str(exe), agy_binary) and exe.resolve(strict=True) == exe
-            and _valid_agy_argv0(argv0, exe, agy_binary),
-            'other_executable')
-    _verify_agy_binary(exe, guard.guard_config)
+    images = getattr(guard, '_cmux_agy_images', {})
+    record = images.get((ws_id, sf_id))
+    unlinked = False
+    try:
+        real = guard.process(pid)
+    except ValueError as exc:
+        if (str(exc) != 'native executable path unavailable' or record is None
+                or record['leader']['pid'] != pid):
+            raise
+        guard = _ImageObserver(guard, record)
+        real = guard.process(pid)  # Requires actual ENOENT and the original kernel image.
+        unlinked = True
+    exe = Path(real['executable'])
+    require(is_agy_executable_path(str(exe), agy_binary)
+            and _valid_agy_argv0(real['argv'][0], exe, agy_binary), 'other_executable')
     leader = {'pid': pid, 'birth': real['birth'], 'executable': str(exe), 'agent_kind': None}
 
+    def check_surface(config):
+        found = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, config, wire, images=images)
+        require([v for v in found if v['surface_id'] == sf_id] == [item], 'placement_changed')
+
+    if unlinked:
+        require(record['leader'] == leader, 'agy_image_generation')
+        check_surface(ccc_config)
+        _cmux_image_check(guard, wire, item, real)
+    else:
+        require(exe.resolve(strict=True) == exe, 'other_executable')
+        _verify_agy_binary(exe, guard.guard_config)
+        if getattr(guard, 'native', None) is not None:
+            try:
+                _cmux_remember_image(guard, wire, item, real, leader)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
+                    RuntimeError, subprocess.SubprocessError):
+                pass  # No unlinked authority. Existing verified linked processes are unaffected.
+
     attempts = ledger['attempts']
-    pending = [a for a in attempts.values() if a['phase'] == 'intent' or (
-        a['key'] == key and a['phase'] in ('submitted', 'write_unknown'))]
-    if pending:
-        pending_floor = min((a['log_end'] for a in pending
-                             if a.get('key') == key and isinstance(a.get('log_end'), int)), default=None)
-        observed = native(real, queue.process_writable_files(pid, identities=True),
-                          min_offset=pending_floor, pending=pending, extra_502_eof_prefixes=extra)
-        require(real == guard.process(pid), 'generation_changed')
-        pending = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
-    if pending:
-        require(len(pending) == 1, 'ambiguous_pending')
-        previous = pending[0]
-        if proven_unwritten(previous):
-            previous['phase'] = 'prewrite_refused'
-            save()
-            return 'recovered_before_write'
-        if (previous['phase'] in ('submitted', 'write_unknown') and previous.get('input_operations') == 1
-                and previous['binding'] == binding and previous['processes'] == [leader]):
-            if receipt(previous, observed, extra):
-                accepted = previous['phase'] == 'submitted' and wire.single_input_wire_proven(previous)
-                previous.update(phase='native_received' if accepted else 'native_observed',
-                                received_at=time.time(), sender_proven=False)
-                save()
-                return previous['phase']
-            if superseded(previous, observed):
-                previous.update(phase='native_observed', received_at=time.time(),
-                                sender_proven=False, superseded_by_human=True)
-                save()
-                return 'native_observed'
-        return 'pending_no_replay'
 
     def read_text():
         r = _cmux_run(cmux_bin, ['read-screen', '--workspace', ws_id, '--surface', sf_id, '--lines', '32'], timeout=5)
         require(r.returncode == 0, 'cmux_read_failed')
         return r.stdout
+
+    pending = _open_attempts(attempts)
+    if pending:
+        def observe_pending():
+            observed = native(real, queue.process_writable_files(pid, identities=True),
+                              min_offset=_log_floor(pending, key), pending=pending,
+                              extra_502_eof_prefixes=extra)
+            require(real == guard.process(pid), 'generation_changed')
+            if unlinked:
+                check_surface(ccc_config)
+                _cmux_image_check(guard, wire, item, real, observed[0])
+            return observed
+        observed = observe_pending()
+        current = [a for a in pending if a['native']['sid'] == observed[0]['sid']]
+        if current:
+            return _resolve_pending(guard, wire, current, observed, leader, binding, save, this_cycle,
+                                    lambda: screen_plain(read_text(), extra), observe_pending)
 
     text1 = read_text()
     survey_mode = False
@@ -2004,6 +2561,8 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     identity, position, log, transcript = native(
         real, queue.process_writable_files(pid, identities=True), extra_502_eof_prefixes=extra)
     require(real == guard.process(pid), 'generation_changed')
+    if unlinked:
+        _cmux_image_check(guard, wire, item, real, identity)
     event = provenance(log, identity['sid'], card, transcript, extra)
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     text2 = read_text()
@@ -2011,23 +2570,28 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     ev = dict(event, native=identity, position=position)
     ev_key = event_key(ev)
 
-    def verify_survey_binding():
+    def verify_cmux_binding(expected=text1):
         # A durable reservation may outlive a pause, foreground switch or redraw.
         def current_policy():
             current = json.loads(Path(guard.guard_config['ccc_config']).read_bytes())
             require(_cmux_policy_ok(guard, current, ws_id, sf_id, wire), 'disabled_or_paused')
+            require(current.get('cmux_path') == ccc_config.get('cmux_path'), 'placement_changed')
             return current
 
-        found = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, current_policy(), wire)
-        require([v for v in found if v['surface_id'] == sf_id] == [item], 'placement_changed')
+        current_config = current_policy()
         require(real == guard.process(pid), 'generation_changed')
+        if not unlinked:
+            _verify_agy_binary(exe, guard.guard_config)
         require(_extra_502_eof_prefixes(guard.guard_config) == extra, 'changed_before_write')
         current, pos, active_log, history = native(
             real, queue.process_writable_files(pid, identities=True), extra_502_eof_prefixes=extra)
         require(current == identity and pos == position, 'old_error_or_native_progress')
         require(provenance(active_log, current['sid'], card, history, extra) == event,
                 'old_error_or_native_progress')
-        require(read_text() == text1, 'screen_changed')
+        check_surface(current_config)
+        if unlinked:
+            _cmux_image_check(guard, wire, item, real, current)
+        require(read_text() == expected, 'screen_changed')
         require(real == guard.process(pid), 'generation_changed')
         current_policy()
 
@@ -2057,10 +2621,10 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
         surveys[ev_key] = entry
         this_cycle.update((ev_key, identity['sid']))
         save()
-        verify_survey_binding()
+        verify_cmux_binding()
         entry.update(phase='write_unknown', input_operations=1, wire_requests=1, write_started_at=time.time())
         save()
-        verify_survey_binding()
+        verify_cmux_binding()
         r = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, '0'], timeout=5)
         if r.returncode == 0:
             entry['phase'] = 'submitted'
@@ -2078,25 +2642,33 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
         'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(identity['sid'] not in this_cycle, 'session_pending')
     require(len(attempts) < 2048, 'ledger_full')
+    echoes = _cmux_prompt_echoes(text1)
     this_cycle.add(identity['sid'])
     a = dict(ev, key=key, binding=binding, processes=[leader], message=PROMPT, refusals=[],
              phase='intent', intent_id=uuid.uuid4().hex, attempted_at=time.time(),
              input_operations=0, wire_requests=0, input_cas_available=False)
     attempts[ev_key] = a
     save()
-    if survey is None:
-        require(read_text() == text1, 'changed_before_write')
-    else:
-        verify_survey_binding()
+    verify_cmux_binding()
     a.update(input_operations=1, wire_requests=1, phase='write_unknown', write_started_at=time.time())
     save()
-    if survey is not None:
-        verify_survey_binding()
+    verify_cmux_binding()
     r1 = _cmux_run(cmux_bin, ['send', '--workspace', ws_id, '--surface', sf_id, PROMPT], timeout=5)
     if r1.returncode != 0:
         a['host_response'] = {'error': r1.stderr[:120]}
         save()
         return 'write_unknown'
+    # A successful send only confirms text delivery to the host. Permit a
+    # bounded redraw delay on the unchanged empty frame, never on a new draft.
+    # A failed proof leaves the durable UNKNOWN intact, including on restart.
+    echo = read_text()
+    for delay in (0.05, 0.10):
+        if echo != text1:
+            break
+        time.sleep(delay)
+        echo = read_text()
+    require(echo in echoes, 'prompt_echo_unconfirmed')
+    verify_cmux_binding(echo)
     r2 = _cmux_run(cmux_bin, ['send-key', '--workspace', ws_id, '--surface', sf_id, 'enter'], timeout=5)
     a['response_at'] = time.time()
     a['host_response'] = {'type': 'cmux_ok'} if r2.returncode == 0 else {'error': r2.stderr[:120]}
@@ -2113,7 +2685,8 @@ def _step_cmux_agy(guard, report, wire, ledger, save, this_cycle):
         return
     try:
         ccc_config = json.loads(Path(ccc_cfg_path).read_bytes())
-        items = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire)
+        items = _cmux_discover_agy_surfaces(cmux_bin, agy_binary, ccc_config, wire,
+                                             images=getattr(guard, '_cmux_agy_images', {}))
     except Exception:
         return
     for item in items:

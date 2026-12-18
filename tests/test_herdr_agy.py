@@ -302,6 +302,47 @@ class Agy524(unittest.TestCase):
         self.tick()
         self.assertFalse(self.sends)
 
+    def _change_during_reservation(self, method, change):
+        self.fallback = method == 'pane.send_input'
+        original, changed = self.w.atomic, []
+
+        def atomic(path, value):
+            original(path, value)
+            for attempt in value['attempts'].values():
+                wires = attempt.get('wire_subattempts', [])
+                if (wires and wires[-1]['method'] == method and not changed
+                        and wires[-1]['phase'] == 'write_unknown' and 'host_response' not in wires[-1]):
+                    changed.append(method)
+                    change()
+
+        with patch.object(self.w, 'atomic', atomic):
+            outcome = self.tick()
+        self.assertEqual(changed, [method])
+        self.assertFalse(self.sends)
+        self.assertNotEqual(outcome, 'submitted')
+        attempt, = self.m.load(self.home / self.m.LEDGER)['attempts'].values()
+        self.assertEqual(attempt['phase'], 'write_unknown')
+        self.assertNotIn('host_response', attempt['wire_subattempts'][-1])
+        if self.fallback:
+            self.assertEqual(attempt['wire_subattempts'][0]['phase'], 'host_refused')
+        self.control.write_text(json.dumps(self.policy))
+        self.paint()
+        self.assertEqual(self.tick(), 'pending_no_replay')
+        self.assertFalse(self.sends)
+        return outcome
+
+    def test_pause_after_agent_wire_reservation(self):
+        def pause():
+            self.control.write_text(json.dumps(dict(self.policy, global_paused=True)))
+
+        self.assertEqual(self._change_during_reservation('agent.prompt', pause), 'disabled_or_paused')
+
+    def test_draft_after_fallback_wire_reservation(self):
+        def draft():
+            self.frame = self.frame.replace('>', '> unsent')
+
+        self.assertEqual(self._change_during_reservation('pane.send_input', draft), 'draft_or_unknown')
+
     def test_policy_and_corrupt_ledger(self):
         for field in ({'mode':'read_only'},{'global_paused':True},{'agy_enabled':False},
                       {'discovery_excluded_surface_ids':[]},{'agy_excluded_workspace_ids':['w']},
@@ -979,7 +1020,8 @@ class Agy524(unittest.TestCase):
         send = 'I0101 12:02:04.000000  100 server.go:19] ' + msg + '\n'
         fwd = send.replace('server.go', 'conversation_manager.go').replace('Sending', 'Forwarding')
         old = send.replace(', tags=0', '')
-        for line in (send, old, fwd.replace(', tags=0', '')):
+        for line in (send, old, fwd.replace(', tags=0', ''),
+                     send.replace('media=0, tags=0', 'tags=0, media=0')):
             with self.subTest(accepted=line):
                 event, = self.m.log_events(line.encode())
                 self.assertEqual(event[1:3], ('prefix', ('Sending' if 'Sending' in line else 'Forwarding', self.sid)))
@@ -987,7 +1029,8 @@ class Agy524(unittest.TestCase):
                      send.replace('items=1', 'items=2'), send.replace('media=0', 'media=1'),
                      send.replace('tags=0', 'tags=1'), send.replace('tags=0', 'tags=00'),
                      send.replace('tags=0', 'tags=0, tags=0'), send.replace('tags=0', 'tags=0, other=0'),
-                     send.replace('media=0, tags=0', 'tags=0, media=0'), send.replace(', tags', ',  tags'),
+                     send.replace('items=1, ', ''), send.replace('media=0, ', ''),
+                     send.replace(', tags', ',  tags'),
                      send.replace('tags=0', 'tags=0 ')):
             with self.subTest(rejected=line):
                 event, = self.m.log_events(line.encode())

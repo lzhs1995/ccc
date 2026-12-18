@@ -141,12 +141,15 @@ class CmuxAgyTest(unittest.TestCase):
         sent = []
 
         def fake_cmux_run(cmux_bin, args, timeout=6):
+            nonlocal screen_text
             if args[:2] == ['--json', '--id-format']:
                 return SimpleNamespace(returncode=0, stdout=json.dumps(top_payload), stderr='')
             if args[0] == 'read-screen':
                 return SimpleNamespace(returncode=0, stdout=screen_text, stderr='')
             if args[0] in ('send', 'send-key'):
                 sent.append(args)
+                if args[0] == 'send' and args[-1] == agy.PROMPT:
+                    screen_text = screen_text.replace('\n>\n', '\n> ' + agy.PROMPT + '\n')
                 return SimpleNamespace(returncode=0, stdout='', stderr='')
             raise AssertionError(f'unexpected cmux args: {args}')
 
@@ -251,7 +254,10 @@ class CmuxAgyTest(unittest.TestCase):
                        processes=[dict(pid=pid, pgid=pid, path=str(self.exe))])
         workspace = dict(id=self.ws, panes=[dict(surfaces=[surface])])
         process = dict(pid=pid, birth=[100, 1], executable=str(self.exe), argv=[str(self.exe)])
+        echo = empty.replace('\n>\n', '\n> ' + agy.PROMPT + '\n')
         panel = SimpleNamespace(frame=survey, empty=empty, process=process, surface=surface,
+                                echo=echo, after_text=None, after_first_echo=None,
+                                echo_delay=0, echo_reads=0, text_sent=False,
                                 workspace=workspace, returncode=0, saved=None, sent=[], cycle=set())
         item = dict(workspace_id=self.ws, surface_id=self.sf, pid=pid)
         guard = SimpleNamespace(
@@ -268,9 +274,24 @@ class CmuxAgyTest(unittest.TestCase):
                 top = dict(windows=[dict(workspaces=[workspace])])
                 return SimpleNamespace(returncode=0, stdout=json.dumps(top))
             if args[0] == 'read-screen':
-                return SimpleNamespace(returncode=0, stdout=panel.frame)
+                frame = panel.frame
+                if panel.text_sent:
+                    panel.echo_reads += 1
+                    if panel.echo_reads <= panel.echo_delay:
+                        frame = panel.empty
+                    elif panel.echo_reads == panel.echo_delay + 1 and panel.after_first_echo:
+                        panel.after_first_echo()
+                return SimpleNamespace(returncode=0, stdout=frame)
             self.assertIn(args[0], ('send', 'send-key'))
             panel.sent.append(args)
+            if args[0] == 'send' and args[-1] == agy.PROMPT:
+                panel.text_sent = True
+                panel.frame = panel.echo
+                if panel.after_text:
+                    panel.after_text(panel)
+            if args[0] == 'send-key' and args[-1] == 'enter':
+                self.assertGreater(panel.echo_reads, panel.echo_delay)
+                self.assertEqual(panel.frame, panel.echo)
             return SimpleNamespace(returncode=panel.returncode, stderr='')
 
         def tick():
@@ -309,6 +330,177 @@ class CmuxAgyTest(unittest.TestCase):
         self.assertEqual(p.tick(), 'submitted')
         self.assertEqual(p.sent, [skip, skip[:-1] + [agy.PROMPT],
                                   ['send-key', '--workspace', self.ws, '--surface', self.sf, 'enter']])
+
+    def _reject_after_text(self, change, *, after_survey=False):
+        p = self._survey_fixture()
+        if after_survey:
+            self.assertEqual(p.tick(), 'survey_submitted')
+            p.cycle.clear()
+        p.frame = p.empty
+        p.after_text = change
+        expected = [['send', '--workspace', self.ws, '--surface', self.sf, text]
+                    for text in (['0', agy.PROMPT] if after_survey else [agy.PROMPT])]
+        config, transcript = self.ccc_cfg.read_bytes(), self.tr.read_bytes()
+        try:
+            outcome = p.tick()
+        except agy.Hold:
+            pass
+        else:
+            self.assertNotIn(outcome, ('submitted', 'native_received', 'native_observed'))
+        self.assertTrue(p.text_sent)
+        self.assertEqual(p.sent, expected)
+        attempt, = p.load()['attempts'].values()
+        self.assertEqual(attempt['input_operations'], 1)
+        self.assertEqual(attempt['phase'], 'write_unknown')
+
+        # Reload the same on-disk ledger in a fresh cycle, with every gate open
+        # and the old empty error frame visible again. Neither key may be retried.
+        if self.ccc_cfg.read_bytes() != config:
+            self.ccc_cfg.write_bytes(config)
+        if self.tr.read_bytes() != transcript:
+            self.tr.write_bytes(transcript)
+        again = self._survey_fixture()
+        again.frame = again.empty
+        try:
+            outcome = again.tick()
+        except agy.Hold:
+            pass
+        else:
+            self.assertNotIn(outcome, ('submitted', 'native_received', 'native_observed'))
+        self.assertEqual(again.sent, [])
+        pending, = again.load()['attempts'].values()
+        self.assertEqual(pending['intent_id'], attempt['intent_id'])
+        self.assertEqual(pending['input_operations'], 1)
+
+    def test_cmux_zero_after_prompt_with_prior_survey_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.empty.replace('\n>\n', '\n> 0\n')),
+                                after_survey=True)
+
+    def test_cmux_zero_after_prompt_without_survey_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.empty.replace('\n>\n', '\n> 0\n')))
+
+    def test_cmux_different_draft_after_prompt_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.echo.replace(agy.PROMPT, agy.PROMPT + ' draft')))
+
+    def test_cmux_changed_error_after_prompt_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.echo.replace('-840', '-841')))
+
+    def test_cmux_no_echo_after_prompt_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.empty))
+
+    def test_cmux_paused_after_prompt_never_enters(self):
+        def pause(_):
+            cfg = json.loads(self.ccc_cfg.read_text())
+            cfg['global_paused'] = True
+            self.ccc_cfg.write_text(json.dumps(cfg))
+
+        self._reject_after_text(pause)
+
+    def test_cmux_new_process_after_prompt_never_enters(self):
+        self._reject_after_text(lambda p: p.process.update(birth=[101, 1]))
+
+    def test_cmux_changed_foreground_after_prompt_never_enters(self):
+        self._reject_after_text(lambda p: p.surface.update(foreground_pgids=[9999]))
+
+    def test_cmux_native_progress_after_prompt_never_enters(self):
+        def progress(_):
+            with self.tr.open('a') as f:
+                f.write(json.dumps(dict(step_index=840, type='PLANNER_RESPONSE', source='MODEL',
+                                        status='DONE', content='synthetic progress')) + '\n')
+
+        self._reject_after_text(progress)
+
+    def test_cmux_echo_trailing_space_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.echo.replace(agy.PROMPT, agy.PROMPT + ' ')))
+
+    def test_cmux_echo_changed_model_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'frame', p.echo.replace('medium', 'high')))
+
+    def test_cmux_echo_changed_during_final_proof_never_enters(self):
+        def drift(p):
+            p.after_first_echo = lambda: setattr(p, 'frame', p.echo.replace(agy.PROMPT, 'draft'))
+
+        self._reject_after_text(drift)
+
+    def test_cmux_ordinary_reservation_rechecks_foreground(self):
+        for phase in ('intent', 'write_unknown'):
+            with self.subTest(phase=phase):
+                p = self._survey_fixture()
+                p.frame = p.empty
+
+                def change(ledger):
+                    if next(iter(ledger['attempts'].values()))['phase'] == phase:
+                        p.surface.update(foreground_pgids=[9999])
+
+                p.saved = change
+                with self.assertRaisesRegex(agy.Hold, '^placement_changed$'):
+                    p.tick()
+                self.assertEqual(p.sent, [])
+                (self.root / agy.LEDGER).unlink()
+
+    def test_cmux_ordinary_reservation_rechecks_policy(self):
+        p = self._survey_fixture()
+        p.frame = p.empty
+
+        def pause(ledger):
+            if next(iter(ledger['attempts'].values()))['phase'] == 'write_unknown':
+                self.ccc_cfg.write_text(json.dumps(dict(mode='armed', global_paused=True)))
+
+        p.saved = pause
+        with self.assertRaisesRegex(agy.Hold, '^disabled_or_paused$'):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_ambiguous_blank_prompt_rejected_before_text(self):
+        p = self._survey_fixture()
+        p.frame = p.empty.replace('\n>\n', '\n>  \n')
+        with self.assertRaises(agy.Hold):
+            p.tick()
+        self.assertEqual(p.sent, [])
+
+    def test_cmux_echo_preserves_status_tray_and_line_endings(self):
+        p = self._survey_fixture()
+        tray = '  ● Agent(worker) · done\n' + '─' * 60 + '\n'
+        p.frame = p.empty.replace('? for shortcuts', tray + '? for shortcuts') + '\n\n'
+        p.echo = p.echo.replace('? for shortcuts', tray + '? for shortcuts') + '\n\n'
+        self.assertEqual(p.tick(), 'submitted')
+        self.assertEqual(p.echo_reads, 2)
+        self.assertEqual([args[-1] for args in p.sent], [agy.PROMPT, 'enter'])
+
+    def test_cmux_echo_after_delay_limit_never_enters(self):
+        self._reject_after_text(lambda p: setattr(p, 'echo_delay', 3))
+
+    def test_cmux_new_route_after_prompt_never_enters(self):
+        def change(_):
+            config = json.loads(self.ccc_cfg.read_text())
+            config['cmux_path'] = '/changed/cmux'
+            self.ccc_cfg.write_text(json.dumps(config))
+
+        self._reject_after_text(change)
+
+    def _accept_delayed_echo(self, delay, *, model_only):
+        p = self._survey_fixture()
+        p.frame = p.empty
+        p.echo_delay = delay
+        if model_only:
+            p.echo = p.echo.replace('? for shortcuts', ' ' * len('? for shortcuts'))
+        self.assertEqual(p.tick(), 'submitted')
+        self.assertGreater(p.echo_reads, delay)
+        self.assertEqual(p.sent, [
+            ['send', '--workspace', self.ws, '--surface', self.sf, agy.PROMPT],
+            ['send-key', '--workspace', self.ws, '--surface', self.sf, 'enter'],
+        ])
+        original = list(p.sent)
+        p.cycle.clear()
+        self.assertEqual(p.tick(), 'pending_no_replay')
+        self.assertEqual(p.sent, original)
+        self.assertEqual(len(p.load()['attempts']), 1)
+
+    def test_cmux_delayed_echo_shortcuts_footer(self):
+        self._accept_delayed_echo(1, model_only=False)
+
+    def test_cmux_delayed_echo_model_only_footer(self):
+        self._accept_delayed_echo(2, model_only=True)
 
     def test_cmux_survey_unknown_not_replayed_after_restart(self):
         p = self._survey_fixture()
