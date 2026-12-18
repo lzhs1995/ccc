@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.20
+
+- Add opt-in zero-input AGY historical receipt reconciliation (`_receipt_cycle` in `integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy_reconcile.py`):
+  - Reconcile explicitly pinned historical `submitted` AGY ledger entries across process generations (via local-only `guard_config["agy_receipt_repair"]`, disabled by default when absent) by independently verifying original failure, original log submit, transcript position, wire window, and single-input proof — skipping all Herdr and `cmux` AGY send paths (including survey keys) during the reconciliation cycle while preserving original ledger entries and never replaying historical cards.
+
 ## 0.3.19
 
 - Fix AGY native receipt reconciliation, survey dismissal key transport, and expanded receipt lookback (`ccc_herdr_agy`, `tests/test_herdr_agy`, `tests/test_cmux_agy`):

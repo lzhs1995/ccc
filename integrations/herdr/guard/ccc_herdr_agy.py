@@ -1689,6 +1689,109 @@ def panel(guard, row, wire, ledger, save, this_cycle):
     return a['phase']
 
 
+def _historical_receipt(guard, row, wire, a, pin):
+    """Only a pinned single submitted Herdr input on the same AnyRouter store."""
+    from ccc_herdr_lifecycle import canonical
+    require(a['phase'] == 'submitted' and a['kind'] in ('summary', 'generation')
+            and a['wire_requests'] == 1 and not a.get('refusals') and wire.single_input_wire_proven(a)
+            and digest(canonical(a)) == pin['attempt_sha256'], 'repair_attempt_changed')
+    ep = wire.endpoint_for(guard.config, row['session'])
+    term = row['native_terminal_observation']
+    leader = _snapshot_leader(term, guard.guard_config['agy_binary'])
+    require(a['binding'] == dict(term['binding'], socket=ep['socket'])
+            and leader['birth'] > a['processes'][0]['birth'], 'repair_placement_changed')
+    policy(guard, ep)
+    observed = observation(guard, ep, row, wire, reconciling=True)
+    current, pos, _, tr = observed
+    old = a['native']
+    require(current['log'] != old['log'] and dict(current, log=old['log']) == old,
+            'repair_store_changed')
+    card = Path.home() / '.local/share/agy-key-cards/anyrouter'
+    proc = guard.process(leader['pid'])
+    require(proc['birth'] == leader['birth'] and [arg for arg in proc['argv'] if
+            arg.split('=', 1)[0] in ('--gemini_dir', '--gemini-dir')] == ['--gemini_dir=' + str(card)],
+            'repair_wrong_profile')
+    root = card / 'antigravity-cli'
+    name = pin['log']
+    require(re.fullmatch(r'cli-[0-9]{8}_[0-9]{6}\.log', name), 'repair_log_name')
+    log_path = root / 'log' / name
+    lock_path = root / 'presence' / (old['sid'] + '.lock')
+    tr_path = root / 'brain' / old['sid'] / '.system_generated/logs/transcript.jsonl'
+
+    def identity(path, expected):
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+                and not st.st_mode & 0o022 and path == path.resolve(strict=True)
+                and (st.st_dev, st.st_ino) == expected, 'repair_changed_file')
+        return st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def evidence():
+        return (identity(log_path, tuple(old['log'])), identity(tr_path, tuple(old['transcript'])),
+                identity(lock_path, (old['lock']['device'], old['lock']['inode'])))
+
+    before = evidence()
+    require(before[1][0] == pos['end'], 'repair_transcript_changed')
+    log = tail(log_path, dict(device=old['log'][0], inode=old['log'][1]), limit=LOG_MAX_TAIL_LIMIT)
+    tr = _pending_transcript(tr_path, tr, old, [a])
+    offset = a['log_end'] - log[1]
+    end = a['position']['end'] - tr[1]
+    require(0 < offset < len(log[2]) and 0 < end < len(tr[2]) and tr[0] == tuple(old['transcript']),
+            'repair_anchor_missing')
+    event = provenance((*log[:2], log[2][:offset]), old['sid'], (a['kind'], a['trajectory'], a['index']),
+                       (*tr[:2], tr[2][:end]))
+    require(all(a[k] == v for k, v in event.items()) and receipt(a, (old, pos, log, tr)),
+            'repair_receipt_unproven')
+    require(before == evidence() and proc == guard.process(leader['pid']), 'repair_evidence_changed')
+    policy(guard, ep)
+
+
+def _receipt_cycle(guard, snapshot, ledger, wire, save, report):
+    """Consume an optional manifest-pinned repair plan once per observer generation.
+
+    No pane input or survey dismissal, even if a row is missing or contested.
+    Entries not proved here keep their ordinary no-replay protection.
+    """
+    plan = guard.guard_config.get('agy_receipt_repair')
+    if plan is None or getattr(guard, '_agy_receipt_cycle_done', False):
+        return False
+    if (not isinstance(plan, dict) or not 1 <= len(plan) <= 8
+            or not all(isinstance(k, str) and re.fullmatch('[a-f0-9]{64}', k) for k in plan)):
+        guard._agy_receipt_cycle_done = True
+        report['hold'] = 'invalid_receipt_plan'
+        return True
+    attempts = ledger['attempts']
+    targets = [k for k in plan if k in attempts and attempts[k]['phase'] != 'native_received']
+    missing = len(set(plan) - set(attempts))
+    confirmed = []
+    for key in targets:
+        a = attempts[key]
+        result = dict(session=a['binding'].get('session'), pane=a['binding'].get('pane_id'))
+        report['panels'].append(result)
+        try:
+            require(sum(t['native']['sid'] == a['native']['sid'] and t['phase'] in
+                        ('intent', 'submitted', 'write_unknown') for t in attempts.values()) == 1,
+                    'repair_ambiguous_attempt')
+            rows = [r for r in snapshot.get('panel_inventory', []) if isinstance(r, dict) and r.get('key') == a['key']]
+            require(len(rows) == 1, 'repair_ambiguous_panel')
+            _historical_receipt(guard, rows[0], wire, a, plan[key])
+            confirmed.append((a, result))
+        except Hold as exc:
+            result['status'] = str(exc)
+        except Exception as exc:
+            result['status'] = 'repair_hold_' + type(exc).__name__
+    if confirmed:
+        for item, _ in confirmed:
+            item.update(phase='native_received', received_at=time.time(), sender_proven=False)
+        save()
+        for _, result in confirmed:
+            result['status'] = 'native_received'
+    guard._agy_receipt_cycle_done = True
+    report['repair_only'] = dict(confirmed=len(confirmed), missing=missing,
+                                 already=len(plan) - missing - len(targets),
+                                 held=missing + len(targets) - len(confirmed), new_inputs=0)
+    return True
+
+
 def step(guard, snapshot, state, wire):
     path = state / LEDGER
     marker = state / (LEDGER + '.initialized')
@@ -1732,6 +1835,17 @@ def step(guard, snapshot, state, wire):
         except OSError:
             report['hold'] = 'ledger_unavailable'
             return
+    if not _receipt_cycle(guard, snapshot, ledger, wire, save, report):
+        _normal_cycle(guard, snapshot, wire, ledger, save, report)
+    rows = ledger['attempts'].values()
+    report['survey_input_operations'] = sum(a['input_operations'] for a in ledger.get('surveys', {}).values())
+    report['input_operations'] = sum(a['input_operations'] for a in rows) + report['survey_input_operations']
+    report['native_receipts'] = sum(a['phase'] == 'native_received' for a in rows)
+    report['native_observations_without_ack'] = sum(a['phase'] == 'native_observed' for a in rows)
+    snapshot['input_operations'] = snapshot.get('input_operations', 0) + report['input_operations']
+
+
+def _normal_cycle(guard, snapshot, wire, ledger, save, report):
     this_cycle = set()
     for row in snapshot.get('panel_inventory', []):
         if not isinstance(row, dict):
@@ -1754,12 +1868,6 @@ def step(guard, snapshot, state, wire):
         except Exception as exc:
             result['status'] = 'evidence_unavailable_' + type(exc).__name__
     _step_cmux_agy(guard, report, wire, ledger, save, this_cycle)
-    rows = ledger['attempts'].values()
-    report['survey_input_operations'] = sum(a['input_operations'] for a in ledger.get('surveys', {}).values())
-    report['input_operations'] = sum(a['input_operations'] for a in rows) + report['survey_input_operations']
-    report['native_receipts'] = sum(a['phase'] == 'native_received' for a in rows)
-    report['native_observations_without_ack'] = sum(a['phase'] == 'native_observed' for a in rows)
-    snapshot['input_operations'] = snapshot.get('input_operations', 0) + report['input_operations']
 
 
 def _cmux_policy_ok(guard, ccc_config, ws_id, sf_id, wire):
