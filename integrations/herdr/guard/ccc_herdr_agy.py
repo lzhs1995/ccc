@@ -23,38 +23,69 @@ LOG_APPEND_DELTA_LIMIT = 256 * 1024
 CONSECUTIVE_BACKOFF = (15, 30, 60, 120, 300)
 PREFIX = 'agent executor error: '
 SUFFIX = ': Error 524, Message: , Status: 524 Origin Time-out, Details: []'
-ALLOWED = {PREFIX + stage + SUFFIX: name for name, stage in (
-    ('summary', 'pre-invocation hook: context summarization'),
-    ('generation', 'generating and executing'))}
-ALLOWED_KINDS = frozenset(ALLOWED.values()) | {'generation_502_eof'}
-EOF_502_PREFIX = PREFIX + 'generating and executing: Error 502, Message: '
-EOF_502_TAIL = re.compile(
-    r'EOF occurred in violation of protocol \(_ssl\.c:[0-9]+\), Status: UNAVAILABLE, Details: \[\]'
-)
+STAGES = {'generation': 'generating and executing',
+          'summary': 'pre-invocation hook: context summarization'}
+ALLOWED = {PREFIX + stage + SUFFIX: name for name, stage in STAGES.items()}
+ALLOWED_KINDS = frozenset(STAGES) | {stage + '_502_' + reason for stage in STAGES
+                                    for reason in ('eof', 'closed', 'transport', 'route')}
+HEADS_502 = {key: PREFIX + stage + ': Error 502, Message: ' for key, stage in STAGES.items()}
+EOF_502_PREFIX = HEADS_502['generation']
+END_502 = ', Status: UNAVAILABLE, Details: []'
+EOF_502_TAIL = re.compile(r'EOF occurred in violation of protocol \(_ssl\.c:[0-9]+\)' + re.escape(END_502))
+CLOSED_502_TAIL = 'Remote end closed connection without response' + END_502
+TRANSPORT_ERRORS = frozenset(('RemoteDisconnected', 'ConnectionResetError', 'ConnectionAbortedError',
+                              'BrokenPipeError', 'TimeoutError', 'timeout', 'SSLEOFError'))
 
 
 def _extra_502_eof_prefixes(guard_config):
-    raw = (guard_config or {}).get('agy_502_eof_prefixes')
-    if not raw:
-        return ()
+    config = guard_config or {}
+    raw = config.get('agy_502_eof_prefixes') or ()
     require(isinstance(raw, (list, tuple)), 'invalid_agy_502_eof_prefixes')
-    out = []
     for item in raw:
         require(isinstance(item, str) and item and '\n' not in item
                 and '\r' not in item and ',' not in item, 'invalid_agy_502_eof_prefixes')
-        out.append(item)
-    return tuple(out)
+    relay = config.get('agy_relay')
+    if relay is None:
+        return tuple(raw)
+    fields = ('transport_prefix', 'id_separator', 'route_prefix', 'log', 'profile')
+    require(isinstance(relay, dict) and set(relay) == set(fields) and all(
+        isinstance(relay[k], str) and 0 < len(relay[k]) <= 512 and relay[k].isprintable()
+        for k in fields) and relay['transport_prefix'] != relay['route_prefix']
+        and all(Path(relay[k]).is_absolute() for k in ('log', 'profile')), 'invalid_relay_config')
+    return dict(relay, legacy=tuple(raw))
 
 
 def match_allowed(text, extra_502_eof_prefixes=()):
+    """Classify syntax only. A numbered error still requires independent relay evidence."""
     if text in ALLOWED:
         return ALLOWED[text]
-    if extra_502_eof_prefixes and text.startswith(EOF_502_PREFIX):
-        rest = text[len(EOF_502_PREFIX):]
-        for prefix in extra_502_eof_prefixes:
-            if prefix and rest.startswith(prefix) and EOF_502_TAIL.fullmatch(rest[len(prefix):]):
-                return 'generation_502_eof'
+    cfg = extra_502_eof_prefixes
+    prefixes = cfg['legacy'] if isinstance(cfg, dict) else cfg
+    for stage, head in HEADS_502.items():
+        if not text.startswith(head) or not text.endswith(END_502):
+            continue
+        rest = text[len(head):]
+        for prefix in prefixes:
+            if prefix and rest.startswith(prefix):
+                if EOF_502_TAIL.fullmatch(rest[len(prefix):]):
+                    return stage + '_502_eof'
+                if rest[len(prefix):] == CLOSED_502_TAIL:
+                    return stage + '_502_closed'
+        if not isinstance(cfg, dict):
+            return None
+        body = rest[:-len(END_502)]
+        ident = body[-32:]
+        if not re.fullmatch('[0-9a-f]{32}', ident):
+            return None
+        if body[:-32] == cfg['route_prefix']:
+            return (stage + '_502_route', 'RouteError', ident)
+        if body.startswith(cfg['transport_prefix']) and body[:-32].endswith(cfg['id_separator']):
+            name = body[len(cfg['transport_prefix']):-32-len(cfg['id_separator'])]
+            if name in TRANSPORT_ERRORS:
+                return (stage + '_502_transport', name, ident)
     return None
+
+
 SGR = re.compile(r'\x1b\[[0-9;]*m')
 UUID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
 HEADER = re.compile(r'([IEWF])\d{4} \d\d:\d\d:\d\d\.\d{6}\s+\d+ ([a-z_]+\.go):\d+\] (.*)')
@@ -116,7 +147,7 @@ def digest(data):
 MAX_CARD_ROWS = 8
 MAX_ID_ROWS = 3
 MAX_CARD_CHARS = 4096
-_EOF_SCREEN_HEAD = re.compile(EOF_502_PREFIX.replace(' ', ' +'))
+_SCREEN_HEADS = {h: re.compile(h.replace(' ', ' +')) for h in HEADS_502.values()}
 
 
 def _ink_joins(rows):
@@ -128,12 +159,15 @@ def _ink_joins(rows):
 
 def _screen_message(message):
     # Only fixed display text can lose padding. Preserve the pinned relay verbatim.
-    head = _EOF_SCREEN_HEAD.match(message)
-    if head:
-        relay, marker, tail = message[head.end():].rpartition('EOF ')
-        if marker:
-            return EOF_502_PREFIX + relay + re.sub(' +', ' ', marker + tail)
-        return message
+    for prefix, pattern in _SCREEN_HEADS.items():
+        head = pattern.match(message)
+        if head:
+            body = message[head.end():]
+            for label in ('EOF ', 'Remote ', ', Status:'):
+                relay, marker, tail = body.rpartition(label)
+                if marker:
+                    return prefix + relay + re.sub(' +', ' ', marker + tail)
+            return message
     return re.sub(' +', ' ', message).replace('Message:,', 'Message: ,')
 
 
@@ -371,6 +405,13 @@ def tail(path, held=None, limit=TRANSCRIPT_TAIL_LIMIT, *, allow_append=False):
 
 def _recorded_502(attempt, offset, line, msg):
     """Recognize one already written failure for reconciliation only."""
+    if attempt and 'failure_kind' in attempt:
+        stage = attempt['kind']
+        return (stage in STAGES and attempt['failure_kind'].startswith(stage + '_502_')
+                and msg.startswith(HEADS_502[stage]) and msg.endswith(END_502)
+                and attempt.get('phase') in ('submitted', 'write_unknown')
+                and attempt.get('input_operations') == 1 and offset == attempt.get('log_end')
+                and line.endswith(b'\n') and digest(line) == attempt.get('failure_hash'))
     return (attempt is not None and attempt.get('kind') == 'generation_502_eof'
             and attempt.get('phase') in ('submitted', 'write_unknown')
             and attempt.get('input_operations') == 1 and offset == attempt.get('log_end')
@@ -426,9 +467,9 @@ def log_events(data, offset=0, extra_502_eof_prefixes=(), *, receipt_attempt=Non
                 yield offset, 'veto', None, None
         elif msg.startswith('agent executor error'):
             kind = match_allowed(msg, extra_502_eof_prefixes) if (level == 'E' and where == 'errorreport.go') else None
-            if (kind is None and level == 'E' and where == 'errorreport.go'
+            if (level == 'E' and where == 'errorreport.go'
                     and _recorded_502(receipt_attempt, offset, line, msg)):
-                kind = 'generation_502_eof'
+                kind = receipt_attempt['kind']
             if kind is not None:
                 duplicate = msg[len(PREFIX):]
                 yield offset, 'error', kind, digest(line)
@@ -709,6 +750,12 @@ def provenance(log, sid, card, transcript=None, extra_502_eof_prefixes=()):
             'no_current_native_524')
     proof = dict(trajectory=trajectory, index=index, kind=kind, log_end=events[-1][0],
                  failure_hash=events[-1][3], submit_hash=events[submit][3])
+    # Keep the v1 ledger kind readable by the previous release on rollback.
+    # Match the full token above, including the request number, before encoding.
+    if isinstance(kind, tuple):
+        kind, proof['relay_class'], proof['relay_id'] = kind
+    if kind not in ('generation', 'summary', 'generation_502_eof'):
+        proof.update(kind=kind.split('_', 1)[0], failure_kind=kind)
     if eof_hash is not None:
         proof['sequence_hash'] = eof_hash
     elif latest > submit + 1:
@@ -839,6 +886,130 @@ def _logged_at(log, event, anchor):
     if len(matches) != 1:
         raise ValueError('ambiguous_log_clock')
     return matches.pop()
+
+
+_RELAY_PHASES = ('client_body_read', 'clash_preflight', 'proxy_connect_tunnel',
+                 'clash_route_check', 'tls_handshake', 'request_send', 'response_headers')
+_ROUTE_PHASES = {'connection_not_visible': ('clash_route_check',),
+                 'controller_timeout': ('clash_preflight', 'clash_route_check'),
+                 'route_deadline': _RELAY_PHASES[1:4]}
+
+
+def _relay_record(path, ident):
+    """Read one stable rotation set without locking the relay or retaining request bodies."""
+    require(re.fullmatch('[0-9a-f]{32}', ident), 'relay_id')
+    folder = path.parent
+    st = folder.lstat()
+    require(folder.resolve(strict=True) == folder and stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.geteuid() and not st.st_mode & 0o022, 'relay_directory')
+    paths = [path] + [path.with_name(path.name + '.' + str(i)) for i in range(1, 4)]
+
+    def version(st):
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and not st.st_mode & 0o077
+                and st.st_nlink == 1 and st.st_size <= 32 * 1024 * 1024, 'relay_file')
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def snapshot():
+        files = {}
+        for p in paths:
+            try:
+                files[p] = version(p.lstat())
+            except FileNotFoundError:
+                require(p != path, 'relay_log_missing')
+        return files
+
+    def unique(pairs):
+        value = dict(pairs)
+        require(len(value) == len(pairs), 'relay_duplicate_key')
+        return value
+
+    files = snapshot()
+    needle = ident.encode('ascii')
+    found = None
+    for p, pin in files.items():
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            require(version(os.fstat(fd)) == pin, 'relay_changed')
+            data = stream.read(pin[2])
+            require(len(data) == pin[2] and (not data or data.endswith(b'\n')), 'relay_incomplete')
+        # Older lines have no id. Include JSON unicode escapes so a second spelling
+        # of the same request id cannot escape the global uniqueness check.
+        if needle not in data and b'\\u' not in data:
+            continue
+        for raw in data.split(b'\n'):
+            if needle not in raw and b'\\u' not in raw:
+                continue
+            require(len(raw) <= 65536, 'relay_record_size')
+            record = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+            require(isinstance(record, dict), 'relay_record')
+            if record.get('request_id') == ident:
+                require(found is None, 'relay_duplicate_id')
+                found = record, digest(raw)
+    require(snapshot() == files, 'relay_changed')
+    require(found is not None, 'relay_unproven_id')
+    return found
+
+
+def _relay_contract(row, ev, leader, log):
+    from datetime import datetime
+    require(type(row.get('pid')) is int and row['pid'] == leader['pid']
+            and row.get('method') == 'POST' and 'kind' not in row
+            and row.get('op') in ('streamGenerateContent', 'generateContent')
+            and isinstance(row.get('model'), str) and row['model'].strip()
+            and type(row.get('status')) is int and row['status'] == 502
+            and row.get('status_source') == row.get('response_source') == 'local_relay'
+            and row.get('relay_auto_retry') is False and row.get('error_class') == ev['relay_class']
+            and row.get('error', ev['relay_class']) == ev['relay_class'], 'relay_request_mismatch')
+    require(not any(k in row for k in ('upstream_status', 'provider_request_id', 'body_state', 'usage'))
+            and row.get('client_closed', False) is False
+            and all(type(row.get(k, 0)) is int and row.get(k, 0) == 0
+                    for k in ('bytes', 'upstream_bytes', 'client_bytes')), 'relay_response_started')
+    phase = row.get('terminal_phase')
+    reason = row.get('route_reason')
+    if ev['failure_kind'].endswith('_route'):
+        require(ev['relay_class'] == 'RouteError' and reason in _ROUTE_PHASES
+                and phase in _ROUTE_PHASES[reason] and not row.get('route'), 'relay_route_denied')
+    else:
+        require(ev['failure_kind'].endswith('_transport') and ev['relay_class'] in TRANSPORT_ERRORS
+                and reason == 'verified' and phase in _RELAY_PHASES[4:], 'relay_transport_denied')
+    times = row.get('timings_ms')
+    require(isinstance(times, dict) and set(times) == set(_RELAY_PHASES[:_RELAY_PHASES.index(phase)+1])
+            and all(type(ms) is int and ms >= 0 for ms in times.values()), 'relay_phase_mismatch')
+    start, end = (datetime.strptime(row[k], '%Y-%m-%dT%H:%M:%S%z').timestamp()
+                  for k in ('started_at', 't'))
+    failure = _logged_at(log, (ev['log_end'],), end)
+    require(leader['birth'][0] <= start <= end <= time.time() + 2
+            and type(row.get('ms')) is int and row['ms'] >= 0
+            # Sleep can advance the wall clock while the relay's monotonic clock stops.
+            and sum(times.values()) <= row['ms'] + 2 and row['ms'] <= (end - start + 2) * 1000
+            and abs(failure - end) <= 3,
+            'relay_time_mismatch')
+
+
+def _profile_matches(identity, profile):
+    path = Path(profile) / 'presence' / (identity['sid'] + '.lock')
+    try:
+        st = path.lstat()
+        return (stat.S_ISREG(st.st_mode) and path.resolve(strict=True) == path
+                and identity['lock'] == dict(device=st.st_dev, inode=st.st_ino))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _verified_event(log, identity, card, transcript, extra, leader):
+    """Admission only. A pending receipt must not depend on relay log retention."""
+    ev = provenance(log, identity['sid'], card, transcript, extra)
+    if 'relay_id' in ev:
+        try:
+            require(_profile_matches(identity, extra['profile']), 'relay_profile_mismatch')
+            record, fingerprint = _relay_record(Path(extra['log']), ev['relay_id'])
+            _relay_contract(record, ev, leader, log)
+            ev['relay_record_hash'] = fingerprint
+        except Hold:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError) as exc:
+            raise Hold('relay_evidence_unavailable') from exc
+    return ev
 
 
 def _input_time(item):
@@ -1323,7 +1494,10 @@ def _try_dismiss_survey(guard, endpoint, row, wire, ledger, save, this_cycle):
         require(_extra_502_eof_prefixes(guard.guard_config) == extra
                 and _raw_pane_read(guard, endpoint, row, wire) == text, 'screen_changed')
         identity, position, log, transcript = observation(guard, endpoint, row, wire)
-        event = provenance(log, identity['sid'], card, transcript, extra)
+        leader = _snapshot_leader(row['native_terminal_observation'], guard.guard_config['agy_binary'])
+        event = _verified_event(log, identity, card, transcript, extra, leader)
+        _admit_retry(ledger['attempts'], dict(event, native=identity, position=position),
+                     transcript, log, guard.guard_config)
         require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
         require(_survey_target(guard, endpoint, row, wire) == target, 'placement_changed')
         require(_raw_pane_read(guard, endpoint, row, wire) == text, 'screen_changed')
@@ -1844,8 +2018,9 @@ def observation(guard, endpoint, row, wire, *, reconciling=False, min_log_offset
 def _candidate_with_transcript(guard, endpoint, row, wire):
     card = card_read(guard, endpoint, row, wire)
     identity, position, log, transcript = observation(guard, endpoint, row, wire)
-    event = provenance(log, identity['sid'], card, transcript,
-                       _extra_502_eof_prefixes(guard.guard_config))
+    leader = _snapshot_leader(row['native_terminal_observation'], guard.guard_config['agy_binary'])
+    event = _verified_event(log, identity, card, transcript,
+                            _extra_502_eof_prefixes(guard.guard_config), leader)
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     require(card_read(guard, endpoint, row, wire) == card, 'screen_changed')
     return dict(event, native=identity, position=position), transcript, log
@@ -1883,61 +2058,84 @@ def has_real_progress(transcript, start_end, end_end, *, previous=None):
     return False
 
 
-def consecutive_backoff_seconds(attempts, sid, transcript, current_pos):
-    """Bounded consecutive-524 backoff per session; only proven MODEL progress resets."""
-    prior = [
-        a for a in attempts.values()
-        if a['native']['sid'] == sid
-        and a['phase'] in ('submitted', 'write_unknown', 'native_received', 'native_observed')
-    ]
+def _retry_streak(attempts, sid, transcript, current_pos):
+    """Both hosts share a SID streak. Exclude unwritten reservations and survey keys."""
+    prior = [a for a in attempts.values() if a['native']['sid'] == sid
+             and a['phase'] in ('submitted', 'write_unknown', 'native_received', 'native_observed')]
     if not prior:
-        return 0, 0.0
+        return 0, 0.0, 0
+
     def anchor(a):
         return a.get('write_started_at') if isinstance(a.get('write_started_at'), (int, float)) else a['attempted_at']
+
     prior.sort(key=lambda a: (anchor(a), a['index']), reverse=True)
-    streak = 0
     next_end = current_pos['end']
-    pin_list = list(transcript[0])
+    streak = routes = 0
     for item in prior:
-        same_file = item['native']['transcript'] == pin_list
-        if not same_file:
-            streak = min(len(CONSECUTIVE_BACKOFF), len(prior))
+        if item['native']['transcript'] != list(transcript[0]):
+            # No continuity proof across replaced files. Keep all earlier debits.
+            streak = len(prior)
+            routes = sum(a.get('failure_kind', '').endswith('_route') for a in prior)
             break
         if has_real_progress(transcript, item['position']['end'], next_end, previous=item['position']):
             break
         streak += 1
+        routes += item.get('failure_kind', '').endswith('_route')
         next_end = item['position']['end']
-    if streak == 0:
-        return 0, 0.0
-    delay = CONSECUTIVE_BACKOFF[min(streak - 1, len(CONSECUTIVE_BACKOFF) - 1)]
-    return delay, anchor(prior[0])
+    if not streak:
+        return 0, 0.0, 0
+    return CONSECUTIVE_BACKOFF[min(streak, len(CONSECUTIVE_BACKOFF)) - 1], anchor(prior[0]), routes
 
 
-def _anyrouter_retry_deadline(ev, log, last_at, delay):
-    """Extend only an existing Herdr cooldown. Keep the event and ledger unchanged."""
+def consecutive_backoff_seconds(attempts, sid, transcript, current_pos):
+    return _retry_streak(attempts, sid, transcript, current_pos)[:2]
+
+
+def _retry_deadline(ev, log, last_at, delay, profile):
+    """Only extend an existing cooldown for a verified relay profile."""
     original = last_at + delay
-    if not delay or ev['kind'] not in ('generation', 'summary'):
+    if not delay or not profile or not _profile_matches(ev['native'], profile):
         return original
-    native_id = ev['native']
-    # Match the verified, open presence file by identity. A pane title is insufficient.
-    root = Path.home() / '.local/share/agy-key-cards/anyrouter/antigravity-cli'
-    lock = root / 'presence' / (native_id['sid'] + '.lock')
     try:
-        st = lock.lstat()
-        if (not stat.S_ISREG(st.st_mode) or lock.resolve(strict=True) != lock or
-                native_id['lock'] != dict(device=st.st_dev, inode=st.st_ino)):
-            return original
-        # provenance() already matched this exact error and byte offset in this log.
         now = time.time()
         failed_at = _logged_at(log, (ev['log_end'],), now)
     except (OSError, ValueError, OverflowError, RuntimeError):
         return original
     if not last_at < failed_at <= now + 2:
         return original
-    # Same error, same offset across polls and observer restarts. Never move the deadline.
     spread = min(30, delay // 3)
     offset = int(event_key(ev)[:8], 16) % (spread + 1)
     return failed_at + delay + offset
+
+
+def _admit_retry(attempts, ev, transcript, log, config):
+    # Exclude this reservation when rechecking immediately before the physical write.
+    key = event_key(ev)
+    history = {k: a for k, a in attempts.items() if k != key}
+    if 'relay_id' in ev:
+        require(not any(a.get('relay_id') == ev['relay_id'] and a['input_operations']
+                        for a in history.values()), 'relay_already_recorded')
+    delay, last_at, routes = _retry_streak(history, ev['native']['sid'], transcript, ev['position'])
+    if ev.get('failure_kind', '').endswith('_route'):
+        require(routes < 3, 'relay_route_limit')
+    if delay:
+        profile = (config.get('agy_relay') or {}).get('profile')
+        deadline = _retry_deadline(ev, log, last_at, delay, profile)
+        require(time.time() >= deadline, 'consecutive_524_backoff')
+
+
+def _validate_failure(ev):
+    detail = ev.get('failure_kind', ev['kind'])
+    if 'failure_kind' in ev:
+        require(detail in ALLOWED_KINDS and detail.startswith(ev['kind'] + '_502_'), 'invalid_failure_kind')
+    else:
+        require(detail in ('generation', 'summary', 'generation_502_eof'), 'invalid_failure_kind')
+    if detail.endswith(('_transport', '_route')):
+        classes = ('RouteError',) if detail.endswith('_route') else TRANSPORT_ERRORS
+        require(ev.get('relay_class') in classes and re.fullmatch('[a-f0-9]{32}', ev.get('relay_id', ''))
+                and re.fullmatch('[a-f0-9]{64}', ev.get('relay_record_hash', '')), 'invalid_relay_anchor')
+    else:
+        require(not any(k in ev for k in ('relay_class', 'relay_id', 'relay_record_hash')), 'invalid_relay_anchor')
 
 
 def load(path):
@@ -1957,6 +2155,7 @@ def load(path):
     require(isinstance(surveys, dict) and len(surveys) <= 2048, 'invalid_surveys')
     for key, item in surveys.items():
         event = item['event']
+        _validate_failure(event)
         started = item['phase'] != 'intent'
         require(item['phase'] in ('intent', 'write_unknown', 'submitted')
                 and event_key(event) == key and event['kind'] in ALLOWED_KINDS
@@ -1984,6 +2183,7 @@ def load(path):
 
 
 def validate_attempt(a, key):
+    _validate_failure(a)
     phase = a['phase']
     zero = phase in ('intent', 'host_refused', 'prewrite_refused')
     require(zero or phase in ('write_unknown', 'submitted', 'native_received', 'native_observed'),
@@ -2074,11 +2274,7 @@ def panel(guard, row, wire, ledger, save, this_cycle):
         require(len(history) < 2, 'refusal_limit')
         require(time.time() >= previous['attempted_at'] + 15 * (2 ** len(history)), 'refusal_backoff')
         history.append({k: v for k, v in previous.items() if k != 'refusals'})
-    else:
-        delay, last_at = consecutive_backoff_seconds(attempts, ev['native']['sid'], transcript, ev['position'])
-        if delay > 0:
-            deadline = _anyrouter_retry_deadline(ev, failure_log, last_at, delay)
-            require(time.time() >= deadline, 'consecutive_524_backoff')
+    _admit_retry(attempts, ev, transcript, failure_log, guard.guard_config)
     require(not any(a['native']['sid'] == ev['native']['sid'] and a['phase'] in (
         'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(len(attempts) < 2048, 'ledger_full')
@@ -2093,7 +2289,9 @@ def panel(guard, row, wire, ledger, save, this_cycle):
     save()
 
     def revalidate():
-        require(candidate(guard, ep, row, wire) == ev, 'changed_before_write')
+        fresh, tr, active_log = _candidate_with_transcript(guard, ep, row, wire)
+        require(fresh == ev, 'changed_before_write')
+        _admit_retry(attempts, ev, tr, active_log, guard.guard_config)
         policy(guard, ep)
 
     def before():
@@ -2130,7 +2328,7 @@ def panel(guard, row, wire, ledger, save, this_cycle):
 
 
 def _historical_receipt(guard, row, wire, a, pin):
-    """Only a pinned single submitted Herdr input on the same AnyRouter store."""
+    """Only a pinned single submitted Herdr input on the same pinned profile."""
     from ccc_herdr_lifecycle import canonical
     require(a['phase'] == 'submitted' and a['kind'] in ('summary', 'generation')
             and a['wire_requests'] == 1 and not a.get('refusals') and wire.single_input_wire_proven(a)
@@ -2146,12 +2344,13 @@ def _historical_receipt(guard, row, wire, a, pin):
     old = a['native']
     require(current['log'] != old['log'] and dict(current, log=old['log']) == old,
             'repair_store_changed')
-    card = Path.home() / '.local/share/agy-key-cards/anyrouter'
+    root = Path(guard.guard_config['agy_relay']['profile'])
+    require(root.is_absolute() and root.name == 'antigravity-cli', 'repair_wrong_profile')
+    card = root.parent
     proc = guard.process(leader['pid'])
     require(proc['birth'] == leader['birth'] and [arg for arg in proc['argv'] if
             arg.split('=', 1)[0] in ('--gemini_dir', '--gemini-dir')] == ['--gemini_dir=' + str(card)],
             'repair_wrong_profile')
-    root = card / 'antigravity-cli'
     name = pin['log']
     require(re.fullmatch(r'cli-[0-9]{8}_[0-9]{6}\.log', name), 'repair_log_name')
     log_path = root / 'log' / name
@@ -2277,6 +2476,10 @@ def step(guard, snapshot, state, wire):
             return
     if not _receipt_cycle(guard, snapshot, ledger, wire, save, report):
         _normal_cycle(guard, snapshot, wire, ledger, save, report)
+    for result in report['panels']:
+        if result['status'].startswith(('relay_', 'invalid_relay_')) and result['status'] != 'relay_already_recorded':
+            result['attention_required'] = True
+    report['attention_required'] = sum(bool(p.get('attention_required')) for p in report['panels'])
     rows = ledger['attempts'].values()
     report['survey_input_operations'] = sum(a['input_operations'] for a in ledger.get('surveys', {}).values())
     report['input_operations'] = sum(a['input_operations'] for a in rows) + report['survey_input_operations']
@@ -2563,7 +2766,7 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
     require(real == guard.process(pid), 'generation_changed')
     if unlinked:
         _cmux_image_check(guard, wire, item, real, identity)
-    event = provenance(log, identity['sid'], card, transcript, extra)
+    event = _verified_event(log, identity, card, transcript, extra, leader)
     require(position['step'] + 1 == event['index'], 'old_error_or_native_progress')
     text2 = read_text()
     require(text2 == text1, 'screen_changed')
@@ -2586,8 +2789,9 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
         current, pos, active_log, history = native(
             real, queue.process_writable_files(pid, identities=True), extra_502_eof_prefixes=extra)
         require(current == identity and pos == position, 'old_error_or_native_progress')
-        require(provenance(active_log, current['sid'], card, history, extra) == event,
+        require(_verified_event(active_log, current, card, history, extra, leader) == event,
                 'old_error_or_native_progress')
+        _admit_retry(attempts, ev, history, active_log, guard.guard_config)
         check_surface(current_config)
         if unlinked:
             _cmux_image_check(guard, wire, item, real, current)
@@ -2611,6 +2815,7 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
         require(not any(a['native']['sid'] == identity['sid'] and a['phase'] in (
             'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
         require(len(attempts) < 2048 and len(surveys) < 2048, 'ledger_full')
+        _admit_retry(attempts, ev, transcript, log, guard.guard_config)
         target_hash = digest(json.dumps(binding, sort_keys=True).encode())
         entry = {
             'phase': 'intent', 'intent_id': uuid.uuid4().hex, 'event': ev,
@@ -2635,9 +2840,7 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
 
     if ev_key in attempts:
         require(wire.retryable_zero_input(attempts[ev_key]), 'already_recorded')
-    delay, last_at = consecutive_backoff_seconds(attempts, identity['sid'], transcript, position)
-    if delay > 0:
-        require(time.time() >= last_at + delay, 'consecutive_524_backoff')
+    _admit_retry(attempts, ev, transcript, log, guard.guard_config)
     require(not any(a['native']['sid'] == identity['sid'] and a['phase'] in (
         'intent', 'submitted', 'write_unknown') for a in attempts.values()), 'session_pending')
     require(identity['sid'] not in this_cycle, 'session_pending')

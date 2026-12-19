@@ -1416,10 +1416,12 @@ class Agy524(unittest.TestCase):
             self.m.screen(wrapped_frame, (prefix,)),
             ('generation_502_eof', self.tid, 10),
         )
-        # 3. Different prefix, summary stage, or non-EOF 502 MUST still be rejected
+        summary = msg.replace('generating and executing', 'pre-invocation hook: context summarization')
+        self.assertEqual(self.m.match_allowed(summary, (prefix,)), 'summary_502_eof')
+        # 3. Unknown prefix, stage or cause still cannot authorize input.
         for bad_msg in (
             'agent executor error: generating and executing: Error 502, Message: other-relay: EOF occurred in violation of protocol (_ssl.c:1129), Status: UNAVAILABLE, Details: []',
-            f'agent executor error: pre-invocation hook: context summarization: Error 502, Message: {prefix}EOF occurred in violation of protocol (_ssl.c:1129), Status: UNAVAILABLE, Details: []',
+            f'agent executor error: unknown stage: Error 502, Message: {prefix}EOF occurred in violation of protocol (_ssl.c:1129), Status: UNAVAILABLE, Details: []',
             f'agent executor error: generating and executing: Error 502, Message: {prefix}connection reset by peer, Status: UNAVAILABLE, Details: []',
         ):
             bad_frame = '\r\n'.join([

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.23
+
+- Add evidence-backed local relay 502 continuation (dual-stage transport allowlist and bounded transient route verification) with shared 502/524 backoff (`integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy.py`, `tests/test_herdr_agy_reconcile.py`, `tests/test_herdr_agy_timeout.py`, `tests/test_herdr_agy_relay.py`, 215 AGY unit tests):
+  - **Dual-stage 502 classification**: Share classification across both `generating and executing` and `pre-invocation hook: context summarization` terminal error cards for legacy TLS EOF, exact `Remote end closed connection without response`, and config-driven local relay 502 templates carrying a 32-char lowercase hex `request_id`.
+  - **Strict relay log verification (Plan A)**: Independently read rotated relay JSONL files (current + `.1`–`.3`, up to 32 MiB each, checking global `request_id` uniqueness and rotation stability) to verify matching leader PID, model `POST` (`streamGenerateContent`/`generateContent`), local `502`, zero partial response bytes, phase timings, and clock alignment. Admit only the exact 7 transport error classes (`RemoteDisconnected`, `ConnectionResetError`, `ConnectionAbortedError`, `BrokenPipeError`, `TimeoutError`, `timeout`, `SSLEOFError`) after verified routing (`tls_handshake`/`request_send`/`response_headers`), and strictly separate transient pre-TLS route checks (`connection_not_visible`, `controller_timeout`, `route_deadline`, capped at 3 consecutive retries per SID before model progress) while blocking forbidden/unknown/unproven routes with panel `attention_required`.
+  - **Shared backoff & v1 ledger compatibility**: Share consecutive backoff (`15–20`, `30–40`, `60–80`, `120–150`, `300–330` s with error-anchored stagger on the configured profile) across 502 and 524 failures until `MODEL DONE`, keep v1 ledger `kind` rollback-safe while recording `failure_kind`, and keep all relay prefixes/paths strictly in local `guard_config["agy_relay"]`.
+
 ## 0.3.22
 
 - Fix Darwin AGY image attestation for Mach-O executables without an optional `LC_UUID` load command (`integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy_image.py`):
