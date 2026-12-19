@@ -20,7 +20,9 @@ class Reconcile(unittest.TestCase):
         self.pin = patch.object(Path, 'home', return_value=f.home)
         self.pin.start()
         self.addCleanup(self.pin.stop)
-        root = self.home / '.local/share/agy-key-cards/anyrouter/antigravity-cli'
+        root = self.home / 'example/profile/antigravity-cli'
+        f.g.guard_config['agy_relay'] = dict(profile=str(root), log=str(f.home/'relay.jsonl'),
+                transport_prefix='test: ', route_prefix='route: ', id_separator=' / ')
         root.parent.mkdir(parents=True)
         f.root.rename(root)
         for attr in ['log', 'lock', 'transcript']:

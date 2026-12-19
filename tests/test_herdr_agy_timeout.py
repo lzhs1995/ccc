@@ -21,7 +21,9 @@ class SlowFailure(unittest.TestCase):
     def prepare(self, *, card=True, summary=False):
         f = self.f
         if card:
-            root = f.home / '.local/share/agy-key-cards/anyrouter/antigravity-cli'
+            root = f.home / 'example/profile/antigravity-cli'
+            f.g.guard_config['agy_relay'] = dict(profile=str(root), log=str(f.home/'relay.jsonl'),
+                transport_prefix='test: ', route_prefix='route: ', id_separator=' / ')
             root.parent.mkdir(parents=True)
             f.root.rename(root)
             for name in ('log', 'lock', 'transcript'):
@@ -98,12 +100,13 @@ class SlowFailure(unittest.TestCase):
         ev, _, log = f.m._candidate_with_transcript(f.g, f.ep, f.row, f.w)
         def sample(idx, at):
             with patch.object(f.m.time, 'time', return_value=self.start + at):
-                return f.m._anyrouter_retry_deadline(dict(ev, index=idx), log, self.start, 300)
+                return f.m._retry_deadline(dict(ev, index=idx), log, self.start, 300, f.root)
         offsets = {sample(i, 306) - self.start - 604 for i in range(12, 60)}
         self.assertTrue(0 <= min(offsets) < max(offsets) <= 30)
         self.assertEqual(sample(12, 308), sample(12, 400))
         eof = dict(ev, kind='generation_502_eof')
-        self.assertEqual(f.m._anyrouter_retry_deadline(eof, log, self.start, 300), self.start + 300)
+        with patch.object(f.m.time, 'time', return_value=self.start+305):
+            self.assertEqual(f.m._retry_deadline(eof, log, self.start, 300, f.root), sample(12, 305))
 
     def test_exact_deadline_survives_reloading_old_ledger(self):
         import importlib
@@ -142,6 +145,6 @@ class SlowFailure(unittest.TestCase):
         ev, _, log = f.m._candidate_with_transcript(f.g, f.ep, f.row, f.w)
         with patch.object(f.m.time, 'time', return_value=self.start+305):
             bad = dict(ev, native=dict(ev['native'], lock={'device': 0, 'inode': 0}))
-            self.assertEqual(f.m._anyrouter_retry_deadline(bad, log, self.start, 15), self.start + 15)
-            self.assertEqual(f.m._anyrouter_retry_deadline(ev, log, self.start, 0), self.start)
-            self.assertEqual(f.m._anyrouter_retry_deadline(ev, log, self.start+305, 15), self.start + 320)
+            self.assertEqual(f.m._retry_deadline(bad, log, self.start, 15, f.root), self.start + 15)
+            self.assertEqual(f.m._retry_deadline(ev, log, self.start, 0, f.root), self.start)
+            self.assertEqual(f.m._retry_deadline(ev, log, self.start+305, 15, f.root), self.start + 320)
