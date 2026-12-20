@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.24
+
+- Persist verified AGY image witnesses across observer restarts and raise explicit coverage alerts (`integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy_image.py`, `tests/test_herdr_agy_restart.py`, 228 AGY unit tests):
+  - **Boot-scoped persistent image witness store**: Save verified AGY image attestations to user-private `herdr-agy-images-v1.json` + `.herdr-agy-images-v1.key` (`0700` dir / `0600` regular single-link files, HMAC-verified, bounded to 1 MiB / 128 entries per host, no prompts/argv/transcripts/env) and re-verify kernel image identity, process birth, foreground PTY, unique SID lock, log, and transcript continuity on observer restart within the same OS boot so CLI self-updates followed by CCC upgrades/restarts never drop attested panels to read-only.
+  - **Explicit coverage gap alerting**: Count uncovered/unlinked AGY panels (`no_verified_foreground`, `not_attested`, image continuity errors) in `agy_524.attention_required` instead of reporting silent zero attention, and surface `image_store` health plus per-panel `witness_saved` status.
+
 ## 0.3.23
 
 - Add evidence-backed local relay 502 continuation (dual-stage transport allowlist and bounded transient route verification) with shared 502/524 backoff (`integrations/herdr/guard/ccc_herdr_agy.py`, `tests/test_herdr_agy.py`, `tests/test_herdr_agy_reconcile.py`, `tests/test_herdr_agy_timeout.py`, `tests/test_herdr_agy_relay.py`, 215 AGY unit tests):

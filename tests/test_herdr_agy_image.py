@@ -64,6 +64,35 @@ class ImageContinuity(unittest.TestCase):
             reason='native executable path unavailable')
         self.g.process = lambda pid: self.fail('original process reader must stay isolated')
 
+    def test_observer_restart_unlinked_alert_does_not_authorize_input(self):
+        self.unlink()
+        self.g._agy_images.clear()
+        snapshot = dict(panel_inventory=[self.fx.row])
+        self.m.step(self.g, snapshot, self.fx.home, self.fx.w)
+        report = snapshot['agy_524']
+        row, = report['panels']
+        self.assertEqual(row['status'], 'no_verified_foreground')
+        self.assertEqual(row['image_continuity'], 'no_cached_witness')
+        self.assertTrue(row['attention_required'])
+        self.assertEqual(report['attention_required'], 1)
+        self.assertEqual(report['unverified_foregrounds'], 1)
+        self.assertFalse(self.fx.sends)
+        self.assertFalse((self.fx.home / self.m.LEDGER).exists())
+
+    def test_unverified_is_distinct_from_relay_and_busy(self):
+        report = dict(panels=[dict(status='no_verified_foreground') for _ in range(10)]
+                      + [dict(status='busy_or_dialog', image_continuity='attested') for _ in range(3)])
+        self.m._coverage_attention(report)
+        self.assertEqual(report['unverified_foregrounds'], 10)
+        self.assertEqual(report['attention_required'], 10)
+        report['panels'].extend([dict(status='agy_image_generation'), dict(status='relay_route_denied'),
+                                 dict(status='relay_already_recorded'), dict(status='consecutive_524_backoff'),
+                                 dict(status='no_latest_error_id', image_continuity='not_attested'),
+                                 dict(status='busy_or_dialog', image_continuity='verified_unlinked')])
+        self.m._coverage_attention(report)
+        self.assertEqual(report['unverified_foregrounds'], 11)
+        self.assertEqual(report['attention_required'], 13)
+
     def test_inline_signature_requirement_and_running_hash(self):
         # codesign interprets a requirement without a leading '=' as a filename.
         self.stack.close()

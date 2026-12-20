@@ -1885,6 +1885,246 @@ def _image_policy(guard):
             config.get('agy_codesign_identifier', 'cli'))
 
 
+_WITNESS_SCHEMA = 'ccc-agy-images-v1'
+_WITNESS_FILE = 'herdr-agy-images-v1.json'
+_WITNESS_KEY = '.herdr-agy-images-v1.key'
+_WITNESS_LIMIT = 1024 * 1024
+
+
+def _image_boot_id():
+    result = subprocess.run(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=2)
+    boot = uuid.UUID(result.stdout.decode('ascii').strip())
+    require(boot.int, 'agy_image_boot')
+    return str(boot)
+
+
+def _witness_domain(guard, state):
+    st = state.lstat()
+    require(state.resolve(strict=True) == state and stat.S_ISDIR(st.st_mode)
+            and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700, 'agy_image_directory')
+    if not getattr(guard, '_agy_boot', None):
+        guard._agy_boot = _image_boot_id()
+    return dict(boot=guard._agy_boot, uid=st.st_uid, directory=[st.st_dev, st.st_ino])
+
+
+def _witness_bytes(path, limit):
+    def pin(s):
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.geteuid()
+                and stat.S_IMODE(s.st_mode) == 0o600 and 0 < s.st_size <= limit, 'agy_image_file')
+        return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    before = pin(path.lstat())
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        require(pin(os.fstat(fd)) == before, 'agy_image_changed')
+        data = os.pread(fd, limit + 1, 0)
+        require(len(data) == before[2] and pin(os.fstat(fd)) == pin(path.lstat()) == before,
+                'agy_image_changed')
+        return data
+    finally:
+        os.close(fd)
+
+
+def _witness_key(state, *, create=False):
+    # Local integrity check within the existing owner-only state boundary.
+    # This is not a defense against an actor with the guard's own privileges.
+    path = state / _WITNESS_KEY
+    if create and not (path.exists() or path.is_symlink()):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(os.urandom(32))
+            stream.flush()
+            os.fsync(stream.fileno())
+    key = _witness_bytes(path, 32)
+    require(len(key) == 32, 'agy_image_key')
+    return key
+
+
+def _witness_json(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
+
+
+def _witness_row(key, record):
+    dev, ino, unique, cdhash = record['image']
+    leader = record['leader']
+    require(set(leader) <= {'pid', 'birth', 'executable', 'agent_kind'} and len(unique) == 56
+            and any(unique[16:24]) and re.fullmatch('[0-9a-f]{40}', cdhash), 'agy_image_record')
+    return dict(key=key, leader=leader, image=[dev, ino, unique.hex(), cdhash],
+                pty=record['pty'], store=record['store'], policy=record['policy'], args=record['args'])
+
+
+def _witness_id(key, record):
+    # A new signature may choose a later transcript anchor on a linked process.
+    row = _witness_row(key, record)
+    row['store'] = row['store'][0]
+    return digest(_witness_json(row))
+
+
+def _witness_record(row):
+    key = row['key']
+    if isinstance(key, list):
+        require(len(key) == 2 and all(isinstance(k, str) and k for k in key), 'agy_image_key')
+        key = tuple(key)
+    require(key and isinstance(key, (str, tuple)), 'agy_image_key')
+    leader = row['leader']
+    dev, ino, raw, code = row['image']
+    identity, anchor = row['store']
+    offset, size, checksum = anchor
+    require(type(leader['pid']) is int and 1 < leader['pid'] < 2**31
+            and len(leader['birth']) == 2 and all(type(n) is int for n in leader['birth'])
+            and type(offset) is int and 0 <= offset < 2**63 and type(size) is int
+            and 0 < size <= TRANSCRIPT_TAIL_LIMIT and re.fullmatch('[0-9a-f]{64}', checksum)
+            and len(raw) == 112 and len(row['pty']) == (8 if isinstance(key, str) else 5)
+            and is_agy_executable_path(leader['executable'], row['policy'][0]), 'agy_image_record')
+    record = dict(leader=leader, image=(dev, ino, bytes.fromhex(raw), code), pty=tuple(row['pty']),
+                  store=(identity, tuple(anchor)), policy=tuple(row['policy']), args=row['args'])
+    require(_witness_json(_witness_row(key, record)) == _witness_json(row), 'agy_image_record')
+    return key, record
+
+
+def _read_witnesses(guard, state):
+    import hmac
+    def unique(items):
+        obj = dict(items)
+        require(len(items) == len(obj), 'agy_image_duplicate')
+        return obj
+    domain = _witness_domain(guard, state)
+    path = state / _WITNESS_FILE
+    herdr, cmux = {}, {}
+    if not path.exists() and not path.is_symlink():
+        return herdr, cmux
+    data = json.loads(_witness_bytes(path, _WITNESS_LIMIT), object_pairs_hook=unique)
+    tag = data.pop('mac')
+    expected = hmac.digest(_witness_key(state), _witness_json(data), 'sha256').hex()
+    require(hmac.compare_digest(tag, expected) and data['schema'] == _WITNESS_SCHEMA
+            and isinstance(data['rows'], list) and len(data['rows']) <= 256, 'agy_image_integrity')
+    if data['domain'] != domain:
+        return herdr, cmux
+    for row in data['rows']:
+        key, record = _witness_record(row)
+        cache = herdr if isinstance(key, str) else cmux
+        require(key not in cache and len(cache) < 128, 'agy_image_duplicate')
+        if record['policy'] == _image_policy(guard):
+            cache[key] = record
+    return herdr, cmux
+
+
+def _witness_rows(guard):
+    return [_witness_row(k, r) for attr in ('_agy_images', '_cmux_agy_images')
+            for k, r in sorted(getattr(guard, attr, {}).items()) if r['policy'] == _image_policy(guard)]
+
+
+def _save_witnesses(guard, state, wire):
+    import hmac
+    path = state / _WITNESS_FILE
+    domain = _witness_domain(guard, state)
+    rows = _witness_rows(guard)
+    saved = len(rows)
+    for name, pending in zip(('_agy_images', '_cmux_agy_images'), getattr(guard, '_agy_pending_images', ())):
+        cache = getattr(guard, name, {})
+        for key, record in list(pending.items()):
+            if key in cache:
+                del pending[key]
+        require(len(cache) + len(pending) <= 128, 'agy_image_size')
+        rows.extend(_witness_row(k, r) for k, r in sorted(pending.items()))
+    data = dict(schema=_WITNESS_SCHEMA, domain=domain, rows=rows)
+    raw = _witness_json(data)
+    require(len(rows) <= 256 and len(raw) < _WITNESS_LIMIT - 1024, 'agy_image_size')
+    stamp = digest(raw)
+    if rows:
+        # Never replace an unreadable store, or issue a new key over existing evidence.
+        present = path.exists() or path.is_symlink()
+        if present:
+            _read_witnesses(guard, state)
+        key = _witness_key(state, create=not present)
+        mac = hmac.digest(key, raw, 'sha256').hex()
+        if not present or getattr(guard, '_agy_saved_stamp', None) != stamp:
+            wire.atomic(path, dict(data, mac=mac))
+            fd = os.open(state, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        require(_witness_domain(guard, state) == domain and
+                json.loads(_witness_bytes(path, _WITNESS_LIMIT))['mac'] == mac, 'agy_image_changed')
+        guard._agy_saved_stamp = stamp
+    return dict(schema=_WITNESS_SCHEMA, boot_id=domain['boot'], status='ok', saved=saved,
+                pending=len(rows) - saved)
+
+
+def _live_witness(guard, record):
+    pid = record['leader']['pid']
+    observer = _ImageObserver(guard, record)
+    real = observer.process(pid)
+    _image_store(pid, real['argv'], record['store'])
+    require(observer.process(pid) == real, 'agy_image_changed')
+
+
+def _image_import_probe(state, cfg):
+    """Read-only deployment preflight. No CLI writes, prompts, or ledger access."""
+    import ctypes
+    from types import SimpleNamespace
+    import ccc_guard_scope as scope
+    def native_info(pid):
+        info = scope.native._BsdInfo()
+        length = ctypes.sizeof(info)
+        require(scope.native._proc_pidinfo(pid, 3, 0, ctypes.byref(info), length) == length
+                and info.pid == pid and info.status != 5, 'agy_image_generation')
+        return info
+    guard = SimpleNamespace(guard_config=cfg, scope=scope, native_info=native_info)
+    verified = set()
+    for cache in _read_witnesses(guard, state):
+        for key, record in cache.items():
+            try:
+                _live_witness(guard, record)
+                verified.add(_witness_id(key, record))
+            except Exception:
+                continue
+    return verified
+
+
+def _load_unlinked(guard, state):
+    # An in-progress transcript append must not discard another panel's sole
+    # witness on startup. Pending rows have no terminal authority.
+    if not hasattr(guard, '_agy_pending_images'):
+        guard._agy_pending_images = _read_witnesses(guard, state)
+    for name, records in zip(('_agy_images', '_cmux_agy_images'), guard._agy_pending_images):
+        cache = getattr(guard, name, {})
+        for key, record in list(records.items()):
+            if key in cache or record['policy'] != _image_policy(guard):
+                del records[key]
+                continue
+            pid = record['leader']['pid']
+            try:
+                if guard.scope.birth(pid) != record['leader']['birth']:
+                    del records[key]
+                    continue
+                # Linked processes always go through a fresh signature check.
+                if _image_kernel(pid, deleted=True)[0] != record['image']:
+                    del records[key]
+                    continue
+                _live_witness(guard, record)
+            except Hold as exc:
+                if str(exc) == 'agy_image_not_unlinked':
+                    del records[key]
+                continue
+            except Exception:
+                continue
+            if len(cache) < 128:
+                cache[key] = records.pop(key)
+        setattr(guard, name, cache)
+
+
+def _witness_fields(result, key, record, continuity):
+    result['image_continuity'] = continuity
+    result.update(witness_pid=record['leader']['pid'], witness_birth=list(record['leader']['birth']))
+    try:
+        result['witness_identity'] = _witness_id(key, record)
+    except (ValueError, TypeError, KeyError):
+        result['witness_saved'] = False
+
+
+
 def _remember_image(guard, row, wire):
     """Capture only independent, signed evidence. Failure leaves normal AGY policy intact."""
     term = row['native_terminal_observation']
@@ -1892,9 +2132,9 @@ def _remember_image(guard, row, wire):
     pid = leader['pid']
     cache = getattr(guard, '_agy_images', {})
     old = cache.get(row['key'])
-    if old and old['leader'] == leader and old['pty'][0] == term['binding']:
+    if (old and old['leader'] == leader and old['pty'][0] == term['binding']
+            and old['policy'] == _image_policy(guard)):
         return
-    cache.pop(row['key'], None)
     require(select_agy_process(guard, term, guard.guard_config['agy_binary'], wire) == leader,
             'agy_image_group')
     real = guard.process(pid)
@@ -1908,7 +2148,7 @@ def _remember_image(guard, row, wire):
     store = _image_store(pid, real['argv'])
     require(_image_kernel(pid, deleted=False) == (image, path) and guard.process(pid) == real,
             'agy_image_changed')
-    if len(cache) >= 128:
+    if len(cache) >= 128 and row['key'] not in cache:
         cache.pop(next(iter(cache)))
     cache[row['key']] = dict(leader=dict(leader), image=image, pty=pty, store=store,
                              policy=_image_policy(guard), args=digest(json.dumps(real['argv']).encode()))
@@ -2474,18 +2714,51 @@ def step(guard, snapshot, state, wire):
         except OSError:
             report['hold'] = 'ledger_unavailable'
             return
+    try:
+        _load_unlinked(guard, state)
+    except Exception:
+        report['image_store'] = dict(status='read_hold', saved=0)
     if not _receipt_cycle(guard, snapshot, ledger, wire, save, report):
         _normal_cycle(guard, snapshot, wire, ledger, save, report)
-    for result in report['panels']:
-        if result['status'].startswith(('relay_', 'invalid_relay_')) and result['status'] != 'relay_already_recorded':
-            result['attention_required'] = True
-    report['attention_required'] = sum(bool(p.get('attention_required')) for p in report['panels'])
+    if 'image_store' not in report:
+        try:
+            report['image_store'] = _save_witnesses(guard, state, wire)
+        except Exception:
+            report['image_store'] = dict(status='write_hold', saved=0)
+    for panel_result in report['panels']:
+        if panel_result.get('image_continuity') in ('attested', 'verified_unlinked'):
+            saved = (report['image_store']['status'] == 'ok' and report['image_store']['saved'] > 0
+                     and 'witness_identity' in panel_result)
+            panel_result['witness_saved'] = saved
+            if not saved:
+                panel_result['attention_required'] = True
+    _coverage_attention(report)
+    store = report['image_store']
+    if store.get('pending') or store['status'] != 'ok':
+        report['attention_required'] = max(1, report['attention_required'])
     rows = ledger['attempts'].values()
     report['survey_input_operations'] = sum(a['input_operations'] for a in ledger.get('surveys', {}).values())
     report['input_operations'] = sum(a['input_operations'] for a in rows) + report['survey_input_operations']
     report['native_receipts'] = sum(a['phase'] == 'native_received' for a in rows)
     report['native_observations_without_ack'] = sum(a['phase'] == 'native_observed' for a in rows)
     snapshot['input_operations'] = snapshot.get('input_operations', 0) + report['input_operations']
+
+
+def _coverage_attention(report):
+    """Expose admission gaps even when a panel never reaches the relay check."""
+    missing = 0
+    for panel in report['panels']:
+        status = panel['status']
+        if status == 'no_verified_foreground' or status.startswith('agy_image_'):
+            missing += 1
+            panel['attention_required'] = True
+        if (status.startswith(('relay_', 'invalid_relay_')) and status != 'relay_already_recorded'):
+            panel['attention_required'] = True
+        if panel.get('image_continuity') == 'not_attested':
+            # The current path may still work, but a binary replacement is unprotected.
+            panel['attention_required'] = True
+    report['unverified_foregrounds'] = missing
+    report['attention_required'] = sum(bool(p.get('attention_required')) for p in report['panels'])
 
 
 def _normal_cycle(guard, snapshot, wire, ledger, save, report):
@@ -2505,6 +2778,9 @@ def _normal_cycle(guard, snapshot, wire, ledger, save, report):
                    and row.get('key') in getattr(guard, '_agy_images', {}))
         if not (has_agy or missing):
             if row.get('reported_agent') == 'agy':
+                if (isinstance(terminal, dict) and terminal.get('phase') == 'unknown'
+                        and terminal.get('reason') == 'native executable path unavailable'):
+                    result['image_continuity'] = 'no_cached_witness'
                 report['panels'].append(dict(result, status='no_verified_foreground'))
             continue
         report['panels'].append(result)
@@ -2512,12 +2788,12 @@ def _normal_cycle(guard, snapshot, wire, ledger, save, report):
             observer = guard
             if missing:
                 observer, row = _recover_image(guard, row, wire)
-                result['image_continuity'] = 'verified_unlinked'
+                _witness_fields(result, row['key'], observer.record, 'verified_unlinked')
             elif getattr(guard, 'native', None) is not None:
                 # A missing witness may only disable future unlinked recovery.
                 try:
                     _remember_image(guard, row, wire)
-                    result['image_continuity'] = 'attested'
+                    _witness_fields(result, row['key'], guard._agy_images[row['key']], 'attested')
                 except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
                         RuntimeError, subprocess.SubprocessError):
                     result['image_continuity'] = 'not_attested'
@@ -2626,9 +2902,8 @@ def _cmux_image_pty(guard, wire, item, real):
 def _cmux_remember_image(guard, wire, item, real, leader):
     cache = getattr(guard, '_cmux_agy_images', {})
     key = (item['workspace_id'], item['surface_id'])
-    if cache.get(key, {}).get('leader') == leader:
+    if cache.get(key, {}).get('leader') == leader and cache[key]['policy'] == _image_policy(guard):
         return
-    cache.pop(key, None)
     pid = item['pid']
     image, path = _image_kernel(pid, deleted=False)
     require(real['executable'] == path == leader['executable'], 'agy_image_changed')
@@ -2637,7 +2912,7 @@ def _cmux_remember_image(guard, wire, item, real, leader):
     store = _image_store(pid, real['argv'])
     require(_image_kernel(pid, deleted=False) == (image, path) and guard.process(pid) == real
             and _cmux_image_pty(guard, wire, item, real) == pty, 'agy_image_changed')
-    if len(cache) >= 128:
+    if len(cache) >= 128 and key not in cache:
         cache.pop(next(iter(cache)))
     cache[key] = dict(leader=dict(leader), image=image, pty=pty, store=store,
                       policy=_image_policy(guard), args=digest(json.dumps(real['argv']).encode()))
@@ -2678,7 +2953,9 @@ def _cmux_prompt_echoes(text):
     return full, '\n'.join(lines) + text[len(body):]
 
 
-def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle):
+def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle, result=None):
+    if result is None:
+        result = {}
     import ccc_codex_queue as queue
     ws_id, sf_id, pid = item['workspace_id'], item['surface_id'], item['pid']
     require(pid != wire.PROTECTED_PID and sf_id != wire.PROTECTED_SURFACE, 'protected_or_ambiguous')
@@ -2712,15 +2989,17 @@ def _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycl
         require(record['leader'] == leader, 'agy_image_generation')
         check_surface(ccc_config)
         _cmux_image_check(guard, wire, item, real)
+        _witness_fields(result, (ws_id, sf_id), record, 'verified_unlinked')
     else:
         require(exe.resolve(strict=True) == exe, 'other_executable')
         _verify_agy_binary(exe, guard.guard_config)
         if getattr(guard, 'native', None) is not None:
             try:
                 _cmux_remember_image(guard, wire, item, real, leader)
+                _witness_fields(result, (ws_id, sf_id), guard._cmux_agy_images[(ws_id, sf_id)], 'attested')
             except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError,
                     RuntimeError, subprocess.SubprocessError):
-                pass  # No unlinked authority. Existing verified linked processes are unaffected.
+                result['image_continuity'] = 'not_attested'
 
     attempts = ledger['attempts']
 
@@ -2896,7 +3175,7 @@ def _step_cmux_agy(guard, report, wire, ledger, save, this_cycle):
         result = {'session': 'cmux', 'pane': f"{item['workspace_id']}#{item['surface_id']}"}
         report['panels'].append(result)
         try:
-            result['status'] = _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle)
+            result['status'] = _cmux_panel(guard, cmux_bin, item, ccc_config, wire, ledger, save, this_cycle, result)
         except Hold as exc:
             result['status'] = str(exc)
         except Exception as exc:
