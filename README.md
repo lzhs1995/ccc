@@ -7,7 +7,7 @@
 **When Codex or Claude Code stalls, CCC can continue the work in the same terminal session and keep the draft next door intact.**
 
 [![CI](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lzhs1995/ccc/actions/workflows/ci.yml)
-[![release v0.3.14](https://img.shields.io/badge/release-v0.3.14-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.14)
+[![release v0.3.24](https://img.shields.io/badge/release-v0.3.24-255979)](https://github.com/lzhs1995/ccc/releases/tag/v0.3.24)
 [![License MIT](https://img.shields.io/badge/license-MIT-39744b)](LICENSE)
 ![macOS 13+](https://img.shields.io/badge/macOS-13%2B-555)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-356484)
@@ -279,7 +279,7 @@ Full history: [CHANGELOG.md](CHANGELOG.md) and [Releases](https://github.com/lzh
 If CCC contributes to published work, please cite it:
 
 ```text
-Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.14) [Computer software]. https://github.com/lzhs1995/ccc
+Lu, R. (2026). CCC (Claude & Codex Continuation Guard) (Version 0.3.24) [Computer software]. https://github.com/lzhs1995/ccc
 ```
 
 ```bibtex
@@ -289,7 +289,7 @@ license = {MIT},
 month = dec,
 title = {{CCC (Claude \& Codex Continuation Guard)}},
 url = {https://github.com/lzhs1995/ccc},
-version = {0.3.14},
+version = {0.3.24},
 year = {2026}
 }
 ```
